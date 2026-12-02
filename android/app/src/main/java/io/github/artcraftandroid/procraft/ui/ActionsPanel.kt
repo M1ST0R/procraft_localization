@@ -296,6 +296,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
             listOf(Act("Export time-lapse video", onClick = { exportingVideo = true }.takeIf { vm.timeLapseRecorded })),
         )
         4 -> listOf(
+            // Keep the manager one tap away from the canvas, not buried under Help.
             listOf(
                 Act("Language packs") {
                     runCatching {
