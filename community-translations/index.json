@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "catalog_version": "procraft-ui-source-3",
-  "updated_at": "2026-11-26",
+  "updated_at": "2026-12-02",
   "packs": [
     {
       "id": "ja-jp.2f467c80",
@@ -9,12 +9,12 @@
       "name": "日本語",
       "author": "Helga (K_0w0)",
       "description": "Japanese community translation.",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "catalog_version": "procraft-ui-source-3",
-      "strings_count": 707,
-      "updated_at": "2026-11-26",
+      "strings_count": 724,
+      "updated_at": "2026-12-02",
       "download_url": "https://raw.githubusercontent.com/M1ST0R/procraft_localization/main/community-translations/ja-jp.procraft-lang",
-      "sha256": "b90f3d4e314e3ceb42107839b3505af0a0ee69914ef021847648a6fcb4114894"
+      "sha256": "3f3da3e6a2a47ba75abb0b41bb8bc1bb3e947e68b6cc81f12882f1ae55e2041e"
     }
   ]
 }

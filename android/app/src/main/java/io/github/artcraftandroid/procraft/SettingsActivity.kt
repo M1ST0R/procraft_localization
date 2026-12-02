@@ -58,6 +58,11 @@ import io.github.artcraftandroid.procraft.ui.LanguagePacksPage
  * settings, and Help's Advanced settings opens. The canvas reads them again when it comes back.
  */
 class SettingsActivity : ComponentActivity() {
+    companion object {
+        const val EXTRA_OPEN_LANGUAGE_PACKS =
+            "io.github.artcraftandroid.procraft.OPEN_LANGUAGE_PACKS"
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         io.github.artcraftandroid.procraft.ui.LanguagePacks.load(this)
@@ -72,7 +77,10 @@ class SettingsActivity : ComponentActivity() {
                 LocalDensity provides Density(density.density * size, density.fontScale),
                 androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr,
             ) {
-                SettingsScreen(prefs) { finish() }
+                SettingsScreen(
+                    prefs,
+                    openLanguagePacksInitially = intent.getBooleanExtra(EXTRA_OPEN_LANGUAGE_PACKS, false),
+                ) { finish() }
             }
         }
     }
@@ -133,9 +141,13 @@ private val Groups: List<Pair<String, List<Setting>>> = listOf(
 )
 
 @Composable
-private fun SettingsScreen(prefs: android.content.SharedPreferences, onDone: () -> Unit) {
+private fun SettingsScreen(
+    prefs: android.content.SharedPreferences,
+    openLanguagePacksInitially: Boolean,
+    onDone: () -> Unit,
+) {
     var licences by remember { mutableStateOf(false) }
-    var languagePacks by remember { mutableStateOf(false) }
+    var languagePacks by remember { mutableStateOf(openLanguagePacksInitially) }
     if (licences) return Licences { licences = false }
     if (languagePacks) return LanguagePacksPage { languagePacks = false }
     Box(Modifier.fillMaxSize().background(Back).safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {

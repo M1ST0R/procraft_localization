@@ -297,6 +297,16 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
         )
         4 -> listOf(
             listOf(
+                Act("Language packs") {
+                    runCatching {
+                        context.startActivity(
+                            Intent(context, io.github.artcraftandroid.procraft.SettingsActivity::class.java)
+                                .putExtra(io.github.artcraftandroid.procraft.SettingsActivity.EXTRA_OPEN_LANGUAGE_PACKS, true),
+                        )
+                    }
+                },
+            ),
+            listOf(
                 Toggle("Light interface", vm.lightInterface) { vm.changeLightInterface(it) },
                 Toggle("Right-hand interface", vm.rightHanded) { vm.changeRightHanded(it) },
                 Act("Brush scaling", value = if (vm.brushOnScreen) "Screen" else "Canvas") { scalingMenu = true },

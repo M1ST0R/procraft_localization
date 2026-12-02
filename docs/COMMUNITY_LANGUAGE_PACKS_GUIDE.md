@@ -6,9 +6,9 @@ This guide explains the working Language Packs manager in the `main` branch for 
 
 **Android**
 
-1. Open ProCraft.
-2. Go to **Settings**.
-3. Tap **Language packs**.
+1. Open a canvas and open the **Actions** panel.
+2. Select the **Prefs** tab.
+3. Tap **Language packs**. The manager opens directly.
 
 **Windows / Linux Desktop**
 
@@ -104,7 +104,7 @@ For an older pack installed before this update system existed, there is no previ
 
 Updates are never silently downloaded or installed. The catalogue check is automatic, but you review and confirm each pack update. This protects local wording and the user's control over changes.
 
-**Available now:** the reviewed Japanese pack (`ja-JP`, 707 translated strings) is published in the catalogue.
+**Available now:** the reviewed Japanese pack (`ja-JP`, 724 translated strings) is published in the catalogue.
 
 ## 6. Import a pack shared by another person
 

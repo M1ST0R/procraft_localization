@@ -32,6 +32,8 @@ Temporary Actions artifacts expire after 30 days. Use only successful runs.
 
 Language packs are built into the app's Manager. There is no separate translation plugin or marketplace.
 
+**Personal translations:** create and edit a pack locally in the Language Manager, then export a `.procraft-lang` file for your own backup. Please do not send translation files directly to the maintainer. Only open a Pull Request when you want to propose a pack for the public catalogue.
+
 ## Build and upstream maintenance
 
 - [Builds, signing and safe upstream updates](docs/UPSTREAM_AND_ANDROID_BUILDS.md)
