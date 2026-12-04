@@ -47,3 +47,15 @@ Language packs are built into the app's Manager. There is no separate translatio
 - [Security remediation checklist](security/language-packs-2026-11-23/ACTIONS.md)
 - [Project attribution](ATTRIBUTION.md)
 
+## Commit messages
+
+Use short, descriptive Conventional Commit subjects and keep each commit to one logical change:
+
+- `feat(area): add ...` for features
+- `fix(area): correct ...` for bug fixes
+- `docs: explain ...` for documentation
+- `test: cover ...` for tests
+- `build: update ...` for tooling and CI
+
+Use an imperative summary, name the affected area when useful, and explain the reason or compatibility impact in the commit body when the subject alone is not enough. Do not rewrite published history to rename old commits.
+
