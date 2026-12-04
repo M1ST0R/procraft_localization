@@ -1414,10 +1414,7 @@ mod tests {
 
         let result = write_atomic_with(&destination, b"replacement pack", |file, _| {
             file.write_all(b"partial replacement")?;
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "synthetic write failure",
-            ))
+            Err(std::io::Error::other("synthetic write failure"))
         });
 
         assert!(result.is_err());
