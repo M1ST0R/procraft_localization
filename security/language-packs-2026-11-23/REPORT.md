@@ -98,6 +98,14 @@ This fix reduces workflow credential exposure. Repository-level secret settings 
 - Workflow permissions are limited to `contents: read`, and checkout uses `persist-credentials: false`.
 - Repository-level branch protection, rulesets, collaborator permissions and secret settings were not available for review.
 
+## Community Hub download URL compatibility
+
+The catalogue currently stores a raw URL under the mutable `main` branch. This is required by the existing client validation: Desktop's `HUB_RAW_PREFIX` and Android's `COMMUNITY_HUB_RAW_PREFIX` accept the current `main/community-translations/` path. Replacing the URL with a commit-specific path now would cause these clients to reject the catalogue entry, so the current URL and schema version are intentionally unchanged.
+
+Both clients already recompute the downloaded package's SHA-256 and compare it with the catalogue entry. The existing `tools/check_community_hub.py` also computes SHA-256 for each repository package and compares it with the index. This checks package-byte integrity against the catalogue; it does not make the mutable catalogue or branch reference immutable.
+
+**Recommended compatible next step:** update both Rust and Kotlin validators in a released client version to accept either the current `main` path or a raw URL whose path contains an exact 40-character Git commit SHA. Keep the existing SHA-256 field and the current v1 metadata shape. Update `tools/check_community_hub.py` in the same change to validate the pinned commit path and the package digest. Switch catalogue entries to commit-specific URLs only after the supported clients understand that form; do not publish such URLs while older clients still enforce the current prefix.
+
 ## Verification
 
 Use the current workflow pages; older runs may be cancelled or may predate the package-identity fix:
