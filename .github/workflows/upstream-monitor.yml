@@ -42,8 +42,9 @@ jobs:
         if: steps.monitor.outputs.updates_available == 'true'
         env:
           AHEAD: ${{ steps.monitor.outputs.upstream_ahead }}
+          FIXES: ${{ steps.monitor.outputs.potential_fixes }}
         run: |
-          echo "::warning title=ProCraft upstream has updates::$AHEAD commit(s) ahead of the reviewed baseline. Review the report artifact; no merge was performed."
+          echo "::warning title=ProCraft upstream has updates::$AHEAD commit(s) ahead; $FIXES commit(s) matched potential fix/security keywords. Review the report artifact; no merge was performed."
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

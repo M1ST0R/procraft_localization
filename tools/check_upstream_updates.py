@@ -99,13 +99,27 @@ def load_config() -> dict[str, Any]:
     return config
 
 
+def classify_commit(message: str) -> str:
+    subject = message.splitlines()[0].lower() if message else ""
+    if re.search(r"\b(security|vulnerabilit|cve-|exploit|injection)\b", subject):
+        return "security candidate"
+    if re.search(r"\b(fix|fixes|fixed|bug|bugfix|hotfix|regression|crash|panic|leak|deadlock)\b", subject):
+        return "potential fix"
+    if re.search(r"\b(perf|performance|optimi[sz]|faster|slowdown)\b", subject):
+        return "performance"
+    if re.search(r"\b(test|tests|testing|ci|workflow)\b", subject):
+        return "tests / CI"
+    return "other"
+
+
 def build_report(
     config: dict[str, Any],
     head: dict[str, Any],
     release: dict[str, Any] | None,
     comparison: dict[str, Any],
     files: list[dict[str, Any]],
-) -> tuple[str, bool]:
+    commits: list[dict[str, Any]],
+) -> tuple[str, bool, int]:
     baseline_tag = config["baseline_tag"]
     latest_tag = release.get("tag_name", "none") if release else "none"
     head_sha = head["sha"]
@@ -122,6 +136,21 @@ def build_report(
     total_commits = int(comparison.get("total_commits") or 0)
 
     update_available = total_commits > 0 or latest_tag != baseline_tag
+    commit_rows = []
+    for item in commits:
+        details = item.get("commit", {})
+        message = details.get("message", "")
+        subject = message.splitlines()[0] if message else "(empty commit message)"
+        commit_rows.append({
+            "sha": item.get("sha", ""),
+            "subject": subject,
+            "category": classify_commit(message),
+            "date": details.get("committer", {}).get("date")
+            or details.get("author", {}).get("date")
+            or "unknown",
+        })
+    potential_fixes = [item for item in commit_rows if item["category"] in {"potential fix", "security candidate"}]
+    commit_categories = Counter(item["category"] for item in commit_rows)
     categories = Counter(category_for_path(item.get("filename", "")) for item in files)
     sorted_categories = sorted(categories.items(), key=lambda item: (-item[1], item[0]))
 
@@ -164,7 +193,36 @@ def build_report(
         "## Change volume",
         "",
         f"- Commits ahead: {ahead_by}",
+        f"- Commit entries returned by GitHub compare: {len(commit_rows)}",
         f"- Changed paths returned by GitHub compare: {len(files)}",
+        "",
+    ])
+    if len(commit_rows) < ahead_by:
+        report.extend([
+            f"**Commit coverage warning:** GitHub returned {len(commit_rows)} of {ahead_by} ahead commits in the comparison response.",
+            "",
+        ])
+    report.extend([
+        "## Potential fixes and noteworthy commits",
+        "",
+        "Classification is based only on commit-message keywords; this is a review hint, not proof that a defect is fixed or a security issue is present.",
+        "",
+    ])
+    if potential_fixes:
+        for item in potential_fixes[:50]:
+            short_sha = item["sha"][:7]
+            url = f"https://github.com/{config['repository']}/commit/{item['sha']}"
+            report.append(f"- **{item['category']}** [{short_sha}]({url}) — {item['subject']}")
+        if len(potential_fixes) > 50:
+            report.append(f"- ... and {len(potential_fixes) - 50} more potential fix/security commit(s).")
+    else:
+        report.append("- No commit subjects matched the fix/security keywords.")
+    if commit_categories:
+        report.extend(["", "Commit message categories:"])
+        report.extend(f"- {name}: {count}" for name, count in sorted(commit_categories.items()))
+    report.extend([
+        "",
+        "## Areas represented in returned paths",
         "",
     ])
     if len(files) >= 300:
@@ -207,7 +265,7 @@ def build_report(
         "- Advance `.github/upstream.json` only after the integration has passed review and CI.",
         "",
     ])
-    return "\n".join(report), update_available
+    return "\n".join(report), update_available, len(potential_fixes)
 
 
 def main() -> int:
@@ -236,9 +294,18 @@ def main() -> int:
         compare_url = f"{API_ROOT}/repos/{repository}/compare/{baseline}...{quote(head['sha'], safe='')}?per_page=100"
         comparison, links = api_get(compare_url)
         changed_files = list(comparison.get("files") or [])
+        changed_commits = list(comparison.get("commits") or [])
         while (url := next_link(links)) is not None:
             page, links = api_get(url)
             changed_files.extend(page.get("files") or [])
+            changed_commits.extend(page.get("commits") or [])
+        # Defensive de-duplication in case a GitHub API page repeats entries.
+        commits_by_sha = {
+            item["sha"]: item
+            for item in changed_commits
+            if item.get("sha")
+        }
+        changed_commits = list(commits_by_sha.values())
         # Defensive de-duplication in case a GitHub API page repeats file entries.
         files_by_path = {
             item["filename"]: item
@@ -252,7 +319,9 @@ def main() -> int:
             # as a normal update stream.
             pass
 
-        report, update_available = build_report(config, head, release, comparison, changed_files)
+        report, update_available, potential_fixes = build_report(
+            config, head, release, comparison, changed_files, changed_commits
+        )
         output_path = Path(args.report)
         if not output_path.is_absolute():
             output_path = Path.cwd() / output_path
@@ -268,6 +337,7 @@ def main() -> int:
                 stream.write(f"updates_available={'true' if update_available else 'false'}\n")
                 stream.write(f"upstream_head={head['sha']}\n")
                 stream.write(f"upstream_ahead={int(comparison.get('ahead_by') or 0)}\n")
+                stream.write(f"potential_fixes={potential_fixes}\n")
 
         print(report)
         if comparison.get("status") == "diverged" or int(comparison.get("behind_by") or 0) > 0:
