@@ -87,6 +87,8 @@ jobs:
         run: cargo test --locked -p procraft-desktop language_packs::tests
       - name: Core PNG export tests
         run: cargo test --locked -p procraft-core --lib project::signature_tests
+      - name: Full workspace tests
+        run: cargo test --locked --workspace
 
   android-tests:
     name: Android unit tests
