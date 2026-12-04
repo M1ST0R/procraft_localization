@@ -35,9 +35,7 @@ jobs:
       - name: Validate Community Translation Hub index and packages
         run: python3 tools/check_community_hub.py
       - name: Validate maintenance scripts
-        run: |
-          bash -n tools/merge_upstream_release.sh
-          python3 tools/check_upstream_updates.py --help
+        run: python3 tools/check_upstream_updates.py --help
       - name: Validate shell and Python source syntax
         run: |
           bash -n tools/merge_upstream_release.sh

@@ -1,6 +1,12 @@
 name: Upstream update monitor
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/upstream.json"
+      - "tools/check_upstream_updates.py"
+      - ".github/workflows/upstream-monitor.yml"
   schedule:
     - cron: "0 9 * * 1"
   workflow_dispatch:
