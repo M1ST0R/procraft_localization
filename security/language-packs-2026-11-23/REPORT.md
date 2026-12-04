@@ -134,6 +134,19 @@ The standalone Gradle wrapper-validation job was removed after it failed to disc
 5. Consider stable message IDs; format v1 English source keys can become stale when upstream wording changes.
 6. Complete packaging tests: install each community MSI/DEB without replacing upstream; install both community editions together; verify upgrades and uninstall independently.
 
+## Manual verification required from the repository owner
+
+The following checks require native runners, installed packages or repository-administration access and must remain open until actually completed:
+
+- **Windows:** run the Desktop Rust tests on a native Windows runner; verify atomic replacement of an existing language-pack file and preservation of the old file on write failure; build fresh Windows MSI and portable ZIP packages.
+- **Linux:** run the Desktop Rust tests and a fresh Linux packaging build; install and upgrade the DEB/AppImage/tarball packages on a clean system.
+- **Edition coexistence:** on clean Windows and Linux test systems, install upstream ProCraft, the `main` Language Packs edition and the `russian` edition together; verify each upgrade and uninstall affects only its own installation.
+- **Android/Desktop parity:** run the Kotlin `LanguagePacksTest` suite and the Desktop language-pack tests after the latest shared validation changes; add and run fuzz/property tests before claiming parser parity.
+- **GitHub administration:** inspect branch protection/rulesets, required status checks, collaborator permissions and signing-secret access in repository settings. These settings cannot be inferred from source files or workflow YAML.
+- **Fresh builds:** inspect successful Windows/Linux packaging runs from the current commit; old artifacts or earlier workflow runs do not verify the current packaging changes.
+
+Until these checks are completed, keep F-06 build/manual verification, fresh builds, fuzz/property tests and branch-protection checks pending. The F-05 code path has a regression test, but native Windows replacement still needs runtime verification.
+
 ## Limitations
 
 This is a scoped static review, not a penetration test, full app audit, dependency audit, runtime exploit exercise, fuzzing campaign or independent multi-reviewer review. No organization-level settings were inspected. No claims are made about unreviewed application code or dependencies.
