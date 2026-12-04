@@ -277,40 +277,76 @@ fn activate_pack(pack: &LanguagePack) -> Result<(), String> {
 }
 
 fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    write_atomic_with(path, content, |file, bytes| file.write_all(bytes))
+}
+
+fn write_atomic_with<F>(path: &Path, content: &[u8], write_content: F) -> Result<(), String>
+where
+    F: FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+{
     let parent = path.parent().ok_or_else(|| "Invalid storage path.".to_owned())?;
     std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)
         .map_err(|error| error.to_string())?.as_nanos();
     let temporary = path.with_extension(format!("tmp-{}-{nonce}", std::process::id()));
-    let rollback = path.with_extension(format!("rollback-{}-{nonce}", std::process::id()));
 
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary)
         .map_err(|error| format!("Could not create a temporary file: {error}"))?;
-    if let Err(error) = file.write_all(content).and_then(|()| file.sync_all()) {
+    if let Err(error) = write_content(&mut file, content).and_then(|()| file.sync_all()) {
+        drop(file);
         let _ = std::fs::remove_file(&temporary);
         return Err(format!("Could not write a temporary file: {error}"));
     }
     drop(file);
 
-    let had_previous = path.exists();
-    if had_previous {
-        std::fs::rename(path, &rollback)
-            .map_err(|error| format!("Could not preserve the previous file: {error}"))?;
-    }
-    if let Err(error) = std::fs::rename(&temporary, path) {
-        if had_previous {
-            let _ = std::fs::rename(&rollback, path);
-        }
+    replace_file(&temporary, path).map_err(|error| {
         let _ = std::fs::remove_file(&temporary);
-        return Err(format!("Could not replace the file: {error}"));
+        format!("Could not atomically replace the file: {error}")
+    })?;
+
+    // Persist the directory entry on Unix where directory fsync is supported.
+    #[cfg(unix)]
+    if let Ok(directory) = std::fs::File::open(parent) {
+        let _ = directory.sync_all();
     }
-    if had_previous {
-        let _ = std::fs::remove_file(rollback);
-    }
+
     Ok(())
+}
+
+#[cfg(windows)]
+fn replace_file(temporary: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "Kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing_name: *const u16, new_name: *const u16, flags: u32) -> i32;
+    }
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    let source: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
+    let target: Vec<u16> = destination.as_os_str().encode_wide().chain(Some(0)).collect();
+    // Both paths are created in the same directory, so replacement stays on one volume.
+    let replaced = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            target.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if replaced == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file(temporary: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::rename(temporary, destination)
 }
 
 fn save_pack(pack: &LanguagePack) -> Result<(), String> {
@@ -1364,6 +1400,37 @@ pub fn show(ctx: &egui::Context) {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn failed_temporary_write_keeps_the_previous_pack_intact() {
+        let directory = std::env::temp_dir().join(format!(
+            "procraft-pack-atomic-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos(),
+        ));
+        std::fs::create_dir_all(&directory).expect("create test directory");
+        let destination = directory.join("es.community.procraft-lang");
+        std::fs::write(&destination, b"previous valid pack").expect("write previous pack");
+
+        let result = write_atomic_with(&destination, b"replacement pack", |file, _| {
+            file.write_all(b"partial replacement")?;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "synthetic write failure",
+            ))
+        });
+
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read(&destination).expect("read old pack"),
+            b"previous valid pack",
+        );
+        let remaining_files = std::fs::read_dir(&directory)
+            .expect("list test directory")
+            .count();
+        assert_eq!(remaining_files, 1, "temporary file should be removed");
+        std::fs::remove_dir_all(&directory).expect("remove test directory");
+    }
 
     #[test]
     fn empty_community_hub_catalogue_is_valid() {

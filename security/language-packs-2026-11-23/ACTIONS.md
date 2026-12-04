@@ -8,7 +8,7 @@
 | Validate pack ID before path construction | Hardening | Present | Traversal-like IDs rejected |
 | Bound file size, entries, string lengths and template count | Hardening | Present | Limits and placeholder checks |
 | Android FileProvider non-exported and scoped to cache exports | Hardening | Present | Manifest and XML reviewed |
-| Atomic Desktop pack-file replacement | Low | Follow-up | Ordinary filesystem writes currently used |
+| Atomic Desktop pack-file replacement | Low | Implemented; platform verification pending | Same-directory temp file, file fsync, atomic replace; failure-preserves-old-file test added |
 | Fuzz/property tests and Android/Desktop parser parity | Medium | Follow-up | Not performed |
 | Windows MSI and Linux package identity isolation | High compatibility | Implemented; build/manual verification pending | Edition-specific product/package IDs, install paths, app IDs and portable names |
 | Fresh Windows/Linux builds after identity and supply-chain fixes | Build validation | In progress | Latest runs are linked from the live Desktop workflow pages; do not use older artifacts as proof |

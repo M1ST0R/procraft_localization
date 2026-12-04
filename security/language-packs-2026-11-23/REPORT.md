@@ -49,9 +49,9 @@ IDs are constrained to an allowed lowercase alphanumeric/dot/underscore/hyphen p
 Reviewed controls include a 5 MiB file limit, 20,000 string entries, source-key and value length limits, a 128 dynamic-template limit, Android JSON-depth validation and placeholder parity checks. These reduce resource-abuse risk but do not replace fuzzing/resource profiling.
 
 ### F-05 — Desktop pack writes are not atomic
-**Severity:** Low (integrity/recovery hardening) — **Follow-up**
+**Severity:** Low (integrity/recovery hardening) — **Implemented; cross-platform runtime verification pending**
 
-Desktop uses ordinary filesystem writes for pack files. An interrupted write could leave a damaged pack. Android uses `AtomicFile`. Consider temp-file plus atomic replacement on Desktop. No exploit was demonstrated.
+Desktop pack storage now writes to a uniquely named temporary file in the same directory, flushes it with `sync_all`, then replaces the destination in one filesystem operation. Unix uses same-directory `rename`; Windows uses `MoveFileExW` with replace-existing and write-through flags. A failed write to the temporary file removes that temporary file and leaves the previous pack untouched. A regression test covers this failure path. Windows replacement behavior still requires a native Windows build/test before closing the finding as fully verified.
 
 ### F-06 — Community desktop installers originally shared upstream package identities
 **Severity:** High (installation isolation/compatibility; not a code-execution vulnerability) — **Fix implemented, verification pending**
