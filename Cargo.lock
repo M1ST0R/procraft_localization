@@ -236,7 +236,6 @@ dependencies = [
  "percent-encoding",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -3158,6 +3157,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "tempfile",
  "rustix 1.1.5",
  "swash",
  "wayland-backend",
