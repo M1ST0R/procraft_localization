@@ -137,14 +137,14 @@ For local builds, follow the upstream Android build requirements and keep the Ru
 
 Do not replace this community branch with a fresh upstream checkout. Merge the exact upstream release tag into the existing `russian` branch so the Russian dictionaries, tests and packaging remain intact.
 
-The repository includes `tools/merge_upstream_release.sh`. It checks that the current branch is `russian`, requires a clean working tree, fetches the exact upstream tag `v0.0.8-beta` and stages a no-commit merge. It does not push, create a branch or resolve conflicts automatically.
+The repository includes `tools/merge_upstream_release.sh`. It checks that the current branch is `russian`, requires a clean working tree, fetches the exact upstream tag supplied as the second argument and stages a no-commit merge. It does not push, create a branch or resolve conflicts automatically.
 
 From a clean local clone:
 
 ```bash
 git switch russian
 git pull --ff-only origin russian
-bash tools/merge_upstream_release.sh russian
+bash tools/merge_upstream_release.sh russian vX.Y.Z
 ```
 
 Resolve conflicts manually. Keep upstream engine/brush/plugin behavior and preserve the Russian-only UI/build identity. Do not copy the Community Language Packs manager, editor or Hub from `main`.
@@ -167,7 +167,7 @@ git commit -m "Merge upstream v0.0.8-beta"
 git push origin russian
 ```
 
-The upstream iPad IPA is not a build produced by this fork. This branch currently targets Android, Windows and Linux.
+This Russian Edition currently localizes Android, Windows and Linux. The inherited iPad workflow tests the shared upstream iPad app; its interface is not yet localized by this branch.
 
 ## 5. Signing and secrets
 

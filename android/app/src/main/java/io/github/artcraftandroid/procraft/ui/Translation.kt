@@ -1235,6 +1235,16 @@ private val russianUi = mapOf(
     "Spraypaints" to "Аэрозольные краски",
     "Water" to "Вода",
     "Earth" to "Земля",
+    "Layouts" to "Макеты",
+    "Show Hidden" to "Показать скрытые",
+    "Open All" to "Развернуть всё",
+    "Collapse All" to "Свернуть всё",
+    "Save Layout" to "Сохранить макет",
+    "Tool Belt" to "Панель инструментов",
+    "Filter Layer" to "Слой фильтра",
+    "Delete this picture?" to "Удалить это изображение?",
+    "It goes from the plugin's textures." to "Оно будет удалено из текстур плагина.",
+    "Share Log" to "Поделиться журналом",
 )
 
 private val artworkCount = Regex("""^([0-9]+) artworks$""")

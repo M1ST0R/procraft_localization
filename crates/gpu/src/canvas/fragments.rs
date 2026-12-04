@@ -13,12 +13,12 @@
 //! - Liquify: its stamps' sums and its field in integers ([`LiquifyBits`]).
 
 use procraft_engine::geom::IRect;
-use wgpu::util::DeviceExt;
 
 use super::{
-    Canvas, LAYER_FORMAT, LIQUIFY_LEAST_RADIUS, LiquifyStamp, LiquifyUniform, SMUDGE_GRID, SMUDGE_UNIFORM_SIZE,
-    SmudgeUniform, StampInstance, UNIFORM_SIZE, UniformData, WET_PASS_SIZE, WET_PLOT_MOST, WET_PLOTS_TEXELS, by_rule,
-    copy_at, extent, quad_reach, rule_tiles, smudge, texture,
+    Aside, Canvas, Carry, Kept, LAYER_FORMAT, LIQUIFY_LEAST_RADIUS, LiquifyStamp, LiquifyUniform, RULE_LISTS_KEPT,
+    SMUDGE_GRID, SMUDGE_REACH, SMUDGE_UNIFORM_SIZE, SmudgeUniform, StampInstance, UNIFORM_SIZE, UniformData,
+    WET_PASS_SIZE, WET_PLOT_MOST, WET_PLOTS_TEXELS, by_rule, carry_hand_overs, copy_at, extent, quad_reach, rule_lists,
+    smudge, texture,
 };
 use crate::Gpu;
 
@@ -78,8 +78,9 @@ pub(crate) struct FragmentPipelines {
     pub(super) blur_down: wgpu::RenderPipeline,
     pub(super) blur_across: wgpu::RenderPipeline,
     /// A stamp laid, by whether the window keeps how much of the paint each pixel has taken, and
-    /// how much shows (each its own target).
+    /// how much shows (each its own target); and a run of a pass's stamps laid at once, likewise.
     pub(super) deposit: [[wgpu::RenderPipeline; 2]; 2],
+    pub(super) deposit_run: [[wgpu::RenderPipeline; 2]; 2],
     pub(super) synthesize: wgpu::RenderPipeline,
     pub(super) wet_plots: wgpu::RenderPipeline,
     pub(super) wet_carried: wgpu::RenderPipeline,
@@ -239,6 +240,8 @@ impl FragmentPipelines {
                 loaded(8, FLOAT),
                 loaded(9, FLOAT),
                 loaded(10, UINT),
+                // the paper's tile, which wet paint takes (filtered, as a stroke's paper is)
+                loaded(11, wgpu::TextureSampleType::Float { filterable: true }),
             ],
         });
         let smudge_carry_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -259,10 +262,12 @@ impl FragmentPipelines {
             pipeline(label, &smudge_pipeline_layout, &smudge_module, ("vs_full", fs), targets)
         };
         let carried = [target(CARRY_FORMAT)];
-        let deposit = |amount: bool, shown: bool| {
+        let deposit_by = |fs: &'static str, amount: bool, shown: bool| {
             let kept = |on: bool| if on { target(AMOUNT_FORMAT) } else { None };
-            pass("smudge deposit", "fs_deposit", &[target(LAYER_FORMAT), kept(amount), kept(shown)])
+            pass("smudge deposit", fs, &[target(LAYER_FORMAT), kept(amount), kept(shown)])
         };
+        let deposit = |amount, shown| deposit_by("fs_deposit", amount, shown);
+        let deposit_run = |amount, shown| deposit_by("fs_deposit_run", amount, shown);
         let liquify = liquify.map(|(uniform_layout, transform_layout, filter_module)| {
             let liquify_module = module("liquify in integers", include_str!("../shaders/liquify.wgsl"));
             let sums_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -325,6 +330,10 @@ impl FragmentPipelines {
             blur_down: pass("smudge blur down", "fs_blur_down", &carried),
             blur_across: pass("smudge blur across", "fs_blur_across", &carried),
             deposit: [[deposit(false, false), deposit(false, true)], [deposit(true, false), deposit(true, true)]],
+            deposit_run: [
+                [deposit_run(false, false), deposit_run(false, true)],
+                [deposit_run(true, false), deposit_run(true, true)],
+            ],
             synthesize: pass("smudge synthesize", "fs_synthesize", &[target(LAYER_FORMAT)]),
             wet_plots: pass("smudge wet plots", "fs_wet_plots", &carried),
             wet_carried: pass("smudge wet carried", "fs_wet_carried", &carried),
@@ -350,8 +359,29 @@ pub(super) struct BuiltUp {
 pub(super) struct Fragments {
     built: Vec<BuiltUp>,
     rule_out: Option<[(wgpu::Texture, wgpu::TextureView); 2]>,
+    /// The rule's lists, kept from render to render as the compute passes' are (see
+    /// `super::RuleLists`), taken in turn from the next.
+    pub(super) rule_lists: Vec<RuleList>,
+    rule_next: usize,
     tip_backup: Option<wgpu::Texture>,
     spares: Option<Spares>,
+}
+
+/// A list of the rule's tiles kept for the fragment passes: its words in a texture, the stamps it
+/// lists in a uniform buffer beside it, and its bind group with what that binds besides.
+pub(super) struct RuleList {
+    tiles: Tex,
+    stamps: wgpu::Buffer,
+    bind: Option<(RuleBinds, wgpu::BindGroup)>,
+}
+
+/// What a fragment rule pass's bind group binds besides its list: the uniforms, the stroke as it
+/// shows and its build-up.
+#[derive(Clone, PartialEq)]
+pub(super) struct RuleBinds {
+    uniforms: wgpu::Buffer,
+    shown: wgpu::TextureView,
+    built: wgpu::TextureView,
 }
 
 /// The most build-ups a canvas keeps (see [`Fragments`]).
@@ -361,13 +391,42 @@ impl Fragments {
     /// The textures it holds.
     pub(super) fn textures(&self) -> Vec<&wgpu::Texture> {
         let outs = self.rule_out.iter().flat_map(|pair| pair.iter().map(|(t, _)| t));
-        self.built.iter().map(|b| &b.texture).chain(outs).chain(self.tip_backup.as_ref()).collect()
+        let lists = self.rule_lists.iter().map(|l| &l.tiles.texture);
+        self.built.iter().map(|b| &b.texture).chain(outs).chain(lists).chain(self.tip_backup.as_ref()).collect()
+    }
+
+    /// A render begins: the rule's lists free for its work again, as many kept as are to be.
+    pub(super) fn rule_lists_begin(&mut self) {
+        self.rule_lists.truncate(RULE_LISTS_KEPT);
+        self.rule_next = 0;
+    }
+
+    /// Lets go of the rule's lists that take more than `most` bytes (see
+    /// `Canvas::let_go_of_work_past`), and the bind groups of those kept, which hold what they
+    /// bind.
+    pub(super) fn let_go_of_lists_past(&mut self, most: u64) {
+        self.rule_lists.retain(|list| list.bytes() <= most);
+        for list in &mut self.rule_lists {
+            list.bind = None;
+        }
+    }
+
+    /// What the rule's lists take, bytes.
+    pub(super) fn list_bytes(&self) -> u64 {
+        self.rule_lists.iter().map(RuleList::bytes).sum()
+    }
+}
+
+impl RuleList {
+    /// What it takes, bytes: its words' texture and its stamps' buffer.
+    fn bytes(&self) -> u64 {
+        super::textures_bytes(std::slice::from_ref(&self.tiles.texture)) + self.stamps.size()
     }
 }
 
 impl Canvas {
     /// The build-up of the stroke texture `of` (see [`BuiltUp`]), made (clear) if it has none.
-    fn built_up(&mut self, device: &wgpu::Device, of: &wgpu::Texture) -> Option<&BuiltUp> {
+    fn built_up(&mut self, gpu: &Gpu, of: &wgpu::Texture) -> Option<&BuiltUp> {
         let kept = &mut self.fragments.built;
         let fits = |b: &BuiltUp| b.of == *of && b.texture.size() == of.size();
         if let Some(i) = kept.iter().position(fits) {
@@ -379,7 +438,7 @@ impl Canvas {
             if kept.len() >= BUILT_KEPT {
                 kept.remove(0);
             }
-            let texture = texture(device, "stroke built up", of.width(), of.height(), BUILT_FORMAT);
+            let texture = texture(gpu, "stroke built up", of.width(), of.height(), BUILT_FORMAT);
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             kept.push(BuiltUp { of: of.clone(), texture, view });
         }
@@ -400,7 +459,7 @@ impl Canvas {
     }
 
     /// Keeps the stroke's build-up under `rect`, as the stroke's own is kept under its tip.
-    pub(super) fn save_tip_built_up(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, rect: IRect) {
+    pub(super) fn save_tip_built_up(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, rect: IRect) {
         let Some(built) = self.fragments.built.iter().find(|b| b.of == self.stroke) else { return };
         let (width, height) = (rect.width(), rect.height());
         let roomy = self.fragments.tip_backup.as_ref().is_some_and(|b| b.width() >= width && b.height() >= height);
@@ -408,10 +467,11 @@ impl Canvas {
             let room = |n: u32, most: u32| n.max(1).next_multiple_of(256).min(most);
             let (w, h) = self.fragments.tip_backup.as_ref().map_or((0, 0), |b| (b.width(), b.height()));
             let size = (room(width.max(w), self.width), room(height.max(h), self.height));
-            self.fragments.tip_backup = Some(texture(device, "tip built up", size.0, size.1, BUILT_FORMAT));
+            self.fragments.tip_backup = Some(texture(gpu, "tip built up", size.0, size.1, BUILT_FORMAT));
         }
         if let Some(backup) = &self.fragments.tip_backup {
-            encoder.copy_texture_to_texture(
+            gpu.copy_texture_to_texture(
+                encoder,
                 copy_at(&built.texture, rect.x0, rect.y0),
                 copy_at(backup, 0, 0),
                 extent(width, height),
@@ -420,10 +480,11 @@ impl Canvas {
     }
 
     /// Puts the stroke's build-up under `rect` back as it was kept (see [`Canvas::save_tip_built_up`]).
-    pub(super) fn untip_built_up(&self, encoder: &mut wgpu::CommandEncoder, rect: IRect) {
+    pub(super) fn untip_built_up(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, rect: IRect) {
         let Some(built) = self.fragments.built.iter().find(|b| b.of == self.stroke) else { return };
         if let Some(backup) = &self.fragments.tip_backup {
-            encoder.copy_texture_to_texture(
+            gpu.copy_texture_to_texture(
+                encoder,
                 copy_at(backup, 0, 0),
                 copy_at(&built.texture, rect.x0, rect.y0),
                 extent(rect.width(), rect.height()),
@@ -441,19 +502,20 @@ impl Canvas {
         })
     }
 
-    /// Lays `instances` into the stroke texture `texture` by `rule` (see
+    /// Lays `instances` into the stroke texture `texture` (`shown` its view) by `rule` (see
     /// [`Canvas::fragment_rule`]) in fragment passes: a part of the canvas at most
-    /// [`super::RULE_PART`] pixels a side at a time, each pixel going through the stamps over its
-    /// tile in order as its paint stands after each (its build-up, where nothing else drew there
-    /// since), at most [`RULE_STAMPS_MOST`] stamps a pass; then the part copied into the stroke and
-    /// its build-up.
+    /// [`super::RULE_PART`] pixels a side at a time (smaller where its list would be longer than
+    /// a list may be: see `super::rule_lists`), each pixel going through the stamps over its tile
+    /// in order as its paint stands after each (its build-up, where nothing else drew there since),
+    /// at most [`RULE_STAMPS_MOST`] stamps a pass; then the part copied into the stroke and its
+    /// build-up. A part whose list couldn't be made (past the GPU's memory) is left out, said once.
     pub(super) fn lay_by_rule_in_fragments(
         &mut self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
         (uniform, brush): (u32, &wgpu::BindGroup),
         instances: &[StampInstance],
-        texture: &wgpu::Texture,
+        (texture, shown): (&wgpu::Texture, &wgpu::TextureView),
         rule: u32,
     ) {
         let device = &gpu.device;
@@ -462,7 +524,7 @@ impl Canvas {
         let part = super::RULE_PART;
         let outs = self.fragments.rule_out.get_or_insert_with(|| {
             [fragments.stroke_format, BUILT_FORMAT].map(|format| {
-                let t = super::texture(device, "stamp rule", part, part, format);
+                let t = super::texture(gpu, "stamp rule", part, part, format);
                 let v = t.create_view(&wgpu::TextureViewDescriptor::default());
                 (t, v)
             })
@@ -471,106 +533,160 @@ impl Canvas {
         // its half floats beside it, where it is in 8 bits (else a stand-in, not read)
         let eight = fragments.stroke_format == LAYER_FORMAT;
         let built = if eight {
-            let Some(built) = self.built_up(device, texture) else { return };
+            let Some(built) = self.built_up(gpu, texture) else { return };
             Some((built.texture.clone(), built.view.clone()))
         } else {
             None
         };
-        let spare = self.spares(device).word.view.clone();
-        let built_view = built.as_ref().map_or(&spare, |(_, view)| view);
-        let shown = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let spare = self.spares(gpu).word.view.clone();
+        let binds = RuleBinds {
+            uniforms: self.uniform_buffer.clone(),
+            shown: shown.clone(),
+            built: built.as_ref().map_or(spare, |(_, view)| view.clone()),
+        };
+        // as many rows of words as a texture may have
+        let rows_most = device.limits().max_texture_dimension_2d;
+        let most = self.rule_list_most.min(usize::try_from(RULE_ROW * rows_most).unwrap_or(usize::MAX));
         let full = self.full();
         for chunk in instances.chunks(RULE_STAMPS_MOST) {
             let bounds = chunk.iter().fold(IRect::EMPTY, |b, s| b.union(quad_reach(s))).intersect(full);
-            let mut data = bytemuck::cast_slice::<StampInstance, u8>(chunk).to_vec();
-            data.resize(RULE_STAMPS_BYTES as usize, 0);
-            let stamps = uniform_buffer(gpu, "stamp rule stamps", &data);
+            let mut stamps = bytemuck::cast_slice::<StampInstance, u8>(chunk).to_vec();
+            stamps.resize(RULE_STAMPS_BYTES as usize, 0);
             let step = part as i32;
             let mut y0 = bounds.y0;
             while y0 < bounds.y1 {
                 let mut x0 = bounds.x0;
                 while x0 < bounds.x1 {
-                    let rect = IRect { x0, y0, x1: (x0 + step).min(bounds.x1), y1: (y0 + step).min(bounds.y1) };
+                    let whole = IRect { x0, y0, x1: (x0 + step).min(bounds.x1), y1: (y0 + step).min(bounds.y1) };
                     x0 += step;
-                    let Some(mut words) = rule_tiles(chunk, 0, rect, rule) else { continue };
-                    let rows = (words.len() as u32).div_ceil(RULE_ROW);
-                    words.resize((rows * RULE_ROW) as usize, 0);
-                    let tiles = device.create_texture_with_data(
-                        &gpu.queue,
-                        &wgpu::TextureDescriptor {
-                            label: Some("stamp rule tiles"),
-                            size: extent(RULE_ROW, rows),
-                            mip_level_count: 1,
-                            sample_count: 1,
-                            dimension: wgpu::TextureDimension::D2,
-                            format: wgpu::TextureFormat::R32Uint,
-                            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                            view_formats: &[],
-                        },
-                        wgpu::util::TextureDataOrder::LayerMajor,
-                        bytemuck::cast_slice(&words),
-                    );
-                    let tiles_view = tiles.create_view(&wgpu::TextureViewDescriptor::default());
-                    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("stamp rule in fragments"),
-                        layout: &fragments.rule_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                    buffer: &self.uniform_buffer,
-                                    offset: 0,
-                                    size: wgpu::BufferSize::new(UNIFORM_SIZE),
-                                }),
-                            },
-                            wgpu::BindGroupEntry { binding: 1, resource: stamps.as_entire_binding() },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::TextureView(&tiles_view),
-                            },
-                            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&shown) },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: wgpu::BindingResource::TextureView(built_view),
-                            },
-                        ],
-                    });
-                    let attachment = |view| {
-                        Some(wgpu::RenderPassColorAttachment {
-                            view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                        })
-                    };
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("stamp rule in fragments"),
-                        color_attachments: &[
-                            attachment(&out8_view),
-                            if eight { attachment(&out16_view) } else { None },
-                        ],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    pass.set_scissor_rect(0, 0, rect.width(), rect.height());
-                    pass.set_pipeline(&fragments.rule);
-                    pass.set_bind_group(0, &bind, &[uniform]);
-                    pass.set_bind_group(1, brush, &[]);
-                    pass.draw(0..3, 0..1);
-                    drop(pass);
-                    let size = extent(rect.width(), rect.height());
-                    encoder.copy_texture_to_texture(copy_at(&out8, 0, 0), copy_at(texture, rect.x0, rect.y0), size);
-                    if let Some((built, _)) = &built {
-                        encoder.copy_texture_to_texture(copy_at(&out16, 0, 0), copy_at(built, rect.x0, rect.y0), size);
+                    for (rect, words) in rule_lists(chunk, 0, whole, rule, most) {
+                        let Some(bind) =
+                            self.fragment_rule_list(gpu, (&words, &stamps), &binds, &fragments.rule_layout)
+                        else {
+                            continue;
+                        };
+                        let attachment = |view| {
+                            Some(wgpu::RenderPassColorAttachment {
+                                view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                            })
+                        };
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("stamp rule in fragments"),
+                            color_attachments: &[
+                                attachment(&out8_view),
+                                if eight { attachment(&out16_view) } else { None },
+                            ],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        pass.set_scissor_rect(0, 0, rect.width(), rect.height());
+                        pass.set_pipeline(&fragments.rule);
+                        pass.set_bind_group(0, &bind, &[uniform]);
+                        pass.set_bind_group(1, brush, &[]);
+                        pass.draw(0..3, 0..1);
+                        drop(pass);
+                        let size = extent(rect.width(), rect.height());
+                        gpu.copy_texture_to_texture(
+                            encoder,
+                            copy_at(&out8, 0, 0),
+                            copy_at(texture, rect.x0, rect.y0),
+                            size,
+                        );
+                        if let Some((built, _)) = &built {
+                            gpu.copy_texture_to_texture(
+                                encoder,
+                                copy_at(&out16, 0, 0),
+                                copy_at(built, rect.x0, rect.y0),
+                                size,
+                            );
+                        }
                     }
                 }
                 y0 += step;
             }
         }
     }
+
+    /// The bind group for the next part of this render's fragment rule passes, its list holding
+    /// `words` and the stamps it lists `stamps` (both written through the queue): a kept list,
+    /// grown if it is too small, bound with `binds`. None if it couldn't be made, said once.
+    fn fragment_rule_list(
+        &mut self,
+        gpu: &Gpu,
+        (words, stamps): (&[u32], &[u8]),
+        binds: &RuleBinds,
+        layout: &wgpu::BindGroupLayout,
+    ) -> Option<wgpu::BindGroup> {
+        let device = &gpu.device;
+        let rows = u32::try_from(words.len().div_ceil(RULE_ROW as usize)).unwrap_or(u32::MAX).max(1);
+        let at = self.fragments.rule_next;
+        self.rule_lists.largest = self.rule_lists.largest.max(words.len());
+        let roomy = self.fragments.rule_lists.get(at).is_some_and(|l| l.tiles.texture.height() >= rows);
+        if !roomy {
+            // in steps, so that a list a little longer than the last doesn't make one each frame
+            let tall =
+                rows.next_power_of_two().max(RULE_ROWS_LEAST).min(device.limits().max_texture_dimension_2d).max(rows);
+            let list = self.made_or_told(device, |device| RuleList {
+                tiles: Tex::new(gpu, "stamp rule tiles", RULE_ROW, tall, wgpu::TextureFormat::R32Uint),
+                stamps: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("stamp rule stamps"),
+                    size: RULE_STAMPS_BYTES,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                bind: None,
+            })?;
+            match self.fragments.rule_lists.get_mut(at) {
+                Some(kept) => *kept = list,
+                None => self.fragments.rule_lists.push(list),
+            }
+        }
+        self.fragments.rule_next += 1;
+        let list = self.fragments.rule_lists.get_mut(at)?;
+        let mut padded = words.to_vec();
+        padded.resize((rows * RULE_ROW) as usize, 0);
+        gpu.write_texture(
+            copy_at(&list.tiles.texture, 0, 0),
+            bytemuck::cast_slice(&padded),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(RULE_ROW * 4), rows_per_image: Some(rows) },
+            extent(RULE_ROW, rows),
+        );
+        gpu.queue.write_buffer(&list.stamps, 0, stamps);
+        if let Some((bound, bind)) = &list.bind
+            && bound == binds
+        {
+            return Some(bind.clone());
+        }
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("stamp rule in fragments"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &binds.uniforms,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(UNIFORM_SIZE),
+                    }),
+                },
+                wgpu::BindGroupEntry { binding: 1, resource: list.stamps.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&list.tiles.view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&binds.shown) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&binds.built) },
+            ],
+        });
+        list.bind = Some((binds.clone(), bind.clone()));
+        Some(bind)
+    }
 }
+
+/// The fewest rows a fragment rule list's texture is made with.
+const RULE_ROWS_LEAST: u32 = 16;
 
 /// A texture and its view.
 #[derive(Clone)]
@@ -580,8 +696,8 @@ pub(super) struct Tex {
 }
 
 impl Tex {
-    pub(super) fn new(device: &wgpu::Device, label: &str, width: u32, height: u32, format: wgpu::TextureFormat) -> Tex {
-        let texture = texture(device, label, width, height, format);
+    pub(super) fn new(gpu: &Gpu, label: &str, width: u32, height: u32, format: wgpu::TextureFormat) -> Tex {
+        let texture = texture(gpu, label, width, height, format);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Tex { texture, view }
     }
@@ -602,19 +718,19 @@ pub(super) enum Held {
 }
 
 impl Held {
-    pub(super) fn new(device: &wgpu::Device, wet_paint: bool) -> Held {
+    pub(super) fn new(gpu: &Gpu, wet_paint: bool) -> Held {
         if wet_paint {
-            let carried = |label| Tex::new(device, label, CARRIED_ROW, CARRIED_ROW, CARRY_FORMAT);
+            let carried = |label| Tex::new(gpu, label, CARRIED_ROW, CARRIED_ROW, CARRY_FORMAT);
             let rows = (WET_PLOTS_TEXELS as u32).div_ceil(PLOTS_ROW);
             Held::Wet {
                 carried: [carried("wet carried"), carried("wet carried")],
-                plots: Tex::new(device, "wet plots", PLOTS_ROW, rows, CARRY_FORMAT),
+                plots: Tex::new(gpu, "wet plots", PLOTS_ROW, rows, CARRY_FORMAT),
             }
         } else {
             Held::Smudge {
-                carry: Tex::new(device, "smudge carry", SMUDGE_GRID, 3 * SMUDGE_GRID, CARRY_FORMAT),
-                scratch: Tex::new(device, "smudge carry scratch", SMUDGE_GRID, SMUDGE_GRID, CARRY_FORMAT),
-                dull: Tex::new(device, "smudge dull", 2 * DULL_PARTS, 1, CARRY_FORMAT),
+                carry: Tex::new(gpu, "smudge carry", SMUDGE_GRID, 3 * SMUDGE_GRID, CARRY_FORMAT),
+                scratch: Tex::new(gpu, "smudge carry scratch", SMUDGE_GRID, SMUDGE_GRID, CARRY_FORMAT),
+                dull: Tex::new(gpu, "smudge dull", 2 * DULL_PARTS, 1, CARRY_FORMAT),
             }
         }
     }
@@ -624,6 +740,43 @@ impl Held {
             Held::Smudge { carry, scratch, dull } => vec![&carry.texture, &scratch.texture, &dull.texture],
             Held::Wet { carried: [a, b], plots } => vec![&a.texture, &b.texture, &plots.texture],
         }
+    }
+}
+
+/// Hands the stroke's carry textures `held` from copy `out` (what of its carry is kept goes aside) to
+/// copy `into` (what of its carry its piece reads comes back), as `smudge::hand_over` does buffers.
+fn hand_over(
+    gpu: &Gpu,
+    encoder: &mut wgpu::CommandEncoder,
+    held: &Held,
+    carries: &[Carry],
+    out: Option<(usize, Kept)>,
+    (into, needs): (usize, Kept),
+) {
+    let aside = |copy: usize| match carries.get(copy).and_then(|c| c.aside.as_ref()) {
+        Some(Aside::Texture(tex)) => Some(tex),
+        _ => None,
+    };
+    // where it lies: the grid's rows within that many cells of its middle, or the rows of the
+    // carried-over plot its texels take (in the copy's put aside, the same)
+    let kept_in = |kept: Kept| match (kept, held) {
+        (Kept::Cells(cells), Held::Smudge { carry, .. }) => {
+            let (cells, middle) = (cells.clamp(0, SMUDGE_REACH), SMUDGE_GRID as i32 / 2);
+            Some((carry, IRect::new(0, middle - cells, SMUDGE_GRID as i32, middle + cells + 1)))
+        }
+        (Kept::Plot { which, texels }, Held::Wet { carried, .. }) => {
+            let rows = texels.div_ceil(CARRIED_ROW).min(CARRIED_ROW);
+            carried.get(which.min(1) as usize).map(|t| (t, IRect::new(0, 0, CARRIED_ROW as i32, rows as i32)))
+        }
+        _ => None,
+    };
+    if let Some((copy, kept)) = out
+        && let (Some(aside), Some((tex, rect))) = (aside(copy), kept_in(kept))
+    {
+        copy_rect(gpu, encoder, tex, aside, rect, 0);
+    }
+    if let (Some(aside), Some((tex, rect))) = (aside(into), kept_in(needs)) {
+        copy_rect(gpu, encoder, aside, tex, rect, 0);
     }
 }
 
@@ -644,14 +797,14 @@ pub(super) struct FragWindow {
 }
 
 impl FragWindow {
-    fn new(device: &wgpu::Device, (width, height): (u32, u32), keeps: smudge::Keeps) -> FragWindow {
-        let pair = |label, format| [0, 1].map(|_| Tex::new(device, label, width, height, format));
+    fn new(gpu: &Gpu, (width, height): (u32, u32), keeps: smudge::Keeps) -> FragWindow {
+        let pair = |label, format| [0, 1].map(|_| Tex::new(gpu, label, width, height, format));
         FragWindow {
             work: pair("smudge layer", LAYER_FORMAT),
             grained: keeps.grained.then(|| pair("smudge grained", LAYER_FORMAT)),
             amount: keeps.amount.then(|| pair("smudge amount", AMOUNT_FORMAT)),
             shown: keeps.shown.then(|| pair("smudge shown", AMOUNT_FORMAT)),
-            before: Tex::new(device, "smudge window", width, height, LAYER_FORMAT),
+            before: Tex::new(gpu, "smudge window", width, height, LAYER_FORMAT),
         }
     }
 
@@ -714,11 +867,12 @@ fn draw_in(
 }
 
 /// `rect` of `from` copied into `to` at the same place, moved down by `down` rows there.
-fn copy_rect(encoder: &mut wgpu::CommandEncoder, from: &Tex, to: &Tex, rect: IRect, down: i32) {
+fn copy_rect(gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, from: &Tex, to: &Tex, rect: IRect, down: i32) {
     if rect.is_empty() {
         return;
     }
-    encoder.copy_texture_to_texture(
+    gpu.copy_texture_to_texture(
+        encoder,
         copy_at(&from.texture, rect.x0, rect.y0),
         copy_at(&to.texture, rect.x0, rect.y0 + down),
         extent(rect.width(), rect.height()),
@@ -740,11 +894,11 @@ fn part_corners(part: u32) -> [u32; 4] {
 
 impl Canvas {
     /// The stand-ins bound where a pass reads nothing, made the first time.
-    fn spares(&mut self, device: &wgpu::Device) -> &Spares {
+    fn spares(&mut self, gpu: &Gpu) -> &Spares {
         self.fragments.spares.get_or_insert_with(|| Spares {
-            eight: Tex::new(device, "spare", 1, 1, LAYER_FORMAT),
-            word: Tex::new(device, "spare", 1, 1, AMOUNT_FORMAT),
-            words: Tex::new(device, "spare", 1, 1, CARRY_FORMAT),
+            eight: Tex::new(gpu, "spare", 1, 1, LAYER_FORMAT),
+            word: Tex::new(gpu, "spare", 1, 1, AMOUNT_FORMAT),
+            words: Tex::new(gpu, "spare", 1, 1, CARRY_FORMAT),
         })
     }
 
@@ -760,6 +914,8 @@ impl Canvas {
         (brush, second): (&wgpu::BindGroup, Option<&wgpu::TextureView>),
     ) -> bool {
         let device = &gpu.device;
+        // the paper as it is now, which each wet stamp takes as it lays
+        let paper = self.paper_look();
         let reach = if reach.is_empty() { IRect::new(0, 0, 1, 1) } else { reach }.intersect(self.full());
         if reach.is_empty() || !self.fits_window(reach) {
             log::error!("smudging: {} by {} pixels is past what a window holds", reach.width(), reach.height());
@@ -770,9 +926,10 @@ impl Canvas {
         let (work, kept) = pieces.iter().fold((false, false), |(w, k), p| (w || p.work, k || p.kept));
         let count: usize = pieces.iter().map(|p| p.uniforms.len()).sum();
         self.smudge_uniform_room(gpu, params, count);
-        // the layer as it was is read by a glaze and paint put together, else not filled in
+        // the layer as it was is read by a glaze, paint laid apart and paint put together, else
+        // not filled in
         let before = pieces.iter().any(|p| {
-            p.uniforms.iter().any(|u| u.source_before == 1)
+            p.uniforms.iter().any(|u| u.source_before == 1 || u.laid_apart == 2)
                 || p.dispatches.iter().any(|d| matches!(d.0, smudge::Pipe::Synthesize))
         });
         if !self.window_in_fragments(gpu, encoder, (reach, before), &each) {
@@ -781,11 +938,14 @@ impl Canvas {
         let from_image = pieces.iter().any(|p| p.uniforms.iter().any(|u| u.source_image == 1));
         let pipelines = std::sync::Arc::clone(&self.pipelines);
         let Some(f) = pipelines.fragments.as_ref() else { return false };
-        let spares = self.spares(device);
+        let spares = self.spares(gpu);
         let (spare8, spare_word, spare_words) =
             (spares.eight.view.clone(), spares.word.view.clone(), spares.words.view.clone());
         let Some(smudge) = self.smudge.as_ref() else { return false };
         let (Some(window), Some(held)) = (smudge.frag_window.as_ref(), smudge.held.as_ref()) else { return false };
+        // where the carry goes from one of a symmetry's copies to another's
+        let (overs, resident) = carry_hand_overs(smudge.resident, pieces);
+        let mut overs = overs.into_iter().peekable();
         let uniform = |binding, buffer, size| wgpu::BindGroupEntry {
             binding,
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -816,6 +976,8 @@ impl Canvas {
                 // the image as last shown, for a stroke that picks up from it (else anything)
                 view(9, if from_image { &self.composite_view } else { before_view }),
                 view(10, &first(&window.shown).unwrap_or_else(|| spare_word.clone())),
+                // the paper's tile, which wet paint takes
+                view(11, &self.paper_view),
             ],
         });
         let carry_bind = |carry: &wgpu::TextureView, plots: &wgpu::TextureView| {
@@ -848,12 +1010,15 @@ impl Canvas {
             IRect::new(r.x0 - reach.x0, r.y0 - reach.y0, r.x1 - reach.x0, r.y1 - reach.y0)
         };
         let grid = SMUDGE_GRID as i32;
-        for piece in pieces {
+        for (k, piece) in pieces.iter().enumerate() {
+            if let Some((_, out, into)) = overs.next_if(|o| o.0 == k) {
+                hand_over(gpu, encoder, held, &smudge.carries, out, into);
+            }
             let laid: Vec<(u32, SmudgeUniform)> = piece
                 .uniforms
                 .iter()
                 .map(|u| {
-                    let u = SmudgeUniform { origin, stride, rows: reach.height(), ..*u };
+                    let u = SmudgeUniform { origin, stride, rows: reach.height(), paper, ..*u };
                     (params.push(&u), u)
                 })
                 .collect();
@@ -865,14 +1030,14 @@ impl Canvas {
                     (smudge::Pipe::Carry, Held::Smudge { carry, scratch, .. }) => {
                         let rect = cells(u.half, part_corners(u.part));
                         draw_in(encoder, "smudge carry", &f.carry, &[Some(&scratch.view)], rect, binds(&main));
-                        copy_rect(encoder, scratch, carry, rect, 0);
+                        copy_rect(gpu, encoder, scratch, carry, rect, 0);
                     }
                     (smudge::Pipe::Dull, Held::Smudge { carry, scratch, dull }) => {
                         let parts = IRect::new(0, 0, 2 * DULL_PARTS as i32, 1);
                         draw_in(encoder, "smudge dull part", &f.dull_part, &[Some(&dull.view)], parts, binds(&parted));
                         let one = IRect::new(0, 0, 1, 1);
                         draw_in(encoder, "smudge dull", &f.dull, &[Some(&scratch.view)], one, binds(&main));
-                        copy_rect(encoder, scratch, carry, one, 2 * grid);
+                        copy_rect(gpu, encoder, scratch, carry, one, 2 * grid);
                     }
                     (smudge::Pipe::BlurDown | smudge::Pipe::BlurAcross, Held::Smudge { carry, scratch, .. }) => {
                         let rect = cells(u.half, part_corners(smudge::WHOLE));
@@ -881,15 +1046,17 @@ impl Canvas {
                             _ => (&f.blur_across, 2 * grid),
                         };
                         draw_in(encoder, "smudge blur", pipeline, &[Some(&scratch.view)], rect, binds(&main));
-                        copy_rect(encoder, scratch, carry, rect, down);
+                        copy_rect(gpu, encoder, scratch, carry, rect, down);
                     }
-                    (smudge::Pipe::Deposit, _) => {
+                    (smudge::Pipe::Deposit | smudge::Pipe::DepositRun, _) => {
                         let rect = in_window(bbox);
                         let into = if u.laid_apart == 2 { window.grained.as_ref() } else { Some(&window.work) };
                         let Some([was, next]) = into else { continue };
                         let amount = window.amount.as_ref();
                         let shown = window.shown.as_ref();
-                        let [[alone, with_shown], [with_amount, with_both]] = &f.deposit;
+                        let variants =
+                            if matches!(pipe, smudge::Pipe::DepositRun) { &f.deposit_run } else { &f.deposit };
+                        let [[alone, with_shown], [with_amount, with_both]] = variants;
                         let pipeline = match (amount.is_some(), shown.is_some()) {
                             (false, false) => alone,
                             (false, true) => with_shown,
@@ -898,16 +1065,16 @@ impl Canvas {
                         };
                         let targets = [Some(&next.view), amount.map(|[_, n]| &n.view), shown.map(|[_, n]| &n.view)];
                         draw_in(encoder, "smudge deposit", pipeline, &targets, rect, binds(&main));
-                        copy_rect(encoder, next, was, rect, 0);
+                        copy_rect(gpu, encoder, next, was, rect, 0);
                         for [was, next] in [amount, shown].into_iter().flatten() {
-                            copy_rect(encoder, next, was, rect, 0);
+                            copy_rect(gpu, encoder, next, was, rect, 0);
                         }
                     }
                     (smudge::Pipe::Synthesize, _) => {
                         let rect = in_window(bbox);
                         let [was, next] = &window.work;
                         draw_in(encoder, "smudge synthesize", &f.synthesize, &[Some(&next.view)], rect, binds(&main));
-                        copy_rect(encoder, next, was, rect, 0);
+                        copy_rect(gpu, encoder, next, was, rect, 0);
                     }
                     (smudge::Pipe::WetPlots, Held::Wet { carried, plots }) => {
                         let Some(from) = plots_from.as_ref().and_then(|p| p.get(u.index as usize)) else { continue };
@@ -938,7 +1105,10 @@ impl Canvas {
                 }
             }
         }
-        self.window_out_fragments(encoder, reach, writes, (work, kept));
+        if let Some(smudge) = self.smudge.as_mut() {
+            smudge.resident = resident;
+        }
+        self.window_out_fragments(gpu, encoder, reach, writes, (work, kept));
         true
     }
 
@@ -964,11 +1134,14 @@ impl Canvas {
         if smudge.stalled {
             return false;
         }
-        let keeps = smudge.keeps;
+        let (keeps, tile_side) = (smudge.keeps, smudge.tile);
         let (width, height) = (reach.width(), reach.height());
         let small = smudge.frag_window.as_ref().is_none_or(|w| !w.fits(width, height));
-        let mut missing: Vec<(u32, u32)> =
-            writes.iter().flat_map(|w| smudge::tiles_of(*w)).filter(|t| !smudge.tiles.contains_key(t)).collect();
+        let mut missing: Vec<(u32, u32)> = writes
+            .iter()
+            .flat_map(|w| smudge::tiles_of(*w, tile_side))
+            .filter(|t| !smudge.tiles.contains_key(t))
+            .collect();
         missing.sort_unstable();
         missing.dedup();
         if small || !missing.is_empty() {
@@ -976,8 +1149,8 @@ impl Canvas {
             let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
             // grown in steps, so a stroke that reaches further doesn't make them every frame
             let side = |n: u32, of: u32| n.next_multiple_of(256).min(of).max(n);
-            let window = small.then(|| FragWindow::new(device, (side(width, canvas_w), side(height, canvas_h)), keeps));
-            let tile = |label, format| texture(device, label, smudge::TILE, smudge::TILE, format);
+            let window = small.then(|| FragWindow::new(gpu, (side(width, canvas_w), side(height, canvas_h)), keeps));
+            let tile = |label, format| texture(gpu, label, tile_side, tile_side, format);
             let made: Vec<((u32, u32), smudge::Tile)> = missing
                 .iter()
                 .map(|&at| {
@@ -1008,12 +1181,13 @@ impl Canvas {
             }
             for (at, tile) in made {
                 // the layer there as it was: the stroke hasn't written to it yet
-                let r = smudge::tile_rect(at).intersect(full);
+                let r = smudge::tile_rect(at, tile_side).intersect(full);
                 let kept = std::iter::once((&layer.texture, &tile.before))
                     .chain(tile.grained.iter().map(|g| (&layer.texture, g)))
                     .chain(also.iter().copied().zip(&tile.more));
                 for (from, into) in kept {
-                    encoder.copy_texture_to_texture(
+                    gpu.copy_texture_to_texture(
+                        encoder,
                         copy_at(from, r.x0, r.y0),
                         copy_at(into, 0, 0),
                         extent(r.width(), r.height()),
@@ -1028,7 +1202,7 @@ impl Canvas {
         // the layer as the stroke has left it, and as it was where the stroke hasn't been
         let from_layer = copy_at(&layer.texture, reach.x0, reach.y0);
         let mut from_layer_into =
-            |to: &Tex| encoder.copy_texture_to_texture(from_layer, copy_at(&to.texture, 0, 0), size);
+            |to: &Tex| gpu.copy_texture_to_texture(encoder, from_layer, copy_at(&to.texture, 0, 0), size);
         from_layer_into(&window.work[0]);
         if before {
             from_layer_into(&window.before);
@@ -1045,17 +1219,18 @@ impl Canvas {
             ));
         }
         // what the stroke keeps where it has been
-        for at in smudge::tiles_of(reach) {
+        for at in smudge::tiles_of(reach, tile_side) {
             let Some(tile) = smudge.tiles.get(&at) else { continue };
-            let r = smudge::tile_rect(at).intersect(reach);
+            let r = smudge::tile_rect(at, tile_side).intersect(reach);
             if r.is_empty() {
                 continue;
             }
-            let t = smudge::tile_rect(at);
+            let t = smudge::tile_rect(at, tile_side);
             let (x, y, size) = (r.x0 - t.x0, r.y0 - t.y0, extent(r.width(), r.height()));
             let (wx, wy) = (r.x0 - reach.x0, r.y0 - reach.y0);
             if before {
-                encoder.copy_texture_to_texture(
+                gpu.copy_texture_to_texture(
+                    encoder,
                     copy_at(&tile.before, x, y),
                     copy_at(&window.before.texture, wx, wy),
                     size,
@@ -1064,7 +1239,7 @@ impl Canvas {
             let kept = [(&tile.grained, &window.grained), (&tile.amount, &window.amount), (&tile.shown, &window.shown)];
             for (kept, pair) in kept {
                 if let (Some(kept), Some([to, _])) = (kept, pair) {
-                    encoder.copy_texture_to_texture(copy_at(kept, x, y), copy_at(&to.texture, wx, wy), size);
+                    gpu.copy_texture_to_texture(encoder, copy_at(kept, x, y), copy_at(&to.texture, wx, wy), size);
                 }
             }
         }
@@ -1076,6 +1251,7 @@ impl Canvas {
     /// into the stroke's tiles if they changed what it keeps (`kept`).
     fn window_out_fragments(
         &mut self,
+        gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
         reach: IRect,
         changed: IRect,
@@ -1090,7 +1266,8 @@ impl Canvas {
             copy_at(&w.texture, r.x0 - reach.x0, r.y0 - reach.y0)
         }
         if work {
-            encoder.copy_texture_to_texture(
+            gpu.copy_texture_to_texture(
+                encoder,
                 from(&window.work[0], changed, reach),
                 copy_at(&layer.texture, changed.x0, changed.y0),
                 extent(changed.width(), changed.height()),
@@ -1100,9 +1277,9 @@ impl Canvas {
         if !kept {
             return;
         }
-        for at in smudge::tiles_of(changed) {
+        for at in smudge::tiles_of(changed, smudge.tile) {
             let Some(tile) = smudge.tiles.get(&at) else { continue };
-            let t = smudge::tile_rect(at);
+            let t = smudge::tile_rect(at, smudge.tile);
             let r = t.intersect(changed);
             if r.is_empty() {
                 continue;
@@ -1111,7 +1288,7 @@ impl Canvas {
             let kept = [(&tile.grained, &window.grained), (&tile.amount, &window.amount), (&tile.shown, &window.shown)];
             for (kept, pair) in kept {
                 if let (Some(kept), Some([w, _])) = (kept, pair) {
-                    encoder.copy_texture_to_texture(from(w, r, reach), copy_at(kept, x, y), size);
+                    gpu.copy_texture_to_texture(encoder, from(w, r, reach), copy_at(kept, x, y), size);
                 }
             }
         }
@@ -1192,12 +1369,12 @@ impl Canvas {
                 // each way up to the next size a little over, to do this seldom
                 let wide = old.as_ref().map_or(0, |s| s.width).max(area_w.next_multiple_of(128)).min(width);
                 let high = old.as_ref().map_or(0, |s| s.height).max(area_h.next_multiple_of(128)).min(height);
-                let sums = |_| Tex::new(device, "liquify sums", wide, high, LIQUIFY_SUMS_FORMAT);
+                let sums = |_| Tex::new(gpu, "liquify sums", wide, high, LIQUIFY_SUMS_FORMAT);
                 LiquifyBitsScratch {
                     width: wide,
                     height: high,
                     sums: [0, 1].map(sums),
-                    next: Tex::new(device, "liquify step", wide, high, LIQUIFY_FIELD_FORMAT),
+                    next: Tex::new(gpu, "liquify step", wide, high, LIQUIFY_FIELD_FORMAT),
                 }
             }
         };
@@ -1257,7 +1434,8 @@ impl Canvas {
             ],
         });
         pass(encoder, "liquify step", &bits.step, &scratch.next, &reads);
-        encoder.copy_texture_to_texture(
+        gpu.copy_texture_to_texture(
+            encoder,
             scratch.next.texture.as_image_copy(),
             wgpu::TexelCopyTextureInfo {
                 texture: &field.texture,

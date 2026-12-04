@@ -59,31 +59,30 @@ jobs:
           set -o pipefail
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
-      # Give every CI APK a strictly increasing versionCode, starting above the copied 0.0.7-beta.
-      # Gradle derives versionCode from this version and checks the matching property.
-      - name: Resolve CI version
+      # Use the version pair maintained in android/gradle.properties. Gradle validates
+      # the base versionCode and derives the final ABI-specific APK code itself.
+      - name: Resolve project version
         id: version
         shell: bash
         run: |
-          n=$((GITHUB_RUN_NUMBER + 1))
-          patch=$((7 + (n - 1) / 98))
-          pre=$(((n - 1) % 98 + 1))
-          base=$((patch * 100 + pre))
-          echo "name=0.0.${patch}-beta.${pre}" >> "$GITHUB_OUTPUT"
-          echo "code=$base" >> "$GITHUB_OUTPUT"
-
-      - name: Configure release signing key
-        if: ${{ github.ref == 'refs/heads/russian' && github.actor == github.repository_owner && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
-        env:
-          KEYSTORE_BASE64: ${{ secrets.PROCRAFT_KEYSTORE_BASE64 }}
-        shell: bash
-        run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/procraft-release.p12"
-            echo "PROCRAFT_KEYSTORE=$RUNNER_TEMP/procraft-release.p12" >> "$GITHUB_ENV"
-          else
-            echo "::warning::No PROCRAFT_KEYSTORE_BASE64 secret. APK will use the runner's temporary Android debug key; it will not update an install signed with a different key."
+          APP_VERSION="$(sed -n 's/^procraft.version=//p' android/gradle.properties | tail -n 1)"
+          APP_VERSION_CODE="$(sed -n 's/^procraft.versionCode=//p' android/gradle.properties | tail -n 1)"
+          if [[ -z "$APP_VERSION" || ! "$APP_VERSION_CODE" =~ ^[0-9]+$ ]]; then
+            echo "Missing or invalid procraft.version / procraft.versionCode in android/gradle.properties" >&2
+            exit 1
           fi
+          APK_VERSION_CODE=$((APP_VERSION_CODE * 10 + 2))
+          {
+            echo "name=$APP_VERSION"
+            echo "base_code=$APP_VERSION_CODE"
+            echo "apk_code=$APK_VERSION_CODE"
+          } >> "$GITHUB_OUTPUT"
+          {
+            printf '### Russian Android APK build\n'
+            printf -- '- Version: `%s`\n' "$APP_VERSION"
+            printf -- '- Base versionCode: `%s`\n' "$APP_VERSION_CODE"
+            printf -- '- arm64 APK versionCode: `%s`\n' "$APK_VERSION_CODE"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
@@ -96,7 +95,7 @@ jobs:
           PROCRAFT_KEY_ALIAS: ${{ secrets.PROCRAFT_KEY_ALIAS }}
           PROCRAFT_KEY_PASSWORD: ${{ secrets.PROCRAFT_KEY_PASSWORD }}
           APP_VERSION: ${{ steps.version.outputs.name }}
-          APP_VERSION_CODE: ${{ steps.version.outputs.code }}
+          APP_VERSION_CODE: ${{ steps.version.outputs.base_code }}
         run: |
           ./gradlew --no-daemon :app:assembleRelease :app:lintRelease \
             -Pprocraft.abis=arm64-v8a \
@@ -110,7 +109,7 @@ jobs:
         working-directory: android
         env:
           APP_VERSION: ${{ steps.version.outputs.name }}
-          APP_VERSION_CODE: ${{ steps.version.outputs.code }}
+          APP_VERSION_CODE: ${{ steps.version.outputs.base_code }}
         run: |
           ./gradlew --no-daemon :app:assembleRelease :app:lintRelease \
             -Pprocraft.abis=arm64-v8a \
@@ -120,8 +119,11 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/dist"
           cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/dist/ProCraft-RU-Demo-arm64.apk"
 
-      - name: Verify APK packages and signatures
+      - name: Verify APK packages, signatures and version
         shell: bash
+        env:
+          EXPECTED_VERSION: ${{ steps.version.outputs.name }}
+          EXPECTED_APK_VERSION_CODE: ${{ steps.version.outputs.apk_code }}
         run: |
           AAPT="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)aapt"
           APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)apksigner"
@@ -136,8 +138,17 @@ jobs:
               *) echo "Unexpected APK filename: $name" >&2; exit 1 ;;
             esac
             "$APKSIGNER" verify --verbose "$APK"
-            "$AAPT" dump badging "$APK" | grep -F "package: name='$EXPECTED_PACKAGE'" >/dev/null || {
+            BADGING="$("$AAPT" dump badging "$APK")"
+            grep -F "package: name='$EXPECTED_PACKAGE'" <<< "$BADGING" >/dev/null || {
               echo "Unexpected package ID in $name; expected $EXPECTED_PACKAGE" >&2
+              exit 1
+            }
+            grep -F "versionCode='$EXPECTED_APK_VERSION_CODE'" <<< "$BADGING" >/dev/null || {
+              echo "Unexpected versionCode in $name; expected $EXPECTED_APK_VERSION_CODE" >&2
+              exit 1
+            }
+            grep -F "versionName='$EXPECTED_VERSION'" <<< "$BADGING" >/dev/null || {
+              echo "Unexpected versionName in $name; expected $EXPECTED_VERSION" >&2
               exit 1
             }
           done
