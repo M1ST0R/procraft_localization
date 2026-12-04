@@ -60,7 +60,7 @@ The scheduled workflow runs every Monday at 09:00 UTC. It checks:
 - commits and changed paths since the last reviewed baseline;
 - which large areas changed: Android, iPad/iOS, Rust engine/core/GPU, Desktop, plugins, assets and tooling.
 
-The report appears in the Actions run summary and as the `ProCraft-upstream-update-report` artifact. It is also possible to run the monitor manually from the Actions tab.
+The report appears in the Actions run summary and as the `ProCraft-upstream-update-report` artifact. The GitHub Compare API returns at most 300 changed paths; when that cap is reached, the report marks its path/category breakdown as partial and links to the full upstream comparison. It is also possible to run the monitor manually from the Actions tab.
 
 The baseline is stored in `.github/upstream.json`. It currently records `v0.0.8-beta` and commit `b5486737a9fe26b6e50b361505b0e838bb05b307`.
 

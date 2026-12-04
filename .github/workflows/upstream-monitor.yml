@@ -42,7 +42,6 @@ jobs:
         if: steps.monitor.outputs.updates_available == 'true'
         env:
           AHEAD: ${{ steps.monitor.outputs.upstream_ahead }}
-          HEAD: ${{ steps.monitor.outputs.upstream_head }}
         run: |
           echo "::warning title=ProCraft upstream has updates::$AHEAD commit(s) ahead of the reviewed baseline. Review the report artifact; no merge was performed."
 

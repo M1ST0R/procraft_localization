@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -164,10 +164,16 @@ def build_report(
         "## Change volume",
         "",
         f"- Commits ahead: {ahead_by}",
-        f"- Files returned by GitHub compare: {len(files)}",
-        f"- Total changed files reported by compare: {comparison.get('files_count', len(files))}",
+        f"- Changed paths returned by GitHub compare: {len(files)}",
         "",
-        "## Areas affected",
+    ])
+    if len(files) >= 300:
+        report.extend([
+            "**Coverage warning:** GitHub Compare API returned its 300-file limit. The complete number of changed files is unknown from this response; area counts below describe only the returned subset.",
+            "",
+        ])
+    report.extend([
+        "## Areas represented in returned paths",
         "",
     ])
     if sorted_categories:
@@ -183,7 +189,7 @@ def build_report(
         deletions = int(item.get("deletions") or 0)
         report.append(f"- `{filename}` — {state}, +{additions}/-{deletions}")
     if len(files) > 100:
-        report.append(f"- ... and {len(files) - 100} more path(s). See the compare link.")
+        report.append(f"- ... and {len(files) - 100} more returned path(s). See the compare link; the API may cap the full file list at 300.")
     if not files:
         report.append("- No changed paths were returned.")
 
@@ -233,6 +239,13 @@ def main() -> int:
         while (url := next_link(links)) is not None:
             page, links = api_get(url)
             changed_files.extend(page.get("files") or [])
+        # Defensive de-duplication in case a GitHub API page repeats file entries.
+        files_by_path = {
+            item["filename"]: item
+            for item in changed_files
+            if item.get("filename")
+        }
+        changed_files = list(files_by_path.values())
 
         if comparison.get("status") == "diverged" or int(comparison.get("behind_by") or 0) > 0:
             # Keep the report, but make the monitor red: it must not mislabel a diverged baseline
