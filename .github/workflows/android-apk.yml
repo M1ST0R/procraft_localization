@@ -86,10 +86,10 @@ jobs:
             echo "apk_code=$APK_VERSION_CODE"
           } >> "$GITHUB_OUTPUT"
           {
-            echo "### Android APK build"
-            echo "- Version: `$APP_VERSION`"
-            echo "- Base versionCode: `$APP_VERSION_CODE`"
-            echo "- arm64 APK versionCode: `$APK_VERSION_CODE`"
+            printf '### Android APK build\n'
+            printf -- '- Version: `%s`\n' "$APP_VERSION"
+            printf -- '- Base versionCode: `%s`\n' "$APP_VERSION_CODE"
+            printf -- '- arm64 APK versionCode: `%s`\n' "$APK_VERSION_CODE"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set up Gradle
