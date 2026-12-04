@@ -138,6 +138,19 @@ impl Alert {
         self.open
     }
 
+    /// Up again at once, whole, just as it was (after an answer that keeps it asking).
+    pub fn reopen(&mut self) {
+        self.open = true;
+        let came_in = std::time::Duration::from_secs_f32(IN);
+        self.since = Some(Instant::now().checked_sub(came_in).unwrap_or_else(Instant::now));
+    }
+
+    /// What it asks, or last asked.
+    #[cfg(test)]
+    pub fn asking(&self) -> Option<&Asking> {
+        self.asking.as_ref()
+    }
+
     fn close(&mut self) {
         self.open = false;
         self.since = Some(Instant::now());
@@ -176,7 +189,7 @@ impl Alert {
         let need = BUTTON_WIDTH * buttons + BUTTON_GAP * (buttons - 1.0) + SIDE * 2.0;
         let widest = |s: &str, size: f32, weight: Weight| {
             s.lines()
-                .map(|l| crate::look::text_width(&measure, l, size, weight))
+                .map(|l| measure.layout_no_wrap(l.to_owned(), weight.font(size), argb(INK)).size().x)
                 .fold(0.0, f32::max)
         };
         let title = widest(&asking.title, 26.0, Weight::Bold) + if asking.icon.is_some() { 24.0 + 8.0 } else { 0.0 };
@@ -214,7 +227,7 @@ impl Alert {
             let ink = argb(INK);
             // the title, after its icon, centred
             let title_y = panel.top() + 21.0 + 31.0 / 2.0;
-            let words = crate::look::text_width(painter, &asking.title, 26.0, Weight::Bold);
+            let words = painter.layout_no_wrap(asking.title.clone(), Weight::Bold.font(26.0), ink).size().x;
             let icon_w = if asking.icon.is_some() { 24.0 + 8.0 } else { 0.0 };
             let left = panel.center().x - (icon_w + words) / 2.0;
             if let Some(icon) = asking.icon {

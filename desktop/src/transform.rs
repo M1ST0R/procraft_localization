@@ -567,7 +567,8 @@ fn toolbar_rect(ctx: &egui::Context, count: usize, roomy: f32, icon: f32) -> (Re
         pos2(screen.center().x - fit.width / 2.0, screen.bottom() - TOOLBAR_BOTTOM - TOOLBAR_HEIGHT),
         vec2(fit.width, TOOLBAR_HEIGHT),
     );
-    (bar, fit)
+    // (floating, where the layout has it: its buttons and the popovers pointing at them with it)
+    (crate::panel::bottom_rect(ctx, bar), fit)
 }
 
 /// Where a popover over button `index` of a toolbar of `count` (`roomy` wide with room) points:
@@ -706,7 +707,7 @@ fn button_centre(bar: Rect, button: f32, index: usize, count: usize) -> f32 {
 
 /// A segment's name, 13 across.
 fn label_width(ui: &Ui, label: &str) -> f32 {
-    crate::look::text_width(ui.painter(), label, 13.0, Weight::Regular)
+    ui.painter().layout_no_wrap(label.into(), Weight::Regular.font(13.0), Color32::WHITE).size().x
 }
 
 /// The room round a segment's icon and name, and between segments: as measured, or tightened

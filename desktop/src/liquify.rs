@@ -67,7 +67,10 @@ impl Liquify {
         let screen = ctx.content_rect();
         let wide = screen.width() > screen.height();
         let (w, h) = if wide { WIDE } else { UPRIGHT };
-        let rect = Rect::from_min_size(pos2(screen.center().x - w / 2.0, screen.bottom() - PANEL_RISE - h), vec2(w, h));
+        let rect = crate::panel::bottom_rect(
+            ctx,
+            Rect::from_min_size(pos2(screen.center().x - w / 2.0, screen.bottom() - PANEL_RISE - h), vec2(w, h)),
+        );
         // the popovers point at a button: the first (the way) upright, Adjust (the ninth) wide
         let (tip_x, tip_y) = if wide {
             (rect.left() + 86.0 + 94.0 * 8.0 + 37.5, rect.top() + 28.0)
@@ -160,7 +163,7 @@ impl Liquify {
         {
             let b = cell(k);
             ui.painter().rect_filled(b, 20, fill);
-            let words = crate::look::text_width(ui.painter(), label, 15.0, Weight::Regular);
+            let words = ui.painter().layout_no_wrap(label.into(), Weight::Regular.font(15.0), tint).size().x;
             let left = b.center().x - (size + gap + words) / 2.0;
             look.icon(ui, glyph, pos2(left + size / 2.0, b.center().y), size, tint);
             text(
@@ -300,18 +303,12 @@ fn button(
 ) -> bool {
     let cell = Rect::from_min_size(at, vec2(75.0, 60.0));
     look.icon(ui, glyph, pos2(cell.center().x, cell.top() + 9.0), size, argb(ink));
-    let label_width = crate::look::text_width(ui.painter(), label, 13.0, Weight::Regular);
-    let font_size = if label_width > cell.width() - 6.0 {
-        (13.0 * (cell.width() - 6.0) / label_width).max(9.0)
-    } else {
-        13.0
-    };
     text(
         ui.painter(),
         pos2(cell.center().x, cell.top() + 22.0),
         Align2::CENTER_TOP,
         label,
-        font_size,
+        13.0,
         Weight::Regular,
         argb(words),
     );

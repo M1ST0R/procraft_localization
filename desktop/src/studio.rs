@@ -730,9 +730,11 @@ pub struct Studio {
     randomise_tapped: bool,
     /// The frame the pad menu opened in (the press that opened it doesn't close it).
     pad_menu_frame: u64,
-    /// The brush's sample stroke, and when it is drawn again.
+    /// The brush's sample stroke, when it is drawn again, and the one being drawn on a thread of its
+    /// own (a plugin's brush engine may take seconds over a brush's first).
     preview: Option<TextureHandle>,
     preview_due: Option<Instant>,
+    preview_drawing: Option<std::sync::mpsc::Receiver<Option<egui::ColorImage>>>,
     /// The source images, by kind; the Disclosure cards open.
     sources: HashMap<String, TextureHandle>,
     open_cards: HashSet<&'static str>,
@@ -1050,9 +1052,19 @@ impl Studio {
             return None;
         }
         self.plugin_rows = plugin_rows(&prefs.plugins);
-        if self.preview_due.is_some_and(|due| Instant::now() >= due) {
+        if let Some(drawing) = &self.preview_drawing {
+            match drawing.try_recv() {
+                Ok(image) => {
+                    self.preview = image.map(|i| ctx.load_texture("studio preview", i, egui::TextureOptions::LINEAR));
+                    self.preview_drawing = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(50)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.preview_drawing = None,
+            }
+        }
+        if self.preview_due.is_some_and(|due| Instant::now() >= due) && self.preview_drawing.is_none() {
             self.preview_due = None;
-            self.preview = brush_preview(ctx, session);
+            self.preview_drawing = brush_preview(session);
         } else if let Some(due) = self.preview_due {
             ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
         }
@@ -1427,15 +1439,7 @@ impl Studio {
                         ui.painter().rect_filled(cell, 15, argb(pc::ACCENT));
                     }
                     let ink = if on { Color32::WHITE } else { argb(DIM) };
-                    let translated = crate::translation::translate(label).into_owned();
-                    let base_width = crate::look::text_width(ui.painter(), label, 13.0, Weight::Regular);
-                    let max_text_width = (cell.width() - 40.0).max(1.0);
-                    let font_size = if base_width > max_text_width {
-                        (13.0 * max_text_width / base_width).max(9.0)
-                    } else {
-                        13.0
-                    };
-                    let galley = ui.painter().layout_no_wrap(translated, Weight::Regular.font(font_size), ink);
+                    let galley = ui.painter().layout_no_wrap((*label).to_owned(), Weight::Regular.font(13.0), ink);
                     let left = cell.center().x - (30.0 + 2.0 + galley.size().x) / 2.0;
                     look.icon(ui, icon, pos2(left + 15.0, cell.center().y), 30.0, ink);
                     ui.painter().galley(pos2(left + 32.0, cell.center().y - galley.size().y / 2.0), galley, ink);
@@ -1663,8 +1667,8 @@ impl Studio {
         let response = ui.interact(area, ui.scope_id().with("pad"), Sense::click_and_drag());
         self.pad_input(ui, &response, area);
         // Drawing Pad
-        let drawing_pad = crate::translation::translate("Drawing Pad").into_owned();
-        let galley = ui.painter().layout_no_wrap(drawing_pad, Weight::SemiBold.font(16.0), argb(BUTTON_INK));
+        let galley =
+            ui.painter().layout_no_wrap("Drawing Pad".to_owned(), Weight::SemiBold.font(16.0), argb(BUTTON_INK));
         let button =
             Rect::from_min_size(area.min + vec2(21.0, 21.0), vec2(9.0 + 26.0 + 6.0 + galley.size().x + 13.0, 43.0));
         ui.painter().rect_filled(button, 21.5, argb(BUTTON));
@@ -1687,8 +1691,8 @@ impl Studio {
         text(ui.painter(), cancel.center(), Align2::CENTER_CENTER, "Cancel", 17.0, Weight::Regular, argb(BUTTON_INK));
         // a plugin's: the brush set at random
         if randomises {
-            let randomise = crate::translation::translate("Randomise").into_owned();
-            let galley = ui.painter().layout_no_wrap(randomise, Weight::Regular.font(17.0), argb(BUTTON_INK));
+            let galley =
+                ui.painter().layout_no_wrap("Randomise".to_owned(), Weight::Regular.font(17.0), argb(BUTTON_INK));
             let width = galley.size().x + 32.0;
             let button = Rect::from_min_size(pos2(cancel.left() - 13.0 - width, cancel.top()), vec2(width, 43.0));
             ui.painter().rect_filled(button, 21.5, argb(BUTTON));
@@ -2040,12 +2044,20 @@ fn control_height(c: &Control, width: f32) -> f32 {
     }
 }
 
-/// The brush's sample stroke for the Preview page's card.
-fn brush_preview(ctx: &egui::Context, session: &CanvasSession) -> Option<TextureHandle> {
-    let b = session.current_brush();
-    let t = session.brush_preview(b.set, b.index, 1060, 324)?;
-    let image = egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
-    Some(ctx.load_texture("studio preview", image, egui::TextureOptions::LINEAR))
+/// The brush's sample stroke for the Preview page's card, drawn on a thread of its own: the
+/// interface never waits on it (a plugin's brush engine may take seconds over a brush's first).
+fn brush_preview(session: &Arc<CanvasSession>) -> Option<std::sync::mpsc::Receiver<Option<egui::ColorImage>>> {
+    let (done, drawing) = std::sync::mpsc::channel();
+    let session = Arc::clone(session);
+    let thread = std::thread::Builder::new().name("studio preview".into());
+    let started = thread.spawn(move || {
+        let b = session.current_brush();
+        let image = session
+            .brush_preview(b.set, b.index, 1060, 324)
+            .map(|t| egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba));
+        let _ = done.send(image);
+    });
+    started.ok().map(|_| drawing)
 }
 
 /// A blend mode's name, as the picker shows it (a file may give the grain a layer mode its list
@@ -2086,7 +2098,6 @@ fn studio_slider(
     } else {
         argb(VALUE_OFF)
     };
-    let shown = crate::translation::translate(&shown).into_owned();
     let galley = ui.painter().layout_no_wrap(shown, Weight::Regular.font(16.0), ink);
     let pill_w = (galley.size().x + 26.0).max(73.0);
     let pill = Rect::from_min_size(pos2(line.right() - pill_w, line.top()), vec2(pill_w, 28.0));
@@ -2105,7 +2116,7 @@ fn studio_slider(
     let room = pill.left() - 12.0 - line.left();
     let mut size = 17.0;
     while size > 17.0 * 0.6
-        && crate::look::text_width(ui.painter(), label, size, Weight::Regular) > room
+        && ui.painter().layout_no_wrap(label.to_owned(), Weight::Regular.font(size), Color32::WHITE).size().x > room
     {
         size -= 0.5;
     }

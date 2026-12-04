@@ -119,11 +119,12 @@ pub fn menu(
     let content = panel::ARROW_HEIGHT + 52.0 + 8.0 + rows + 10.0;
     let height = content.min(screen.bottom() - MENU_BOTTOM_MARGIN - top);
     let rect = Rect::from_min_size(pos2(left, top), vec2(MENU_WIDTH, height));
+    let rect = panel::hung_rect(ctx, rect, content, MENU_BOTTOM_MARGIN);
     let mut tapped = None;
     panel::area(ctx, Id::unique("adjustments menu"), rect).show(ctx, |ui| {
         ui.allocate_rect(rect, Sense::click());
         panel::frame(ui, look, "adjustments frame", rect, arrow_x, backdrops);
-        let body = panel::body(rect);
+        let body = panel::body_in(ui.ctx(), rect);
         // a 52 header, the title's capitals from 28.5 below the panel's top; the groups 8 into the
         // list under it
         if showing_filters {
@@ -391,7 +392,7 @@ fn bar_in(ui: &Ui, look: &mut Look, shown: &AdjustShown, a: Adjustment, band: Re
     let swiped = procraft_core::adjustment_swiped(a);
     let paintable = procraft_core::adjustment_paintable(a);
     let amount = format!("{}%", (shown.amount * 100.0).round() as i32);
-    let measure = |s: &str, size: f32, w: Weight| crate::look::text_width(painter, s, size, w);
+    let measure = |s: &str, size: f32, w: Weight| painter.layout_no_wrap(s.into(), w.font(size), ink).size().x;
     let width = 33.0
         + measure(&label, 17.0, Weight::Bold)
         + if swiped { 3.0 + measure(&amount, 14.0, Weight::Regular) } else { 0.0 }
@@ -426,7 +427,7 @@ pub(crate) fn layer_opacity_bar(ctx: &egui::Context, opacity: f32, top: f32) {
             painter.rect_filled(band, 0, argb(MODE_BAR));
             let ink = argb(MODE_TEXT);
             let amount = format!("{}%", (opacity * 100.0).round() as i32);
-            let measure = |s: &str, size: f32, w: Weight| crate::look::text_width(painter, s, size, w);
+            let measure = |s: &str, size: f32, w: Weight| painter.layout_no_wrap(s.into(), w.font(size), ink).size().x;
             let width = 33.0 + measure("Opacity", 17.0, Weight::Bold) + 3.0 + measure(&amount, 14.0, Weight::Regular);
             let x = band.center().x - width / 2.0;
             opacity_glyph(painter, pos2(x + 16.5, band.center().y), ink, argb(MODE_BAR));
@@ -510,7 +511,10 @@ fn hsb_panel(ctx: &egui::Context, session: &CanvasSession, shown: &AdjustShown) 
     let screen = ctx.content_rect();
     let wide = screen.width() > screen.height();
     let size = if wide { vec2(961.0, 95.0) } else { vec2(532.0, 220.0) };
-    let rect = Rect::from_min_size(pos2(screen.center().x - size.x / 2.0, screen.bottom() - PANEL_RISE - size.y), size);
+    let rect = crate::panel::bottom_rect(
+        ctx,
+        Rect::from_min_size(pos2(screen.center().x - size.x / 2.0, screen.bottom() - PANEL_RISE - size.y), size),
+    );
     let [h, s, b] = [0, 1, 2].map(|i| shown.hsb.get(i).copied().unwrap_or(0.5));
     egui::Area::new(Id::unique("hsb panel")).fixed_pos(rect.min).order(Order::Foreground).show(ctx, |ui| {
         ui.allocate_rect(rect, Sense::click());
@@ -616,6 +620,8 @@ mod tests {
             kinds: Vec::new(),
             layer_kinds: Vec::new(),
             permissions: Vec::new(),
+            features: Vec::new(),
+            top: Vec::new(),
         }
     }
 
