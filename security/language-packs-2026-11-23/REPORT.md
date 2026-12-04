@@ -51,7 +51,7 @@ Reviewed controls include a 5 MiB file limit, 20,000 string entries, source-key 
 ### F-05 — Desktop pack writes are not atomic
 **Severity:** Low (integrity/recovery hardening) — **Implemented; cross-platform runtime verification pending**
 
-Desktop pack storage now writes to a uniquely named temporary file in the same directory, flushes it with `sync_all`, then replaces the destination in one filesystem operation. Unix uses same-directory `rename`; Windows uses `MoveFileExW` with replace-existing and write-through flags. A failed write to the temporary file removes that temporary file and leaves the previous pack untouched. A regression test covers this failure path. Windows replacement behavior still requires a native Windows build/test before closing the finding as fully verified.
+Desktop pack storage now writes to a `tempfile::NamedTempFile` in the same directory, flushes it with `sync_all`, then calls the crate's safe `persist()` API to replace the destination atomically on Windows and Unix. This avoids application-local unsafe FFI while preserving same-filesystem replacement. A failed write to the temporary file removes that temporary file and leaves the previous pack untouched. A regression test covers this failure path. Windows replacement behavior still requires a native Windows build/test before closing the finding as fully verified.
 
 ### F-06 — Community desktop installers originally shared upstream package identities
 **Severity:** High (installation isolation/compatibility; not a code-execution vulnerability) — **Fix implemented, verification pending**

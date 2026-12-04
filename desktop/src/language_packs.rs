@@ -286,25 +286,20 @@ where
 {
     let parent = path.parent().ok_or_else(|| "Invalid storage path.".to_owned())?;
     std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)
-        .map_err(|error| error.to_string())?.as_nanos();
-    let temporary = path.with_extension(format!("tmp-{}-{nonce}", std::process::id()));
 
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
+    // Keep the temporary file on the same filesystem as the destination. tempfile's
+    // persist() performs an atomic replacement on both Windows and Unix without local
+    // unsafe code; write and fsync the complete contents before publishing the name.
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
         .map_err(|error| format!("Could not create a temporary file: {error}"))?;
-    if let Err(error) = write_content(&mut file, content).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(&temporary);
+    if let Err(error) = write_content(temporary.as_file_mut(), content)
+        .and_then(|()| temporary.as_file().sync_all())
+    {
         return Err(format!("Could not write a temporary file: {error}"));
     }
-    drop(file);
 
-    replace_file(&temporary, path).map_err(|error| {
-        let _ = std::fs::remove_file(&temporary);
-        format!("Could not atomically replace the file: {error}")
+    temporary.persist(path).map_err(|error| {
+        format!("Could not atomically replace the file: {}", error.error)
     })?;
 
     // Persist the directory entry on Unix where directory fsync is supported.
@@ -314,39 +309,6 @@ where
     }
 
     Ok(())
-}
-
-#[cfg(windows)]
-fn replace_file(temporary: &Path, destination: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    #[link(name = "Kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(existing_name: *const u16, new_name: *const u16, flags: u32) -> i32;
-    }
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-    let source: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
-    let target: Vec<u16> = destination.as_os_str().encode_wide().chain(Some(0)).collect();
-    // Both paths are created in the same directory, so replacement stays on one volume.
-    let replaced = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            target.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if replaced == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-fn replace_file(temporary: &Path, destination: &Path) -> std::io::Result<()> {
-    std::fs::rename(temporary, destination)
 }
 
 fn save_pack(pack: &LanguagePack) -> Result<(), String> {
