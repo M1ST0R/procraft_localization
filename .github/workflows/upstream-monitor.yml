@@ -1,0 +1,49 @@
+name: Upstream update monitor
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-monitor
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check official ProCraft upstream
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check upstream releases and commits
+        id: monitor
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist
+          python3 tools/check_upstream_updates.py \
+            --report dist/upstream-update-report.md \
+            --github-output "$GITHUB_OUTPUT" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Annotate available updates
+        if: steps.monitor.outputs.updates_available == 'true'
+        env:
+          AHEAD: ${{ steps.monitor.outputs.upstream_ahead }}
+          HEAD: ${{ steps.monitor.outputs.upstream_head }}
+        run: |
+          echo "::warning title=ProCraft upstream has updates::$AHEAD commit(s) ahead of the reviewed baseline. Review the report artifact; no merge was performed."
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ProCraft-upstream-update-report
+          path: dist/upstream-update-report.md
+          if-no-files-found: warn
+          retention-days: 30

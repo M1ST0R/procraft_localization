@@ -2,24 +2,29 @@
 
 This repository has two branches with different purposes:
 
-- `main` — Lang Pack Demo: built-in Russian translations, the Community Language Packs editor and the full sample pack.
-- `russian` — Russian Edition: a separate Russian UI build without the Language Packs manager.
+- `main` — Community Language Packs edition: built-in English/Russian, the Language Manager, editor, custom `.procraft-lang` packs and Community Hub catalogue.
+- `russian` — Russian Edition: a Russian-only UI build without the Language Manager, Community Hub or pack editor.
 
-Keep the branches separate. Do not copy one branch over the other.
+Keep the branches separate. Never copy one branch over the other. The supported branch set is exactly `main` and `russian`.
 
-## Main branch — Lang Pack Demo
+## Main branch — Community Language Packs
 
-- [CI — translation coverage and Android checks](https://github.com/M1ST0R/procraft_localization/actions/workflows/ci.yml?query=branch%3Amain)
+- [CI — translation, formatting, Clippy and tests](https://github.com/M1ST0R/procraft_localization/actions/workflows/ci.yml?query=branch%3Amain)
 - [Android ARM64 APK](https://github.com/M1ST0R/procraft_localization/actions/workflows/android-apk.yml?query=branch%3Amain)
 - [Windows and Linux Desktop packages](https://github.com/M1ST0R/procraft_localization/actions/workflows/desktop-build.yml?query=branch%3Amain)
+- [iPadOS build and simulator checks](https://github.com/M1ST0R/procraft_localization/actions/workflows/ipad.yml?query=branch%3Amain)
+- [Weekly upstream update monitor](https://github.com/M1ST0R/procraft_localization/actions/workflows/upstream-monitor.yml)
 
-Artifacts are retained for 30 days. Download them from a successful workflow run.
+The Android and Desktop workflows publish test artifacts, not GitHub Releases. Artifacts are retained for 30 days.
 
-- Android artifact: `ProCraft-LangPack-Android-arm64` (debug-signed test APK).
-- Windows artifact: `ProCraft-LangPack-Windows-x64` (MSI and portable ZIP).
-- Linux artifact: `ProCraft-LangPack-Linux-x86_64` (AppImage, DEB and tar.gz).
+- Android: `ProCraft-LangPack-Android-arm64` (debug-signed test APK, package ID `io.github.artcraftandroid.procraft.ru.demo`).
+- Windows: `ProCraft-LangPack-Windows-x64` (MSI and portable ZIP).
+- Linux: `ProCraft-LangPack-Linux-x86_64` (AppImage, DEB and tar.gz).
+- iPadOS: `ipados-unsigned-ipa` (unsigned IPA; cannot be installed as-is without signing).
 
-The CI workflow audits all 1,377 catalog entries, checks identical Android/Desktop Russian values, validates the full sample pack and its JSON preview, then runs Android lint and unit tests.
+The Android workflow reads `procraft.version` and `procraft.versionCode` from `android/gradle.properties`. For the current `0.0.8-beta` source version, the base code is `801`; the arm64 APK code is `8012`. The workflow verifies the APK's signature, package ID, version name, version code and SHA-256 checksum.
+
+The iPad workflow runs automatically only when iOS/shared Rust/plugin/assets code changes, or when started manually. It does not publish releases.
 
 ## Russian branch — Russian Edition
 
@@ -44,23 +49,42 @@ Secrets, if release signing is configured:
 
 Keep the keystore and passwords in secure offline backups. Losing the key prevents updating installs signed with that key.
 
-## Update from upstream — safe procedure
+## Upstream update monitoring
 
-Do not replace either community branch with a fresh upstream checkout, and do not merge `main` into `russian` or vice versa. Preserve community changes and merge the exact upstream release tag into each maintained branch separately.
+The official upstream repository is `bearcraft-studios/procraft` (the project moved from `artcraft-android/procraft`).
 
-The repository includes `tools/merge_upstream_release.sh` on both branches. It requires a clean working tree, checks the selected branch, fetches the exact upstream tag `v0.0.8-beta` and stages a no-commit merge. It does not push, create a branch or resolve conflicts automatically.
+The scheduled workflow runs every Monday at 09:00 UTC. It checks:
 
-Run this locally from a clone of the repository.
+- the latest published upstream release;
+- the current upstream branch HEAD and commit date;
+- commits and changed paths since the last reviewed baseline;
+- which large areas changed: Android, iPad/iOS, Rust engine/core/GPU, Desktop, plugins, assets and tooling.
+
+The report appears in the Actions run summary and as the `ProCraft-upstream-update-report` artifact. It is also possible to run the monitor manually from the Actions tab.
+
+The baseline is stored in `.github/upstream.json`. It currently records `v0.0.8-beta` and commit `b5486737a9fe26b6e50b361505b0e838bb05b307`.
+
+**The monitor is report-only.** It does not merge upstream code, create branches, change the baseline, commit or push. A new upstream release or a series of unreleased commits is a review signal, not permission to import it automatically.
+
+## Safe upstream integration
+
+Do not replace either community branch with a fresh upstream checkout. Preserve community changes and merge an exact upstream release tag into each maintained branch separately. Never merge `main` into `russian` or vice versa.
+
+The helper `tools/merge_upstream_release.sh` requires a clean working tree, checks the selected branch, validates the requested version tag, and fetches it from the official upstream. It stages a no-commit merge and leaves conflicts for manual resolution. It does not push, create branches, publish releases or update the monitoring baseline.
+
+Run locally in PowerShell's Git Bash, WSL or another Bash environment from a clone of this repository.
 
 **Community Language Packs — main**
 
 ```bash
 git switch main
 git pull --ff-only origin main
-bash tools/merge_upstream_release.sh main
+bash tools/merge_upstream_release.sh main vX.Y.Z
 ```
 
-Resolve conflicts manually. Keep upstream engine/brush/plugin behavior, then reapply the relevant localization changes in the existing wrappers and preserve the Language Manager, catalogue, built-in Russian, Hub validation and pack schemas.
+Replace `vX.Y.Z` with the exact upstream release tag selected for review.
+
+Resolve conflicts manually. Keep upstream engine/brush/plugin behavior, then reapply localization changes in the existing wrappers. Preserve the Language Manager, catalogue, built-in English/Russian, local edit protection, backups, Hub validation and pack schemas.
 
 Run the checks before committing:
 
@@ -74,25 +98,27 @@ cargo test --locked -p procraft-desktop language_packs::tests
 cargo test --locked -p procraft-core --lib project::signature_tests
 ```
 
-Then run the Android unit tests/lint, build the APK and run Windows/Linux Desktop packaging. Update the shared Android/Desktop source catalog and `catalog_version` only after reviewing the upstream UI strings. Revalidate every published pack and preserve the format-v1 contract unless its serialization actually changes.
+Then run Android unit tests/lint and build Android, Windows and Linux packages in GitHub Actions. Update the shared Android/Desktop source catalog and `catalog_version` only after reviewing upstream UI strings. Revalidate every published pack and preserve the format-v1 contract unless its serialization actually changes.
 
 Commit and push only after all checks pass:
 
 ```bash
-git commit -m "Merge upstream v0.0.8-beta"
+git commit -m "Merge upstream vX.Y.Z"
 git push origin main
 ```
 
+After the integration passes all checks and is accepted, update `.github/upstream.json` to the actual upstream release tag and commit now included in `main`. Do not advance it merely because a merge was started.
+
 **Russian Edition — russian**
 
-Repeat the procedure from a clean `russian` checkout:
+Repeat the procedure from a clean `russian` checkout, using the same reviewed upstream tag:
 
 ```bash
 git switch russian
 git pull --ff-only origin russian
-bash tools/merge_upstream_release.sh russian
+bash tools/merge_upstream_release.sh russian vX.Y.Z
 ```
 
-Preserve the Russian-only build and its dictionary; do not copy the Community Language Packs demo or editor into this edition. Run Russian CI, Android APK and Desktop packaging before committing and pushing.
+Preserve the Russian-only build and its dictionary; do not copy the Community Language Packs demo, manager, Hub or editor into this edition. Run Russian CI, Android APK and Desktop packaging before committing and pushing.
 
-The upstream release changes brush importing, default brushes, dual/mixing brushes, rendering and plugin code. After builds pass, manually smoke-test brush imports (including Krita), default brush loading, pressure/smoothing, dual/mixing brushes, brush sounds, export/import and plugin loading on Android and Desktop. The upstream iPad IPA is not a build produced by this fork.
+After each upstream integration, smoke-test brush imports (including Krita), default brush loading, pressure/smoothing, dual/mixing brushes, brush sounds, export/import and plugin loading on Android and Desktop. The iPad workflow is a test artifact, not a published/signed app.

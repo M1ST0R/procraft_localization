@@ -34,12 +34,22 @@ jobs:
         run: python3 tools/check_translation_coverage.py
       - name: Validate Community Translation Hub index and packages
         run: python3 tools/check_community_hub.py
-      - name: Validate upstream merge helper syntax
-        run: bash -n tools/merge_upstream_release.sh
-
+      - name: Validate maintenance scripts
+        run: |
+          bash -n tools/merge_upstream_release.sh
+          python3 tools/check_upstream_updates.py --help
+      - name: Validate shell and Python source syntax
+        run: |
+          bash -n tools/merge_upstream_release.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          for name in ("tools/check_upstream_updates.py", "tools/check_translation_coverage.py", "tools/check_community_hub.py"):
+              compile(Path(name).read_text(encoding="utf-8"), name, "exec")
+              print(f"Syntax OK: {name}")
+          PY
 
   rust-quality:
-    name: Rust workspace Clippy
+    name: Rust formatting and workspace Clippy
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -48,8 +58,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned commit 2026-11-15
         with:
           toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
+          components: clippy,rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Rust formatting
+        run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 

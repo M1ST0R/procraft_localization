@@ -2,16 +2,22 @@
 set -euo pipefail
 
 TARGET_BRANCH="${1:-}"
-UPSTREAM_URL="https://github.com/artcraft-android/procraft.git"
-RELEASE_TAG="v0.0.8-beta"
+RELEASE_TAG="${2:-}"
+UPSTREAM_URL="https://github.com/bearcraft-studios/procraft.git"
 
 usage() {
-  echo "Usage: $0 main|russian" >&2
+  echo "Usage: $0 main|russian <upstream-release-tag>" >&2
+  echo "Example: $0 main v0.0.8-beta" >&2
   echo "Run from a clean checkout of the selected branch." >&2
 }
 
-if [[ "$TARGET_BRANCH" != "main" && "$TARGET_BRANCH" != "russian" ]]; then
+if [[ "$TARGET_BRANCH" != "main" && "$TARGET_BRANCH" != "russian" ]] || [[ -z "$RELEASE_TAG" ]]; then
   usage
+  exit 2
+fi
+
+if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+  echo "Refusing: '$RELEASE_TAG' does not look like a version tag." >&2
   exit 2
 fi
 
@@ -28,44 +34,67 @@ fi
 
 if git remote get-url upstream >/dev/null 2>&1; then
   REMOTE_URL="$(git remote get-url upstream)"
-  if [[ "$REMOTE_URL" != *"artcraft-android/procraft"* ]]; then
-    echo "Refusing: 'upstream' points to '$REMOTE_URL', not the official ProCraft repository." >&2
-    exit 2
-  fi
+  case "$REMOTE_URL" in
+    *github.com/bearcraft-studios/procraft*|*github.com/artcraft-android/procraft*)
+      # The upstream project moved from artcraft-android to bearcraft-studios.
+      git remote set-url upstream "$UPSTREAM_URL"
+      ;;
+    *)
+      echo "Refusing: 'upstream' points to '$REMOTE_URL', not the official ProCraft repository." >&2
+      exit 2
+      ;;
+  esac
 else
   git remote add upstream "$UPSTREAM_URL"
 fi
 
-echo "Fetching official release tag $RELEASE_TAG..."
-git fetch upstream "+refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+echo "Fetching official release tag $RELEASE_TAG from $UPSTREAM_URL..."
+git fetch upstream "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+UPSTREAM_COMMIT="$(git rev-parse "$RELEASE_TAG^{commit}")"
 
-if git merge-base --is-ancestor "$RELEASE_TAG" HEAD; then
-  echo "The selected branch already contains $RELEASE_TAG."
+if git merge-base --is-ancestor "$UPSTREAM_COMMIT" HEAD; then
+  echo "The selected branch already contains $RELEASE_TAG ($UPSTREAM_COMMIT)."
   exit 0
 fi
 
-echo "Merging $RELEASE_TAG into $TARGET_BRANCH without committing yet."
+echo "Merging $RELEASE_TAG ($UPSTREAM_COMMIT) into $TARGET_BRANCH without committing yet."
 echo "Conflicts, if any, must be resolved manually to preserve localization changes."
-git merge --no-ff --no-commit "$RELEASE_TAG"
+set +e
+git merge --no-ff --no-commit "$UPSTREAM_COMMIT"
+MERGE_STATUS=$?
+set -e
+
+if [[ "$MERGE_STATUS" -ne 0 ]] && ! git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+  echo "Merge could not be started (exit code $MERGE_STATUS)." >&2
+  exit "$MERGE_STATUS"
+fi
+
+if [[ "$MERGE_STATUS" -ne 0 ]]; then
+  echo "Merge stopped with conflicts. Resolve them; do not discard either side wholesale."
+else
+  echo "Merge staged successfully. Review the staged diff before committing."
+fi
 
 cat <<'EOF'
 
-Upstream merge is staged but NOT committed.
+The merge is staged and NOT committed. Review the complete diff and resolve conflicts manually.
 
-Review and resolve any conflicts, preserving community localization and translation-pack
-features. Then run the applicable checks:
-
-  python3 tools/check_translation_coverage.py
+Common checks:
+  cargo fmt --all -- --check
   cargo clippy --locked --workspace --all-targets -- -D warnings
   cargo test --locked -p procraft-desktop translation::tests
   cargo test --locked -p procraft-desktop language_packs::tests
   cargo test --locked -p procraft-core --lib project::signature_tests
 
 On main, also run:
+  python3 tools/check_translation_coverage.py
   python3 tools/check_community_hub.py
 
-Run Android unit tests and packaging CI as well. If the checks pass, commit the merge:
-  git commit -m "Merge upstream v0.0.8-beta"
+Then run Android unit tests/lint and build Android + Windows/Linux packages in GitHub Actions.
+On russian, verify the Russian-only UI, package ID and signing behavior; do not copy the Lang Pack
+manager, Community Hub or editor from main.
 
-The script intentionally does not push, force-update refs, or create temporary branches.
+After all checks pass, commit locally. The script does NOT push, force-update refs, create branches,
+resolve conflicts automatically, publish releases, or advance the monitoring baseline. Update
+.github/upstream.json only after the upstream integration has been reviewed and accepted.
 EOF
