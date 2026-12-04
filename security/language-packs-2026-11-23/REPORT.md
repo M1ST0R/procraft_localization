@@ -1,4 +1,4 @@
-# Security Review — Community Language Packs and Community Packaging
+# Self-review: scoped static security overview (not independently verified)
 
 **Review date:** 2026-11-23
 **Scope:** language-pack import/storage/activation/export paths, related Android manifest/FileProvider, CI permissions and community package isolation
