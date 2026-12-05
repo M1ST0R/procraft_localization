@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -62,6 +61,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
@@ -445,8 +446,12 @@ internal fun ToolbarButton(
             letterSpacing = 0.em,
             maxLines = 1,
             softWrap = false,
-            // a long name may run past the button
-            modifier = Modifier.align(Alignment.TopCenter).offset(y = 50.dp - labelSize.value.dp * CAP_MIDDLE).wrapContentWidth(unbounded = true),
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+            // Keep every caption inside its own button; translated labels must not overlap neighbours.
+            modifier = Modifier.align(Alignment.TopCenter)
+                .offset(y = 50.dp - labelSize.value.dp * CAP_MIDDLE)
+                .width((width - 4.dp).coerceAtLeast(0.dp)),
         )
     }
 }

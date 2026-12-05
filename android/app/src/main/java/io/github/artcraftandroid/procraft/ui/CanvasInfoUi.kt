@@ -141,7 +141,7 @@ fun CanvasInfo(vm: CanvasViewModel) {
     val about = remember(dir) { dir?.let { File(it, "about") } }
     val info = remember { vm.artworkInfo() }
     var page by remember { mutableIntStateOf(0) }
-    var name by remember { mutableStateOf(session.name()) }
+    var name by remember { mutableStateOf(session.name().let { if (it == "Untitled Artwork") "Работа без названия" else it }) }
     var author by remember { mutableStateOf(info?.author ?: "") }
     var photo by remember { mutableStateOf<ImageBitmap?>(about?.let { File(it, "photo.jpg") }?.takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path)?.asImageBitmap() }) }
     var newPhoto by remember { mutableStateOf<android.net.Uri?>(null) }

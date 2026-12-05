@@ -89,27 +89,28 @@ fun SelectionToolbar(vm: CanvasViewModel, screenWidth: Dp, modifier: Modifier = 
         },
     ) { w ->
         // a long name smaller only where the buttons are narrow
-        val long = if (w < SelectionButtonRoomy) 11.sp else 12.5.sp
+        val compact = w < SelectionButtonRoomy
+        val long = if (compact) 11.sp else 12.5.sp
         // selecting by colour always adds: Add shows chosen, and only the other ways can remove,
-        // and only from a selection there is
+        // and only from a selection there is. Compact captions keep the labels readable on tablets.
         val joins = vm.selectionKind != SelectionKind.AUTOMATIC
         val removable = joins && has
         ToolbarButton(PcIcons.SelectAdd, "Add", active = !removable || !vm.selectionRemoves, width = w, iconSize = 44.dp) {
             if (joins) vm.chooseSelectionRemoves(false)
         }
         ToolbarButton(PcIcons.SelectRemove, "Remove", active = removable && vm.selectionRemoves, enabled = removable, width = w, iconSize = 44.dp) { vm.chooseSelectionRemoves(true) }
-        ToolbarButton(PcIcons.Invert, "Invert", enabled = has, width = w, iconSize = 44.dp) { vm.invertSelection() }
-        ToolbarButton(PcIcons.SelectCopyPaste, "Copy & Paste", enabled = has || drawing, width = w, iconSize = 44.dp, labelSize = long) { vm.copySelectionToLayer() }
-        ToolbarButton(PcIcons.Feather, "Feather", active = vm.selectionPopup == SelectionPopup.FEATHER, enabled = has || drawing, width = w, iconSize = 44.dp) {
+        ToolbarButton(PcIcons.Invert, if (compact) "Инверт." else "Invert", enabled = has, width = w, iconSize = 44.dp) { vm.invertSelection() }
+        ToolbarButton(PcIcons.SelectCopyPaste, if (compact) "Копировать" else "Copy & Paste", enabled = has || drawing, width = w, iconSize = 44.dp, labelSize = long) { vm.copySelectionToLayer() }
+        ToolbarButton(PcIcons.Feather, if (compact) "Растуш." else "Feather", active = vm.selectionPopup == SelectionPopup.FEATHER, enabled = has || drawing, width = w, iconSize = 44.dp) {
             vm.openSelectionPopup(SelectionPopup.FEATHER)
         }
-        ToolbarButton(PcIcons.SaveLoad, "Save & Load", active = vm.selectionPopup == SelectionPopup.SAVED, enabled = has || drawing, width = w, iconSize = 44.dp, labelSize = long) {
+        ToolbarButton(PcIcons.SaveLoad, if (compact) "Сохранить" else "Save & Load", active = vm.selectionPopup == SelectionPopup.SAVED, enabled = has || drawing, width = w, iconSize = 44.dp, labelSize = long) {
             vm.openSelectionPopup(SelectionPopup.SAVED)
         }
-        ToolbarButton(PcIcons.ColorFill, "Color Fill", active = vm.colorFill, width = w, iconSize = 37.dp) { vm.toggleColorFill() }
+        ToolbarButton(PcIcons.ColorFill, if (compact) "Заливка" else "Color Fill", active = vm.colorFill, width = w, iconSize = 37.dp) { vm.toggleColorFill() }
         // on a model: a selection reaches every surface under it
         if (vm.modelOpen) ToolbarButton(PcIcons.XRay, "X-Ray", active = vm.selectionXRay, width = w, iconSize = 44.dp) { vm.toggleSelectionXRay() }
-        ToolbarButton(PcIcons.ClearSelection, "Clear", enabled = has || drawing, width = w, iconSize = 44.dp) { vm.clearSelection() }
+        ToolbarButton(PcIcons.ClearSelection, if (compact) "Очистить" else "Clear", enabled = has || drawing, width = w, iconSize = 44.dp) { vm.clearSelection() }
     }
 }
 
