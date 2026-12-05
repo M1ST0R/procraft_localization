@@ -287,9 +287,19 @@ where
     let parent = path.parent().ok_or_else(|| "Invalid storage path.".to_owned())?;
     std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
 
-    // Keep the temporary file on the same filesystem as the destination. tempfile's
-    // persist() performs an atomic replacement on both Windows and Unix without local
-    // unsafe code; write and fsync the complete contents before publishing the name.
+    // Keep the temporary file on the same filesystem as the destination. On Unix,
+    // use normal file-creation permissions (0666 filtered by the process umask) rather
+    // than tempfile's private 0600 default. persist() then retains the intended mode.
+    #[cfg(unix)]
+    let mut temporary = {
+        use std::os::unix::fs::PermissionsExt;
+
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o666))
+            .tempfile_in(parent)
+            .map_err(|error| format!("Could not create a temporary file: {error}"))?
+    };
+    #[cfg(not(unix))]
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
         .map_err(|error| format!("Could not create a temporary file: {error}"))?;
     if let Err(error) = write_content(temporary.as_file_mut(), content)
@@ -1389,6 +1399,39 @@ mod tests {
             .count();
         assert_eq!(remaining_files, 1, "temporary file should be removed");
         std::fs::remove_dir_all(&directory).expect("remove test directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persisted_pack_permissions_match_regular_files_under_umask() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("create test directory");
+        let destination = directory.path().join("es.community.procraft-lang");
+        write_atomic(&destination, b"language pack").expect("persist language pack");
+
+        let regular_file = directory.path().join("regular-file");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&regular_file)
+            .expect("create regular file");
+
+        let expected = std::fs::metadata(&regular_file)
+            .expect("read regular-file metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let actual = std::fs::metadata(&destination)
+            .expect("read language-pack metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+
+        assert_eq!(
+            actual, expected,
+            "persisted language packs should have the same permissions as regular files under the current umask",
+        );
     }
 
     #[test]
