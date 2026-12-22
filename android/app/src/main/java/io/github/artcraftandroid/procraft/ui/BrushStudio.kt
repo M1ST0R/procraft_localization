@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.message
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -27,7 +29,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text as MaterialText
 import androidx.compose.runtime.Composable
@@ -55,8 +56,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
-import android.content.res.Configuration
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -127,18 +126,25 @@ private val PadHeight = 510.dp
 private val TabsWidth = 81.dp
 
 /** The landscape studio's pages card (with its margin), its settings and the line after them. */
-private val PagesAndSettings = 330.dp + SettingsWidth + 1.dp
-
-/** The least the pad beside them needs: its Drawing Pad button and Cancel and Done, apart. */
-internal val PadLeast = 360.dp
+internal val PagesAndSettings = 330.dp + SettingsWidth + 1.dp
 
 /**
- * Whether the studio in a window [width] wide lays its pages, settings and pad side by side: in
- * landscape where the pad still has room for its buttons (on a phone held sideways it had about 80
- * across, and Done was squeezed to nothing), else the pages as a rail beside the pad over the
- * settings, as upright.
+ * The least the pad beside them needs: its buttons as measured, each in from its edge, with
+ * Cancel and Done's gap between them and the Drawing Pad button: 21 in, the Drawing Pad button
+ * (145), the gap (13), Cancel (73), the gap, Done (44), 20 in.
  */
-internal fun studioSideBySide(landscape: Boolean, width: Dp) = landscape && width >= PagesAndSettings + PadLeast
+internal val PadLeast = 21.dp + 145.dp + 13.dp + 73.dp + 13.dp + 44.dp + 20.dp
+
+/**
+ * Whether the studio in a window [width] × [height] lays its pages, settings and pad side by side:
+ * where the window is wider than tall (its own shape, not the screen's turn) and the pad beside
+ * them still has room for its buttons (on a phone held sideways it had about 80 across, and Done
+ * was squeezed to nothing); else the pages as a rail beside the pad over the settings, as upright.
+ */
+internal fun studioSideBySide(width: Dp, height: Dp) = width > height && width >= PagesAndSettings + PadLeast
+
+/** The studio is laid side by side (see [studioSideBySide]): its settings take that layout's shapes. */
+internal val LocalStudioSideBySide = androidx.compose.runtime.staticCompositionLocalOf { false }
 
 /**
  * How a slider reads; [SIZE] reads the size the control sets (the brush's most size × place^2.2) as a
@@ -181,148 +187,148 @@ class StudioTab(val name: String, val icon: ImageVector, val iconSize: Dp, val s
 private fun slider(key: String, label: String, shown: Shown = Shown.PERCENT, enabledBy: Pair<String, Int>? = null) =
     StudioControl.Slider(key, label, shown, enabledBy)
 private fun toggle(key: String, label: String, enabledBy: Pair<String, Int>? = null) = StudioControl.Toggle(key, label, enabledBy)
-private val FILTERING = listOf("No filtering", "Classic filtering", "Improved filtering")
+private val FILTERING get() = listOf(tr("No filtering"), tr("Classic filtering"), tr("Improved filtering"))
 private fun colorJitter(prefix: String, both: Boolean, brightness: String) = listOf(
-    slider("${prefix}_hue", "Hue", if (both) Shown.BOTH else Shown.PERCENT),
-    slider("${prefix}_saturation", "Saturation", if (both) Shown.BOTH else Shown.PERCENT),
+    slider("${prefix}_hue", tr("Hue"), if (both) Shown.BOTH else Shown.PERCENT),
+    slider("${prefix}_saturation", tr("Saturation"), if (both) Shown.BOTH else Shown.PERCENT),
     slider("${prefix}_brightness", brightness, if (both) Shown.BOTH else Shown.PERCENT),
 )
 
 /** The studio's tabs, in order, with what each shows. */
 val STUDIO_TABS: List<StudioTab> by lazy {
     listOf(
-        StudioTab("Stroke path", PcIcons.StudioStroke, 33.dp, listOf(
-            StudioSection("Stroke properties", listOf(
-                slider("spacing", "Spacing"), slider("spacing_jitter", "Spacing Jitter"), slider("jitter_lateral", "Jitter Lateral"),
-                slider("jitter_linear", "Jitter Linear"), slider("falloff", "Fall off"),
+        StudioTab(message("Stroke path"), PcIcons.StudioStroke, 33.dp, listOf(
+            StudioSection(tr("Stroke properties"), listOf(
+                slider("spacing", tr("Spacing")), slider("spacing_jitter", tr("Spacing Jitter")), slider("jitter_lateral", tr("Jitter Lateral")),
+                slider("jitter_linear", tr("Jitter Linear")), slider("falloff", tr("Fall off")),
             )),
         )),
-        StudioTab("Stabilization", PcIcons.StudioStabilize, 45.dp, listOf(
-            StudioSection("StreamLine", listOf(slider("streamline", "Amount"), slider("streamline_pressure", "Pressure"))),
-            StudioSection("Stabilization", listOf(slider("stabilization", "Amount"))),
-            StudioSection("Motion filtering", listOf(slider("motion_filtering", "Amount"), slider("motion_expression", "Expression"))),
+        StudioTab(message("Stabilization"), PcIcons.StudioStabilize, 45.dp, listOf(
+            StudioSection(tr("StreamLine"), listOf(slider("streamline", tr("Amount")), slider("streamline_pressure", tr("Pressure")))),
+            StudioSection(tr("Stabilization"), listOf(slider("stabilization", tr("Amount")))),
+            StudioSection(tr("Motion filtering"), listOf(slider("motion_filtering", tr("Amount")), slider("motion_expression", tr("Expression")))),
         )),
-        StudioTab("Taper", PcIcons.StudioTaper, 41.dp, listOf(
-            StudioSection("Pressure taper", listOf(
+        StudioTab(message("Taper"), PcIcons.StudioTaper, 41.dp, listOf(
+            StudioSection(tr("Pressure taper"), listOf(
                 StudioControl.TaperBar("pen_taper_start", "pen_taper_end", "pen_taper_link"),
-                slider("pen_taper_size", "Size"), slider("pen_taper_opacity", "Opacity"), slider("pen_taper_pressure", "Pressure"),
-                slider("pen_taper_tip", "Tip", Shown.TIP), toggle("pen_tip_animation", "Tip animation"),
+                slider("pen_taper_size", tr("Size")), slider("pen_taper_opacity", tr("Opacity")), slider("pen_taper_pressure", tr("Pressure")),
+                slider("pen_taper_tip", tr("Tip"), Shown.TIP), toggle("pen_tip_animation", tr("Tip animation")),
             )),
-            StudioSection("Touch taper", listOf(
+            StudioSection(tr("Touch taper"), listOf(
                 StudioControl.TaperBar("touch_taper_start", "touch_taper_end", "touch_taper_link"),
-                slider("touch_taper_size", "Size"), slider("touch_taper_opacity", "Opacity"), slider("touch_taper_tip", "Tip", Shown.TIP),
+                slider("touch_taper_size", tr("Size")), slider("touch_taper_opacity", tr("Opacity")), slider("touch_taper_tip", tr("Tip"), Shown.TIP),
             )),
-            StudioSection("Taper properties", listOf(toggle("classic_taper", "Classic taper"))),
+            StudioSection(tr("Taper properties"), listOf(toggle("classic_taper", tr("Classic taper")))),
         )),
-        StudioTab("Shape", PcIcons.StudioShape, 45.dp, listOf(
-            StudioSection(null, listOf(StudioControl.Source("Shape Source", SourceKind.SHAPE))),
-            StudioSection("Input style", listOf(
-                StudioControl.Choice("input_style", listOf("Touch only", "Azimuth", "Azimuth and barrel roll")),
+        StudioTab(message("Shape"), PcIcons.StudioShape, 45.dp, listOf(
+            StudioSection(null, listOf(StudioControl.Source(tr("Shape Source"), SourceKind.SHAPE))),
+            StudioSection(tr("Input style"), listOf(
+                StudioControl.Choice("input_style", listOf(tr("Touch only"), tr("Azimuth"), tr("Azimuth and barrel roll"))),
                 // only with the barrel roll to follow
-                toggle("relative_to_stroke", "Relative to stroke", enabledBy = "input_style" to 2),
+                toggle("relative_to_stroke", tr("Relative to stroke"), enabledBy = "input_style" to 2),
             )),
-            StudioSection("Touch properties", listOf(slider("shape_rotation", "Rotation", Shown.FOLLOW))),
-            StudioSection("Shape properties", listOf(
-                slider("scatter", "Scatter", Shown.TWICE), slider("count", "Count", Shown.COUNT), slider("count_jitter", "Count jitter"),
-                toggle("randomized", "Randomized"), toggle("flip_x", "Flip X"), toggle("flip_y", "Flip Y"),
-                StudioControl.Roundness, slider("pressure_roundness", "Pressure Roundness", Shown.BOTH),
-                slider("tilt_roundness", "Tilt roundness", Shown.BOTH), slider("roundness_jitter_y", "Roundness Vertical Jitter"),
-                slider("roundness_jitter_x", "Roundness Horizontal Jitter"),
+            StudioSection(tr("Touch properties"), listOf(slider("shape_rotation", tr("Rotation"), Shown.FOLLOW))),
+            StudioSection(tr("Shape properties"), listOf(
+                slider("scatter", tr("Scatter"), Shown.TWICE), slider("count", tr("Count"), Shown.COUNT), slider("count_jitter", tr("Count jitter")),
+                toggle("randomized", tr("Randomized")), toggle("flip_x", tr("Flip X")), toggle("flip_y", tr("Flip Y")),
+                StudioControl.Roundness, slider("pressure_roundness", tr("Pressure Roundness"), Shown.BOTH),
+                slider("tilt_roundness", tr("Tilt roundness"), Shown.BOTH), slider("roundness_jitter_y", tr("Roundness Vertical Jitter")),
+                slider("roundness_jitter_x", tr("Roundness Horizontal Jitter")),
             )),
-            StudioSection("Shape filtering", listOf(StudioControl.Choice("shape_filtering", FILTERING))),
+            StudioSection(tr("Shape filtering"), listOf(StudioControl.Choice("shape_filtering", FILTERING))),
         )),
-        StudioTab("Grain", PcIcons.StudioGrain, 45.dp, listOf(
-            StudioSection(null, listOf(StudioControl.Source("Grain Source", SourceKind.GRAIN))),
-            StudioSection("Grain behavior", listOf(
-                StudioControl.Kinds("grain_behavior", listOf(PcIcons.GrainMoving to "Moving", PcIcons.GrainTexturized to "Texturized")),
-                slider("grain_movement", "Movement", Shown.MOVEMENT), slider("grain_scale", "Scale"), slider("grain_zoom", "Zoom", Shown.ZOOM),
-                slider("grain_rotation", "Rotation", Shown.FOLLOW), slider("grain_depth", "Depth"), slider("grain_depth_min", "Depth minimum"),
-                slider("grain_depth_jitter", "Depth jitter"), toggle("grain_offset_jitter", "Offset jitter"),
-                StudioControl.Picker("grain_blend", "Blend mode"), slider("grain_brightness", "Brightness", Shown.BOTH),
-                slider("grain_contrast", "Contrast", Shown.BOTH),
+        StudioTab(message("Grain"), PcIcons.StudioGrain, 45.dp, listOf(
+            StudioSection(null, listOf(StudioControl.Source(tr("Grain Source"), SourceKind.GRAIN))),
+            StudioSection(tr("Grain behavior"), listOf(
+                StudioControl.Kinds("grain_behavior", listOf(PcIcons.GrainMoving to tr("Moving"), PcIcons.GrainTexturized to tr("Texturized"))),
+                slider("grain_movement", tr("Movement"), Shown.MOVEMENT), slider("grain_scale", tr("Scale")), slider("grain_zoom", tr("Zoom"), Shown.ZOOM),
+                slider("grain_rotation", tr("Rotation"), Shown.FOLLOW), slider("grain_depth", tr("Depth")), slider("grain_depth_min", tr("Depth minimum")),
+                slider("grain_depth_jitter", tr("Depth jitter")), toggle("grain_offset_jitter", tr("Offset jitter")),
+                StudioControl.Picker("grain_blend", tr("Blend mode")), slider("grain_brightness", tr("Brightness"), Shown.BOTH),
+                slider("grain_contrast", tr("Contrast"), Shown.BOTH),
             )),
-            StudioSection("Grain filtering", listOf(StudioControl.Choice("grain_filtering", FILTERING))),
-            StudioSection("3D grain behaviour", listOf(toggle("grain_follows_camera", "Grain follows camera"))),
+            StudioSection(tr("Grain filtering"), listOf(StudioControl.Choice("grain_filtering", FILTERING))),
+            StudioSection(tr("3D grain behaviour"), listOf(toggle("grain_follows_camera", tr("Grain follows camera")))),
         )),
-        StudioTab("Rendering", PcIcons.StudioRendering, 37.dp, listOf(
-            StudioSection("Rendering mode", listOf(
-                StudioControl.Choice("rendering_mode", listOf("Light Glaze", "Uniformed Glaze", "Intense Glaze", "Heavy Glaze", "Uniform Blending", "Intense Blending")),
+        StudioTab(message("Rendering"), PcIcons.StudioRendering, 37.dp, listOf(
+            StudioSection(tr("Rendering mode"), listOf(
+                StudioControl.Choice("rendering_mode", listOf(tr("Light Glaze"), tr("Uniformed Glaze"), tr("Intense Glaze"), tr("Heavy Glaze"), tr("Uniform Blending"), tr("Intense Blending"))),
             )),
-            StudioSection("Blending", listOf(
-                slider("flow", "Flow"), slider("wet_edges", "Wet edges"), slider("burnt_edges", "Burnt edges"),
-                StudioControl.Picker("burnt_blend", "Burnt edges mode"), StudioControl.Picker("blend_mode", "Blend mode"),
-                toggle("luminance_blending", "Luminance blending"), toggle("alpha_threshold", "Alpha Threshold"),
-                slider("alpha_threshold_amount", "Threshold Amount", enabledBy = "alpha_threshold" to 1),
+            StudioSection(tr("Blending"), listOf(
+                slider("flow", tr("Flow")), slider("wet_edges", tr("Wet edges")), slider("burnt_edges", tr("Burnt edges")),
+                StudioControl.Picker("burnt_blend", tr("Burnt edges mode")), StudioControl.Picker("blend_mode", tr("Blend mode")),
+                toggle("luminance_blending", tr("Luminance blending")), toggle("alpha_threshold", tr("Alpha Threshold")),
+                slider("alpha_threshold_amount", tr("Threshold Amount"), enabledBy = "alpha_threshold" to 1),
                 // only for a brush paired with another, which none are yet
-                toggle("classic_combine", "Classic Normal Combine mode", enabledBy = "dual_brush" to 1),
+                toggle("classic_combine", tr("Classic Normal Combine mode"), enabledBy = "dual_brush" to 1),
             )),
         )),
-        StudioTab("Wet Mix", PcIcons.StudioWet, 45.dp, listOf(
-            StudioSection("Wet mix", listOf(
-                slider("wet_dilution", "Dilution"), slider("wet_charge", "Charge", Shown.CHARGE), slider("wet_attack", "Attack"),
-                slider("wet_pull", "Pull"), slider("wet_grade", "Grade", Shown.GRADE), slider("wet_blur", "Blur"),
-                slider("wet_blur_jitter", "Blur jitter"), slider("wet_jitter", "Wetness jitter"),
+        StudioTab(message("Wet Mix"), PcIcons.StudioWet, 45.dp, listOf(
+            StudioSection(tr("Wet mix"), listOf(
+                slider("wet_dilution", tr("Dilution")), slider("wet_charge", tr("Charge"), Shown.CHARGE), slider("wet_attack", tr("Attack")),
+                slider("wet_pull", tr("Pull")), slider("wet_grade", tr("Grade"), Shown.GRADE), slider("wet_blur", tr("Blur")),
+                slider("wet_blur_jitter", tr("Blur jitter")), slider("wet_jitter", tr("Wetness jitter")),
             )),
         )),
-        StudioTab("Color dynamics", PcIcons.StudioColor, 41.dp, listOf(
-            StudioSection("Stamp color jitter", listOf(
-                slider("stamp_hue", "Hue"), slider("stamp_saturation", "Saturation"), slider("stamp_lightness", "Lightness"),
-                slider("stamp_darkness", "Darkness"), slider("stamp_secondary", "Secondary color"),
+        StudioTab(message("Color dynamics"), PcIcons.StudioColor, 41.dp, listOf(
+            StudioSection(tr("Stamp color jitter"), listOf(
+                slider("stamp_hue", tr("Hue")), slider("stamp_saturation", tr("Saturation")), slider("stamp_lightness", tr("Lightness")),
+                slider("stamp_darkness", tr("Darkness")), slider("stamp_secondary", tr("Secondary color")),
             )),
-            StudioSection("Stroke color jitter", listOf(
-                slider("stroke_hue", "Hue"), slider("stroke_saturation", "Saturation"), slider("stroke_lightness", "Lightness"),
-                slider("stroke_darkness", "Darkness"), slider("stroke_secondary", "Secondary color"),
+            StudioSection(tr("Stroke color jitter"), listOf(
+                slider("stroke_hue", tr("Hue")), slider("stroke_saturation", tr("Saturation")), slider("stroke_lightness", tr("Lightness")),
+                slider("stroke_darkness", tr("Darkness")), slider("stroke_secondary", tr("Secondary color")),
             )),
-            StudioSection("Color pressure", colorJitter("pressure", true, "Brightness") + slider("pressure_secondary", "Secondary Color")),
-            StudioSection("Color tilt", colorJitter("tilt", true, "Brightness") + slider("tilt_secondary", "Secondary Color")),
-            StudioSection("Color barrel roll", colorJitter("roll", false, "Brightness") + slider("roll_secondary", "Secondary Color")),
+            StudioSection(tr("Color pressure"), colorJitter("pressure", true, tr("Brightness")) + slider("pressure_secondary", tr("Secondary Color"))),
+            StudioSection(tr("Color tilt"), colorJitter("tilt", true, tr("Brightness")) + slider("tilt_secondary", tr("Secondary Color"))),
+            StudioSection(tr("Color barrel roll"), colorJitter("roll", false, tr("Brightness")) + slider("roll_secondary", tr("Secondary Color"))),
         )),
-        StudioTab("Dynamics", PcIcons.StudioDynamics, 37.dp, listOf(
-            StudioSection("Speed", listOf(slider("speed_size", "Size", Shown.BOTH), slider("speed_opacity", "Opacity", Shown.BOTH), slider("speed_spacing", "Spacing"))),
-            StudioSection("Jitter", listOf(slider("jitter_size", "Size"), slider("jitter_opacity", "Opacity"))),
+        StudioTab(message("Dynamics"), PcIcons.StudioDynamics, 37.dp, listOf(
+            StudioSection(tr("Speed"), listOf(slider("speed_size", tr("Size"), Shown.BOTH), slider("speed_opacity", tr("Opacity"), Shown.BOTH), slider("speed_spacing", tr("Spacing")))),
+            StudioSection(tr("Jitter"), listOf(slider("jitter_size", tr("Size")), slider("jitter_opacity", tr("Opacity")))),
         )),
-        StudioTab("Stylus", PcIcons.StudioStylus, 43.dp, listOf(
-            StudioSection("Pressure", listOf(
-                StudioControl.PressureCurve, slider("pressure_size", "Size", Shown.BOTH), slider("pressure_flow", "Opacity"),
-                slider("pressure_opacity", "Flow", Shown.BOTH), slider("pressure_bleed", "Bleed"),
+        StudioTab(message("Stylus"), PcIcons.StudioStylus, 43.dp, listOf(
+            StudioSection(tr("Pressure"), listOf(
+                StudioControl.PressureCurve, slider("pressure_size", tr("Size"), Shown.BOTH), slider("pressure_flow", tr("Opacity")),
+                slider("pressure_opacity", tr("Flow"), Shown.BOTH), slider("pressure_bleed", tr("Bleed")),
             )),
-            StudioSection("Tilt", listOf(
-                StudioControl.TiltAngle, slider("tilt_opacity", "Opacity"), slider("tilt_gradation", "Gradation"),
-                slider("tilt_bleed", "Bleed"), slider("tilt_size", "Size"), toggle("tilt_size_compression", "Size compression"),
+            StudioSection(tr("Tilt"), listOf(
+                StudioControl.TiltAngle, slider("tilt_opacity", tr("Opacity")), slider("tilt_gradation", tr("Gradation")),
+                slider("tilt_bleed", tr("Bleed")), slider("tilt_size", tr("Size")), toggle("tilt_size_compression", tr("Size compression")),
             )),
-            StudioSection("Barrel roll", listOf(slider("roll_size", "Size", Shown.BOTH), slider("roll_opacity", "Opacity"), slider("roll_bleed", "Bleed"))),
-            StudioSection("Cursor outline", listOf(StudioControl.Choice("cursor_outline", listOf("None", "Contrast", "Active color")))),
-            StudioSection("Hover", listOf(slider("hover_pressure", "Estimated pressure"))),
-            StudioSection("Hover fill", listOf(StudioControl.Choice("hover_fill", listOf("None", "Shape", "All")))),
+            StudioSection(tr("Barrel roll"), listOf(slider("roll_size", tr("Size"), Shown.BOTH), slider("roll_opacity", tr("Opacity")), slider("roll_bleed", tr("Bleed")))),
+            StudioSection(tr("Cursor outline"), listOf(StudioControl.Choice("cursor_outline", listOf(tr("None"), tr("Contrast"), tr("Active color"))))),
+            StudioSection(tr("Hover"), listOf(slider("hover_pressure", tr("Estimated pressure")))),
+            StudioSection(tr("Hover fill"), listOf(StudioControl.Choice("hover_fill", listOf(tr("None"), tr("Shape"), tr("All"))))),
         )),
-        StudioTab("Properties", PcIcons.StudioProperties, 49.dp, listOf(
-            StudioSection("Brush properties", listOf(toggle("orient_to_screen", "Orient to screen"), slider("smudge_pull", "Smudge Pull"))),
-            StudioSection("Brush behavior", listOf(
-                slider("max_size", "Maximum size", Shown.SIZE), slider("min_size", "Minimum size", Shown.SIZE),
-                slider("max_opacity", "Maximum opacity"), slider("min_opacity", "Minimum opacity"),
+        StudioTab(message("Properties"), PcIcons.StudioProperties, 49.dp, listOf(
+            StudioSection(tr("Brush properties"), listOf(toggle("orient_to_screen", tr("Orient to screen")), slider("smudge_pull", tr("Smudge Pull")))),
+            StudioSection(tr("Brush behavior"), listOf(
+                slider("max_size", tr("Maximum size"), Shown.SIZE), slider("min_size", tr("Minimum size"), Shown.SIZE),
+                slider("max_opacity", tr("Maximum opacity")), slider("min_opacity", tr("Minimum opacity")),
             )),
         )),
-        StudioTab("Materials", PcIcons.StudioMaterials, 29.dp, listOf(
-            StudioSection("3D Materials", listOf(
-                StudioControl.Disclosure("Metallic", listOf(
-                    slider("metallic_amount", "Amount", Shown.METAL), StudioControl.Source("Metallic Source", SourceKind.METALLIC),
-                    slider("metallic_scale", "Scale"),
+        StudioTab(message("Materials"), PcIcons.StudioMaterials, 29.dp, listOf(
+            StudioSection(tr("3D Materials"), listOf(
+                StudioControl.Disclosure(tr("Metallic"), listOf(
+                    slider("metallic_amount", tr("Amount"), Shown.METAL), StudioControl.Source(tr("Metallic Source"), SourceKind.METALLIC),
+                    slider("metallic_scale", tr("Scale")),
                 )),
-                StudioControl.Disclosure("Roughness", listOf(
-                    slider("roughness_amount", "Amount", Shown.GLOSS), StudioControl.Source("Roughness Source", SourceKind.ROUGHNESS),
-                    slider("roughness_scale", "Scale"),
+                StudioControl.Disclosure(tr("Roughness"), listOf(
+                    slider("roughness_amount", tr("Amount"), Shown.GLOSS), StudioControl.Source(tr("Roughness Source"), SourceKind.ROUGHNESS),
+                    slider("roughness_scale", tr("Scale")),
                 )),
             )),
         )),
-        StudioTab("Preview", PcIcons.StudioPreview, 45.dp, listOf(
-            StudioSection("Preview render", listOf(StudioControl.PreviewCard)),
-            StudioSection("Preview properties", listOf(
-                toggle("preview_stamp", "Use stamp preview"), slider("preview_size", "Size"), slider("preview_pressure_min", "Pressure Minimum"),
-                slider("preview_pressure_scale", "Pressure Scale", Shown.DOUBLE), toggle("preview_wet_mix", "Wet Mix"),
-                slider("preview_tilt_offset", "Tilt angle", Shown.BOTH),
+        StudioTab(message("Preview"), PcIcons.StudioPreview, 45.dp, listOf(
+            StudioSection(tr("Preview render"), listOf(StudioControl.PreviewCard)),
+            StudioSection(tr("Preview properties"), listOf(
+                toggle("preview_stamp", tr("Use stamp preview")), slider("preview_size", tr("Size")), slider("preview_pressure_min", tr("Pressure Minimum")),
+                slider("preview_pressure_scale", tr("Pressure Scale"), Shown.DOUBLE), toggle("preview_wet_mix", tr("Wet Mix")),
+                slider("preview_tilt_offset", tr("Tilt angle"), Shown.BOTH),
             )),
         )),
-        StudioTab("About this brush", PcIcons.StudioAbout, 45.dp, listOf(StudioSection(null, listOf(StudioControl.About)))),
+        StudioTab(message("About this brush"), PcIcons.StudioAbout, 45.dp, listOf(StudioSection(null, listOf(StudioControl.About)))),
     )
 }
 
@@ -400,7 +406,7 @@ private fun BlendPicker(vm: CanvasViewModel, c: StudioControl.Picker) {
     ) {
         Text(c.label, color = StudioDim, fontSize = 17.sp, maxLines = 1, modifier = Modifier.weight(1f))
         // a file may give the grain a layer mode the list leaves out
-        val name = (modes + vm.blendModeList).firstOrNull { it.id.toInt() == current }?.name ?: "Normal"
+        val name = (modes + vm.blendModeList).firstOrNull { it.id.toInt() == current }?.label ?: tr("Normal")
         Text(name, color = Pc.Accent, fontSize = 17.sp, maxLines = 1, modifier = Modifier.tap { open = true })
     }
     if (open) {
@@ -434,9 +440,9 @@ private fun StudioParts(vm: CanvasViewModel) {
     var parting by remember { mutableStateOf<Unit?>(null) }
     Alert(
         parting,
-        title = { "Uncombine these brushes?" },
-        message = { "The pair becomes two brushes again, side by side in the set. It can't be undone." },
-        action = "Uncombine",
+        title = { tr("Uncombine these brushes?") },
+        message = { tr("The pair becomes two brushes again, side by side in the set. It can't be undone.") },
+        action = tr("Uncombine"),
         destructive = false,
         icon = PcIcons.AlertQuestion,
         onCancel = { parting = null },
@@ -478,18 +484,18 @@ private fun StudioParts(vm: CanvasViewModel) {
             properties = androidx.compose.ui.window.PopupProperties(focusable = !list),
         ) {
             Column(Modifier.width(PartCardWidth).clip(RoundedCornerShape(12.dp)).background(StudioTabs), verticalArrangement = Arrangement.spacedBy(PartGap)) {
-                PartCard(vm, 0, "Primary", second = false)
+                PartCard(vm, 0, tr("Primary"), second = false)
                 Row(
                     Modifier.fillMaxWidth().height(CombineRow).onGloballyPositioned { rowY = it.boundsInWindow().center.y }.tap { list = true }.padding(start = 11.dp, end = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Combine Mode", color = StudioDim, fontSize = 17.sp, maxLines = 1, modifier = Modifier.weight(1f))
-                    val name = vm.combineBlendModeList.firstOrNull { it.id.toInt() == vm.studioCombineMode }?.name.orEmpty()
+                    Text(tr("Combine Mode"), color = StudioDim, fontSize = 17.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                    val name = vm.combineBlendModeList.firstOrNull { it.id.toInt() == vm.studioCombineMode }?.label.orEmpty()
                     Text(name, color = Pc.Accent, fontSize = 15.sp, maxLines = 1)
                     Spacer(Modifier.width(6.dp))
                     Icon(PcIcons.ChevronRight, contentDescription = null, tint = StudioDim, modifier = Modifier.size(24.dp))
                 }
-                PartCard(vm, 1, "Secondary", second = true, onHold = { callout = it })
+                PartCard(vm, 1, tr("Secondary"), second = true, onHold = { callout = it })
             }
         }
     }
@@ -515,7 +521,7 @@ private fun StudioParts(vm: CanvasViewModel) {
                 },
                 contentAlignment = Alignment.Center,
             ) {
-                Text("Uncombine", color = CalloutInk, fontSize = 15.sp, maxLines = 1)
+                Text(tr("Uncombine"), color = CalloutInk, fontSize = 15.sp, maxLines = 1)
             }
         }
     }
@@ -588,6 +594,8 @@ private fun BlendModeList(modes: List<io.github.artcraftandroid.procraft.core.Bl
         androidx.compose.foundation.lazy.LazyColumn(
             Modifier.size(ModeListWidth, height).shadow(24.dp, RoundedCornerShape(13.dp)).clip(RoundedCornerShape(13.dp)).background(ModeListFill),
             state = list,
+            flingBehavior = rememberScrollFling(),
+            overscrollEffect = rememberScrollEdges(),
         ) {
             items(modes.size) { i ->
                 val m = modes[i]
@@ -598,7 +606,7 @@ private fun BlendModeList(modes: List<io.github.artcraftandroid.procraft.core.Bl
                         .padding(start = 12.dp, end = 18.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(m.name, color = if (picked) Color.White else ModeListInk, fontSize = 17.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                    Text(m.label, color = if (picked) Color.White else ModeListInk, fontSize = 17.sp, maxLines = 1, modifier = Modifier.weight(1f))
                     // its 26 frame centred 31 in from the right
                     PcIcons.BlendGlyphs[m.name]?.let { Icon(it, contentDescription = null, tint = if (picked) Color.White else ModeListGlyph, modifier = Modifier.size(26.dp)) }
                 }
@@ -619,34 +627,34 @@ private fun shownValue(v: Float, shown: Shown, most: Float = 16f): String {
     val belowTop = "${(v * 100).roundToInt().coerceAtMost(99)}%"
     return when (shown) {
         Shown.PERCENT -> when {
-            v <= 0f -> "None"
-            v >= 1f -> "Max"
+            v <= 0f -> tr("None")
+            v >= 1f -> tr("Max")
             else -> between
         }
-        Shown.BOTH -> if (v >= 1f) "Max" else belowTop
+        Shown.BOTH -> if (v >= 1f) tr("Max") else belowTop
         // smoothing all the way
-        Shown.GRADE -> if (v >= 1f) "Smooth" else belowTop
+        Shown.GRADE -> if (v >= 1f) tr("Smooth") else belowTop
         // the control's middle reads as 100%
         Shown.DOUBLE -> "${(v * 200).roundToInt()}%"
         // as a percent, with the control's middle at 100%
         Shown.TWICE -> when {
-            v <= 0f -> "None"
-            v >= 1f -> "Max"
+            v <= 0f -> tr("None")
+            v >= 1f -> tr("Max")
             else -> "${(v * 200).roundToInt().coerceIn(1, 199)}%"
         }
         // turning with the stroke: all the way reads as following it
-        Shown.FOLLOW -> if (v >= 1f) "Follow stroke" else belowTop
+        Shown.FOLLOW -> if (v >= 1f) tr("Follow stroke") else belowTop
         Shown.COUNT -> "${1 + (v * 15).roundToInt()}"
-        Shown.TIP -> if (v <= 0f) "Sharp" else if (v >= 1f) "Blunt" else between
-        Shown.MOVEMENT -> if (v <= 0f) "Stamp" else if (v >= 1f) "Rolling" else between
-        Shown.ZOOM -> if (v <= 0f) "Follow size" else if (v >= 1f) "Cropped" else between
-        Shown.CHARGE -> if (v <= 0f) "Disabled" else if (v >= 1f) "Max" else between
-        Shown.METAL -> if (v <= 0f) "Non-Metallic" else if (v >= 1f) "Metallic" else between
-        Shown.GLOSS -> if (v <= 0f) "Glossy" else if (v >= 1f) "Matte" else between
+        Shown.TIP -> if (v <= 0f) tr("Sharp") else if (v >= 1f) tr("Blunt") else between
+        Shown.MOVEMENT -> if (v <= 0f) tr("Stamp") else if (v >= 1f) tr("Rolling") else between
+        Shown.ZOOM -> if (v <= 0f) tr("Follow size") else if (v >= 1f) tr("Cropped") else between
+        Shown.CHARGE -> if (v <= 0f) tr("Disabled") else if (v >= 1f) tr("Max") else between
+        Shown.METAL -> if (v <= 0f) tr("Non-Metallic") else if (v >= 1f) tr("Metallic") else between
+        Shown.GLOSS -> if (v <= 0f) tr("Glossy") else if (v >= 1f) tr("Matte") else between
         Shown.SIZE -> {
             val size = most * v.coerceIn(0f, 1f).toDouble().pow(2.2).toFloat()
             // Max only at the control's end: a size of more than a unit reads as its percent
-            if (v >= 1f) "Max" else if (size <= 0f) "None" else "${(size * 100).roundToInt()}%"
+            if (v >= 1f) tr("Max") else if (size <= 0f) tr("None") else "${(size * 100).roundToInt()}%"
         }
     }
 }
@@ -668,40 +676,45 @@ fun BrushStudio(vm: CanvasViewModel) {
 
 @Composable
 private fun Studio(vm: CanvasViewModel) {
-    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     BoxWithConstraints(
         Modifier.fillMaxSize().background(StudioBack).pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } },
     ) {
-        if (studioSideBySide(landscape, maxWidth)) {
-            // the pages listed by name on a card, the settings beside them, the pad on the right
-            Row(Modifier.fillMaxSize()) {
-                StudioPagesCard(vm)
-                StudioSettings(vm, Modifier.width(SettingsWidth).fillMaxHeight())
-                Box(Modifier.width(1.dp).fillMaxHeight().background(StudioLine))
-                StudioPad(vm, Modifier.fillMaxSize())
-            }
-        } else {
-            // a short screen (a split window, or a tablet held upright) gives the pad at most 45%
-            // of its height, so the settings under it always have room to show and scroll
-            val pad = if (maxHeight * 0.45f < PadHeight) maxHeight * 0.45f else PadHeight
-            Row(Modifier.fillMaxSize()) {
-                StudioRail(vm)
-                Column(Modifier.fillMaxSize()) {
-                    StudioPad(vm, Modifier.fillMaxWidth().height(pad))
-                    Box(Modifier.fillMaxWidth().height(1.dp).background(StudioLine))
-                    StudioSettings(vm, Modifier.fillMaxSize())
+        val sideBySide = studioSideBySide(maxWidth, maxHeight)
+        androidx.compose.runtime.CompositionLocalProvider(LocalStudioSideBySide provides sideBySide) {
+            if (sideBySide) {
+                // the pages listed by name on a card, the settings beside them, the pad on the right
+                Row(Modifier.fillMaxSize()) {
+                    StudioPagesCard(vm)
+                    StudioSettings(vm, Modifier.width(SettingsWidth).fillMaxHeight())
+                    Box(Modifier.width(1.dp).fillMaxHeight().background(StudioLine))
+                    StudioPad(vm, Modifier.fillMaxSize())
+                }
+            } else {
+                // a short screen (a split window, or a tablet held upright) gives the pad at most 45%
+                // of its height, so the settings under it always have room to show and scroll
+                val pad = if (maxHeight * 0.45f < PadHeight) maxHeight * 0.45f else PadHeight
+                // a wide window upright lists the pages by name, as side by side
+                val named = io.github.artcraftandroid.procraft.core.studioPagesNamed(maxWidth.value)
+                Row(Modifier.fillMaxSize()) {
+                    if (named) StudioPagesCard(vm) else StudioRail(vm)
+                    Column(Modifier.fillMaxSize()) {
+                        StudioPad(vm, Modifier.fillMaxWidth().height(pad))
+                        Box(Modifier.fillMaxWidth().height(1.dp).background(StudioLine))
+                        StudioSettings(vm, Modifier.fillMaxSize())
+                    }
                 }
             }
+            // over the studio, shaped as it is laid
+            SourceEditor(vm)
         }
     }
-    SourceEditor(vm)
 }
 
 /** Portrait: the pages as icons down the left. */
 @Composable
 private fun StudioRail(vm: CanvasViewModel) {
     // scrolling where the window is too short for all of them (a phone held sideways)
-    Column(Modifier.width(TabsWidth).fillMaxHeight().background(StudioTabs).verticalScroll(rememberScrollState()).padding(top = 46.dp)) {
+    Column(Modifier.width(TabsWidth).fillMaxHeight().background(StudioTabs).kineticVerticalScroll(rememberScrollState()).padding(top = 46.dp)) {
         STUDIO_TABS.forEachIndexed { i, tab ->
             val on = vm.studioTab == i
             Box(
@@ -710,7 +723,7 @@ private fun StudioRail(vm: CanvasViewModel) {
                 contentAlignment = Alignment.Center,
             ) {
                 // drawn in a 50 frame, fitted to the tab's own size
-                Icon(tab.icon, contentDescription = tab.name, tint = if (on) Color.White else StudioTabIcon, modifier = Modifier.requiredSize(tab.iconSize))
+                Icon(tab.icon, contentDescription = tr(tab.name), tint = if (on) Color.White else StudioTabIcon, modifier = Modifier.requiredSize(tab.iconSize))
             }
         }
     }
@@ -724,9 +737,9 @@ private fun StudioPagesCard(vm: CanvasViewModel) {
         Modifier.padding(start = 10.dp, top = 10.dp, bottom = 10.dp).width(320.dp).fillMaxHeight().clip(shape).background(StudioTabs)
             .border(1.dp, StudioCardEdge, shape),
     ) {
-        Text("Brush Studio", color = StudioCardTitle, fontSize = 23.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 24.dp, top = 19.dp))
+        Text(tr("Brush Studio"), color = StudioCardTitle, fontSize = 23.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 24.dp, top = 19.dp))
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 8.dp, end = 8.dp, top = 17.dp, bottom = 8.dp),
+            Modifier.fillMaxSize().kineticVerticalScroll(rememberScrollState()).padding(start = 8.dp, end = 8.dp, top = 17.dp, bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             if (vm.studioDual) StudioParts(vm)
@@ -740,7 +753,7 @@ private fun StudioPagesCard(vm: CanvasViewModel) {
                     Box(Modifier.width(52.dp), contentAlignment = Alignment.Center) {
                         Icon(tab.icon, contentDescription = null, tint = if (on) Color.White else StudioTabIcon, modifier = Modifier.requiredSize(tab.iconSize))
                     }
-                    Text(tab.name, color = if (on) Color.White else StudioPageInk, fontSize = 15.5.sp, maxLines = 1)
+                    Text(tr(tab.name), color = if (on) Color.White else StudioPageInk, fontSize = 15.5.sp, maxLines = 1)
                 }
             }
         }
@@ -770,24 +783,24 @@ private fun StudioPad(vm: CanvasViewModel, modifier: Modifier) {
             verticalAlignment = Alignment.CenterVertically) {
             Icon(PcIcons.StudioPad, contentDescription = null, tint = StudioButtonInk, modifier = Modifier.size(26.dp))
             Spacer(Modifier.width(6.dp))
-            Text("Drawing Pad", color = StudioButtonInk, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Text(tr("Drawing Pad"), color = StudioButtonInk, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
         }
         Row(Modifier.align(Alignment.TopEnd).padding(top = 20.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
             // a plugin's: the brush set at random
             if (vm.randomisesBrushes) {
                 Box(Modifier.height(43.dp).clip(CircleShape).background(StudioButton).border(1.dp, StudioButtonEdge, CircleShape)
                     .tap { vm.randomiseStudio() }.padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
-                    Text("Randomise", color = StudioButtonInk, fontSize = 17.sp, maxLines = 1)
+                    Text(tr("Randomise"), color = StudioButtonInk, fontSize = 17.sp, maxLines = 1)
                 }
                 Spacer(Modifier.width(13.dp))
             }
             Box(Modifier.size(73.dp, 43.dp).clip(CircleShape).background(StudioButton).border(1.dp, StudioButtonEdge, CircleShape).tap { vm.closeStudio(keep = false) },
                 contentAlignment = Alignment.Center) {
-                Text("Cancel", color = StudioButtonInk, fontSize = 17.sp, maxLines = 1)
+                Text(tr("Cancel"), color = StudioButtonInk, fontSize = 17.sp, maxLines = 1)
             }
             Spacer(Modifier.width(13.dp))
             Box(Modifier.size(44.dp).clip(CircleShape).background(StudioDone).tap { vm.closeStudio(keep = true) }, contentAlignment = Alignment.Center) {
-                Icon(PcIcons.DoneTick, contentDescription = "Done", tint = Color.White, modifier = Modifier.requiredSize(40.dp))
+                Icon(PcIcons.DoneTick, contentDescription = tr("Done"), tint = Color.White, modifier = Modifier.requiredSize(40.dp))
             }
         }
     }
@@ -798,7 +811,7 @@ private fun StudioPad(vm: CanvasViewModel, modifier: Modifier) {
 private fun StudioSettings(vm: CanvasViewModel, modifier: Modifier) {
     val tab = STUDIO_TABS.getOrNull(vm.studioTab) ?: return
     // each section opens at its top
-    Column(modifier.verticalScroll(remember(vm.studioTab) { androidx.compose.foundation.ScrollState(0) }).padding(start = 20.dp, end = 20.dp, bottom = 77.dp)) {
+    Column(modifier.kineticVerticalScroll(remember(vm.studioTab) { androidx.compose.foundation.ScrollState(0) }).padding(start = 20.dp, end = 20.dp, bottom = 77.dp)) {
         // what the space above each thing follows: a control, a title, or the top
         var above: Any = Edge.TOP
         tab.sections.forEachIndexed { k, section ->
@@ -891,7 +904,7 @@ private fun StudioControlView(vm: CanvasViewModel, c: StudioControl) {
                 { vm.setStudio(c.start, it); if (linked) vm.setStudio(c.end, it) },
             ) { vm.setStudio(c.end, it); if (linked) vm.setStudio(c.start, it) }
             Spacer(Modifier.height(4.5.dp))
-            StudioControlView(vm, StudioControl.Toggle(c.link, "Link tip sizes"))
+            StudioControlView(vm, StudioControl.Toggle(c.link, tr("Link tip sizes")))
         }
         StudioControl.PressureCurve -> PressureCurve(
             vm.studioCurve, edge = StudioCurveEdge, fill = StudioCurveFill, corner = 8.dp, line = StudioCurveLine, lineWidth = 1.dp, handle = 5.5.dp to 3.5.dp,
@@ -899,7 +912,7 @@ private fun StudioControlView(vm: CanvasViewModel, c: StudioControl) {
         )
         StudioControl.TiltAngle -> TiltAngle(vm.studio("tilt_angle")) { vm.setStudio("tilt_angle", it) }
         StudioControl.Roundness -> RoundnessGraph(vm.studio("roundness"), vm.studio("shape_angle"), onRoundness = { vm.setStudio("roundness", it) }, onAngle = { vm.setStudio("shape_angle", it) })
-        is StudioControl.Source -> if (LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE) SourceBox(vm, c) else Row(
+        is StudioControl.Source -> if (LocalStudioSideBySide.current) SourceBox(vm, c) else Row(
             Modifier.fillMaxWidth().height(60.dp).clip(RoundedCornerShape(12.dp)).background(StudioCard)
                 .tap { vm.sourceEditing = c.kind }.padding(start = 16.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -918,7 +931,7 @@ private fun StudioControlView(vm: CanvasViewModel, c: StudioControl) {
         // the brush's stroke filling the card's height, its name over it on a patch of the card's own colour
         StudioControl.PreviewCard -> Box(
             Modifier.fillMaxWidth()
-                .aspectRatio(if (LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT) 623f / 200f else 278.5f / 91.5f)
+                .aspectRatio(if (LocalStudioSideBySide.current) 278.5f / 91.5f else 623f / 200f)
                 .clip(RoundedCornerShape(12.dp))
                 .background(PreviewCardFill).border(1.dp, PreviewCardEdge, RoundedCornerShape(12.dp)),
         ) {
@@ -970,9 +983,9 @@ private fun AboutBrush(vm: CanvasViewModel) {
     var asking by remember { mutableStateOf<Boolean?>(null) }
     Alert(
         asking?.takeIf { it },
-        title = { "New reset point?" },
-        message = { "Resetting the brush will bring it back to how it is now. It can't be undone." },
-        action = "Make",
+        title = { tr("New reset point?") },
+        message = { tr("Resetting the brush will bring it back to how it is now. It can't be undone.") },
+        action = tr("Make"),
         destructive = false,
         onCancel = { asking = null },
         onAction = {
@@ -982,9 +995,9 @@ private fun AboutBrush(vm: CanvasViewModel) {
     )
     Alert(
         asking?.takeIf { !it },
-        title = { "Reset this brush?" },
-        message = { "It goes back to its last reset point, or to how it came. It can't be undone." },
-        action = "Reset",
+        title = { tr("Reset this brush?") },
+        message = { tr("It goes back to its last reset point, or to how it came. It can't be undone.") },
+        action = tr("Reset"),
         onCancel = { asking = null },
         onAction = {
             asking = null
@@ -1003,7 +1016,7 @@ private fun AboutBrush(vm: CanvasViewModel) {
                 }
             }
             Spacer(Modifier.height(21.dp))
-            Text("Made by ${about?.author?.takeIf { it.isNotBlank() } ?: "ProCraft"}", color = AboutName, fontSize = 20.sp, maxLines = 1)
+            Text(tr("Made by {0}", about?.author?.takeIf { it.isNotBlank() } ?: "ProCraft"), color = AboutName, fontSize = 20.sp, maxLines = 1)
             Spacer(Modifier.height(25.dp))
             // the signature in grey, whatever its own colour
             about?.signature?.let {
@@ -1015,7 +1028,7 @@ private fun AboutBrush(vm: CanvasViewModel) {
             Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(22.dp)).background(AboutCard).tap { asking = true }.padding(start = 15.dp),
             contentAlignment = Alignment.CenterStart,
         ) {
-            Text("Create new reset point", color = AboutRowInk, fontSize = 17.sp, maxLines = 1)
+            Text(tr("Create new reset point"), color = AboutRowInk, fontSize = 17.sp, maxLines = 1)
         }
         Spacer(Modifier.height(11.dp))
         val made = about?.resetMade
@@ -1024,7 +1037,7 @@ private fun AboutBrush(vm: CanvasViewModel) {
                 .padding(start = 15.dp),
             verticalArrangement = Arrangement.Center,
         ) {
-            Text("Reset brush", color = AboutRowInk, fontSize = 17.sp, maxLines = 1)
+            Text(tr("Reset brush"), color = AboutRowInk, fontSize = 17.sp, maxLines = 1)
             if (made != null) {
                 Spacer(Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1036,7 +1049,7 @@ private fun AboutBrush(vm: CanvasViewModel) {
                     val day = java.util.Date(made * 1000)
                     val at = java.text.DateFormat.getDateInstance(java.text.DateFormat.SHORT).format(day) + ", " +
                         java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(day)
-                    Text("Last reset point: $at", color = AboutRowInk, fontSize = 13.sp, maxLines = 1)
+                    Text(tr("Last reset point: {0}", at), color = AboutRowInk, fontSize = 13.sp, maxLines = 1)
                 }
             }
         }
@@ -1087,7 +1100,7 @@ private fun SourceBox(vm: CanvasViewModel, c: StudioControl.Source) {
                 modifier = Modifier.align(Alignment.TopStart).padding(start = 8.dp, top = 9.5.dp))
             Box(Modifier.align(Alignment.CenterEnd).offset(x = 4.dp).size(54.dp, 45.dp).clip(CircleShape).background(StudioButton).tap { open() },
                 contentAlignment = Alignment.Center) {
-                Text("Edit", color = StudioButtonInk, fontSize = 17.sp, maxLines = 1)
+                Text(tr("Edit"), color = StudioButtonInk, fontSize = 17.sp, maxLines = 1)
             }
         }
         Spacer(Modifier.height(12.5.dp))
@@ -1124,10 +1137,10 @@ fun PadMenu(vm: CanvasViewModel, width: Dp) {
     Column(
         Modifier.offset(left, 79.dp).width(320.dp).clip(RoundedCornerShape(26.dp)).background(PadMenuFill).padding(start = 10.dp, end = 10.dp, top = 17.dp, bottom = 10.dp),
     ) {
-        Text("Settings", color = PadMenuText, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 12.dp))
+        Text(tr("Settings"), color = PadMenuText, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 12.dp))
         Spacer(Modifier.height(18.dp))
         Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp)) {
-            Text("Preview size", color = PadMenuText, fontSize = 16.sp, maxLines = 1, modifier = Modifier.weight(1f))
+            Text(tr("Preview size"), color = PadMenuText, fontSize = 16.sp, maxLines = 1, modifier = Modifier.weight(1f))
             Text("${(vm.studio("preview_size") * 100).roundToInt()}%", color = PadMenuText, fontSize = 16.sp, maxLines = 1)
         }
         PadSizeSlider(vm.studio("preview_size")) { vm.setStudio("preview_size", it) }
@@ -1143,25 +1156,25 @@ fun PadMenu(vm: CanvasViewModel, width: Dp) {
         Spacer(Modifier.height(18.dp))
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(PadMenuGroup)) {
             Box(Modifier.fillMaxWidth().height(45.dp).padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
-                Text("Stylus", color = PadMenuText, fontSize = 17.sp, maxLines = 1)
+                Text(tr("Stylus"), color = PadMenuText, fontSize = 17.sp, maxLines = 1)
             }
             Box(Modifier.fillMaxWidth().height(1.dp).background(PadMenuLine))
             Row(
                 Modifier.fillMaxWidth().height(45.dp).tap { vm.pad3d = !vm.pad3d }.padding(start = 16.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("3D preview", color = PadMenuText, fontSize = 17.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                Text(tr("3D preview"), color = PadMenuText, fontSize = 17.sp, maxLines = 1, modifier = Modifier.weight(1f))
                 Switch(vm.pad3d, enabled = true)
             }
         }
         Spacer(Modifier.height(10.dp))
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(PadMenuGroup)) {
             Box(Modifier.fillMaxWidth().height(41.dp).tap { vm.clearPad() }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
-                Text("Clear drawing pad", color = PadMenuText, fontSize = 17.sp, maxLines = 1)
+                Text(tr("Clear drawing pad"), color = PadMenuText, fontSize = 17.sp, maxLines = 1)
             }
             Box(Modifier.fillMaxWidth().height(1.dp).background(PadMenuLine))
             Box(Modifier.fillMaxWidth().height(41.dp).tap { vm.resetStudio() }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
-                Text("Reset all brush settings", color = PadMenuText, fontSize = 17.sp, maxLines = 1)
+                Text(tr("Reset all brush settings"), color = PadMenuText, fontSize = 17.sp, maxLines = 1)
             }
         }
     }
@@ -1360,8 +1373,29 @@ private val KeypadSwitchOff = Color(0xFFC2C1C5)
 private enum class KeypadPage { NUMERIC, PRESSURE, TILT }
 
 /**
+ * Where a slider's keypad opens beside its value ([left] to [right]), all in window pixels: to its right as
+ * measured (its arrow on its left, [ArrowSide.LEFT]) where the keypad, [width] with its arrow, fits in the window
+ * ([window] wide), its arrow reaching [reach] into the value; else to the value's left (its arrow on its right),
+ * where it fits there; else on the side with the more room, kept in the window. A window too narrow for it on the
+ * right (a phone's, or the app beside another) had it open past the window's edge, out of sight (#552). The
+ * keypad's left edge, with the side its arrow is on.
+ */
+internal fun keypadPlace(left: Float, right: Float, window: Float, width: Float, reach: Float): Pair<Float, ArrowSide> {
+    val rightward = right - reach
+    val leftward = left + reach - width
+    val most = (window - width).coerceAtLeast(0f)
+    return when {
+        rightward + width <= window -> rightward to ArrowSide.LEFT
+        leftward >= 0f -> leftward to ArrowSide.RIGHT
+        window - right >= left -> rightward.coerceIn(0f, most) to ArrowSide.LEFT
+        else -> leftward.coerceIn(0f, most) to ArrowSide.RIGHT
+    }
+}
+
+/**
  * A slider's keypad, a light popover to the right of its value ([pill], window pixels), its arrow
- * at the value: the slider's name, then 7 8 9 / 4 5 6 / 1 2 3 / 0 and backspace (81 x 66 keys),
+ * at the value (to its left where the window has no room on the right, see [keypadPlace]): the
+ * slider's name, then 7 8 9 / 4 5 6 / 1 2 3 / 0 and backspace (81 x 66 keys),
  * "-" 0 and backspace for a value that may be negative. Each key sets the value at once: the digits
  * typed so far are the number (beyond the most, the most); "-" makes it negative; backspace takes
  * the last one off (none left: nothing).
@@ -1395,20 +1429,24 @@ private fun SliderKeypad(
         onValue(typed.toValue(n))
     }
     val density = LocalDensity.current
-    val screen = with(density) { androidx.compose.ui.platform.LocalView.current.rootView.height.toDp() }
+    val root = androidx.compose.ui.platform.LocalView.current.rootView
+    val screen = with(density) { root.height.toDp() }
     val (top, arrowAt) = with(density) {
         val middle = (pill.top + pill.height / 2f).toDp()
         val top = (middle - height / 2).coerceIn(2.dp, (screen - height - 2.dp).coerceAtLeast(2.dp))
         top to (middle - top)
     }
-    // the arrow's tip a little into the pill, the body 3 past its end
-    val offset = with(density) { androidx.compose.ui.unit.IntOffset((pill.width - (Pc.ArrowHeight - 3.dp).toPx()).roundToInt(), (top.toPx() - pill.top).roundToInt()) }
+    // the arrow's tip a little into the pill, the body 3 past its end (on the side there is room for it)
+    val (left, side) = with(density) {
+        keypadPlace(pill.left, pill.right, root.width.toFloat(), (KeypadWidth + Pc.ArrowHeight).toPx(), (Pc.ArrowHeight - 3.dp).toPx())
+    }
+    val offset = with(density) { androidx.compose.ui.unit.IntOffset((left - pill.left).roundToInt(), (top.toPx() - pill.top).roundToInt()) }
     PcPopup(
         offset = offset,
         onDismissRequest = onDismiss,
         properties = androidx.compose.ui.window.PopupProperties(focusable = true, clippingEnabled = false),
     ) {
-        Popover(KeypadWidth, arrowAt, Modifier.height(height), fill = KeypadFill, corner = 22.dp, side = ArrowSide.LEFT) {
+        Popover(KeypadWidth, arrowAt, Modifier.height(height), fill = KeypadFill, corner = 22.dp, side = side) {
             Text(title, color = KeypadInk, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 25.dp, top = 19.dp).height(if (pages.size > 1) 43.dp else 51.dp))
             if (pages.size > 1) {
                 KeypadTabRow(pages, page) { page = it }
@@ -1472,7 +1510,7 @@ private fun KeypadPressure(extras: KeypadExtras) {
     var curve by remember { mutableStateOf(extras.curve()) }
     Column {
         Spacer(Modifier.height(6.dp))
-        KeypadSwitchRow("Pressure", curve != null) { on ->
+        KeypadSwitchRow(tr("Pressure"), curve != null) { on ->
             val next = if (on) listOf(Offset(0f, 0f), Offset(1f, 1f)) else null
             curve = next
             extras.setCurve(next)
@@ -1503,7 +1541,7 @@ private fun KeypadTilt(extras: KeypadExtras) {
     Column {
         Spacer(Modifier.height(6.dp))
         on?.let { now ->
-            KeypadSwitchRow("Tilt", now) {
+            KeypadSwitchRow(tr("Tilt"), now) {
                 on = it
                 extras.setTiltOn(it)
             }
@@ -1522,7 +1560,7 @@ private fun KeypadTilt(extras: KeypadExtras) {
 private fun KeypadKey(label: String, width: Dp, height: Dp = 66.dp, onClick: () -> Unit) {
     Box(Modifier.size(width, height).clip(RoundedCornerShape(12.dp)).background(KeypadKey).tap(onClick = onClick), contentAlignment = Alignment.Center) {
         if (label == "⌫") {
-            Icon(PcIcons.Backspace, contentDescription = "Back space", tint = KeypadInk, modifier = Modifier.size(26.dp))
+            Icon(PcIcons.Backspace, contentDescription = tr("Back space"), tint = KeypadInk, modifier = Modifier.size(26.dp))
         } else {
             Text(label, color = KeypadInk, fontSize = 29.sp)
         }

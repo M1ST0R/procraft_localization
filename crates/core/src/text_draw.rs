@@ -344,6 +344,29 @@ pub fn text_styles() -> Vec<String> {
         .collect()
 }
 
+/// A style the text tool offers: its name (as [`text_styles`] gives it), its weight (100 to 900)
+/// and whether it slants.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct TextStyleFace {
+    pub name: String,
+    pub weight: u16,
+    pub italic: bool,
+}
+
+/// The styles each typeface offers with each one's weight and slant, so an app finds the regular
+/// and medium ones (and draws each name in its own weight) by these rather than by names of its
+/// own, which may not match the core's.
+#[uniffi::export]
+pub fn text_style_faces() -> Vec<TextStyleFace> {
+    text_styles()
+        .into_iter()
+        .map(|name| {
+            let (weight, italic) = weight_and_slant(&name);
+            TextStyleFace { name, weight, italic }
+        })
+        .collect()
+}
+
 /// A style's weight and whether it slants, by its name ("Thin" to "Black Italic").
 fn weight_and_slant(style: &str) -> (u16, bool) {
     let italic = style.ends_with("Italic");
@@ -639,9 +662,17 @@ fn font_metrics(f: &mut Fonts, family: &str, weight: u16, italic: bool, size: f3
     (m.ascent * per_unit, m.descent * per_unit, underline)
 }
 
+/// `info` with every number in range and its runs covering its text, as a text layer keeps it:
+/// what the calls an app makes with text of its own lay out and draw (a size or a box worked out
+/// by the app can be anything).
+fn sane(info: TextInfo) -> TextInfo {
+    TextInfo::from(&procraft_engine::document::LayerText::from(info).sanitized())
+}
+
 /// The text's box on the canvas: its left, top, width and height (pixels).
 #[uniffi::export]
 pub fn text_box(info: TextInfo) -> Vec<f32> {
+    let info = sane(info);
     let laid = lay_out(&mut fonts(), &info);
     vec![info.x, info.y - info.baseline * info.size, laid.width, laid.height]
 }
@@ -655,8 +686,9 @@ struct Picture {
 
 impl Picture {
     fn new(w: u32, h: u32) -> Picture {
-        let (w, h) = (w.max(1), h.max(1));
-        Picture { rgba: vec![0; w as usize * h as usize * 4], w: w as i32, h: h as i32 }
+        let (w, h) = (w.clamp(1, i32::MAX as u32), h.clamp(1, i32::MAX as u32));
+        let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        Picture { rgba: vec![0; bytes], w: w as i32, h: h as i32 }
     }
 
     /// Pixel (x, y) covered `a` (0..1) by `colour` (sRGB 0..1), over what is there.
@@ -753,6 +785,7 @@ pub(crate) fn draw_text_within(info: &TextInfo, region: procraft_engine::geom::I
 /// premultiplied RGBA8.
 #[uniffi::export]
 pub fn draw_text(info: TextInfo, width: u32, height: u32) -> Vec<u8> {
+    let info = sane(info);
     let mut out = Picture::new(width, height);
     let mut guard = fonts();
     let f = &mut *guard;
@@ -760,6 +793,137 @@ pub fn draw_text(info: TextInfo, width: u32, height: u32) -> Vec<u8> {
     let (left, top) = (info.x, info.y - info.baseline * info.size);
     letters(f, &laid, &mut out, (left, top), |_, _| true);
     out.rgba
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub struct InterfaceRun<'a> {
+    pub text: &'a str,
+    pub size: f32,
+    pub line_height: f32,
+    pub weight: u16,
+    pub colour: [u8; 4],
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub struct InterfaceText {
+    pub size: [f32; 2],
+    pub pixels: [usize; 2],
+    pub rgba: Vec<u8>,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn draw_interface_text(
+    runs: &[InterfaceRun<'_>],
+    scale: f32,
+    width: Option<f32>,
+    centered: bool,
+    max_lines: usize,
+) -> Option<InterfaceText> {
+    use cosmic_text::{Color, Ellipsize, EllipsizeHeightLimit, Wrap};
+
+    let first = runs.first()?;
+    let metrics = |run: &InterfaceRun<'_>| Metrics::new(run.size * scale, run.line_height * scale);
+    let mut guard = fonts();
+    let Fonts { system, glyphs, .. } = &mut *guard;
+    let mut buffer = Buffer::new_empty(metrics(first));
+    let width = width.map(|w| (w * scale).max(1.0));
+    buffer.set_size(width, None);
+    buffer.set_wrap(if width.is_some() && max_lines != 1 { Wrap::WordOrGlyph } else { Wrap::None });
+    if max_lines != usize::MAX {
+        buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(max_lines)));
+    }
+    let attrs = Attrs::new().family(Family::Name("Inter")); // i18n: literal
+    let runs = runs.iter().map(|run| {
+        let [r, g, b, a] = run.colour;
+        (run.text, attrs.clone().weight(Weight(run.weight)).metrics(metrics(run)).color(Color::rgba(r, g, b, a)))
+    });
+    buffer.set_rich_text(runs, &attrs, Shaping::Advanced, Some(Align::Left));
+    buffer.shape_until_scroll(system, false);
+    let mut wide: f32 = 0.0;
+    let mut tall: f32 = 0.0;
+    for line in buffer.layout_runs() {
+        wide = wide.max(line.line_w);
+        tall = line.line_top + line.line_height;
+    }
+    let w = wide.ceil() as u32;
+    let h = tall.ceil() as u32;
+    if w == 0 || h == 0 || w > 4092 || h > 4092 || w * h > 2_000_000 {
+        return None;
+    }
+    let mut out = Picture::new(w + 4, h + 4);
+    for line in buffer.layout_runs() {
+        let x = if centered { (wide - line.line_w) * 0.5 } else { 0.0 };
+        for glyph in line.glyphs {
+            let physical = glyph.physical((x + 2.0, line.line_y + 2.0), 1.0);
+            let Some(image) = glyphs.get_image(system, physical.cache_key) else { continue };
+            let [r, g, b, a] = glyph.color_opt.unwrap_or(Color::rgb(255, 255, 255)).as_rgba();
+            let ink = [r, g, b].map(|c| f32::from(c) / 255.0);
+            let alpha = f32::from(a) / 255.0;
+            each_pixel(image, physical.x, physical.y, |x, y, coverage| out.over(x, y, ink, coverage * alpha));
+        }
+    }
+    Some(InterfaceText {
+        size: [wide / scale, tall / scale],
+        pixels: [(w + 4) as usize, (h + 4) as usize],
+        rgba: out.rgba,
+    })
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod interface_text_tests {
+    use super::*;
+
+    #[test]
+    fn bengali_interface_joins_conjuncts() {
+        add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        add_system_text_fonts();
+        let label =
+            InterfaceRun {
+                text: "স্তর", size: 18.0, line_height: 24.0, weight: 400, colour: [255, 255, 255, 255]
+            };
+        let separate = InterfaceRun { text: "স্\u{200c}তর", ..label };
+        let ligature = draw_interface_text(&[label], 2.0, None, false, 1).unwrap();
+        let separated = draw_interface_text(&[separate], 2.0, None, false, 1).unwrap();
+        assert!(ligature.rgba.iter().any(|channel| *channel != 0));
+        assert_ne!(ligature.rgba, separated.rgba);
+    }
+
+    #[test]
+    fn devanagari_interface_joins_conjuncts() {
+        add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        add_system_text_fonts();
+        let label = InterfaceRun {
+            text: "क्षेत्र", size: 18.0, line_height: 24.0, weight: 400, colour: [255; 4]
+        };
+        let separate = InterfaceRun { text: "क्\u{200c}षेत्र", ..label };
+        let joined = draw_interface_text(&[label], 2.0, None, false, 1).unwrap();
+        let separated = draw_interface_text(&[separate], 2.0, None, false, 1).unwrap();
+        assert!(joined.rgba.iter().any(|channel| *channel != 0));
+        assert_ne!(joined.rgba, separated.rgba);
+    }
+
+    #[test]
+    fn arabic_interface_places_the_filename_left_of_the_arabic_label() {
+        add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        add_system_text_fonts();
+        let label =
+            InterfaceRun { text: "طبقة ", size: 16.0, line_height: 20.0, weight: 400, colour: [255, 0, 0, 255] };
+        let filename = InterfaceRun { text: "123.png", colour: [0, 255, 0, 255], ..label };
+        let image = draw_interface_text(&[label, filename], 2.0, None, false, 1).unwrap();
+        let mut first_arabic = usize::MAX;
+        let mut last_latin = None;
+        for (index, pixel) in image.rgba.as_chunks::<4>().0.iter().enumerate() {
+            let x = index % image.pixels[0];
+            if pixel[0] > 32 {
+                first_arabic = first_arabic.min(x);
+            }
+            if pixel[1] > 32 {
+                last_latin = Some(last_latin.map_or(x, |last: usize| last.max(x)));
+            }
+        }
+        assert_ne!(first_arabic, usize::MAX);
+        assert!(last_latin.unwrap() < first_arabic);
+    }
 }
 
 /// The letters (and underlines) laid out as `laid`, each in its run's look, drawn into `out` with
@@ -884,6 +1048,7 @@ pub fn text_caret(info: TextInfo, index: u32) -> Vec<f32> {
     if info.vertical {
         return Vec::new();
     }
+    let info = sane(info);
     let laid = lay_out(&mut fonts(), &info);
     let (paragraph, offset) = place_of(&shown(&info), shown_index(&info, index as usize));
     let Some((line, x)) = caret_in(&laid, paragraph, offset) else { return Vec::new() };
@@ -899,6 +1064,7 @@ pub(crate) fn index_at(info: &TextInfo, x: f32, y: f32) -> Option<usize> {
     if info.vertical || !x.is_finite() || !y.is_finite() {
         return None;
     }
+    let info = &sane(info.clone());
     let laid = lay_out(&mut fonts(), info);
     let (bx, by) = (x - info.x, y - (info.y - info.baseline * info.size));
     let off = |l: &Line| if by < l.top { l.top - by } else { (by - l.bottom).max(0.0) };
@@ -930,8 +1096,32 @@ pub(crate) fn word_at(text: &str, index: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// How wide the ring round chosen letters is, as a fraction of the text's size.
-const CHOSEN_RING: f32 = 0.08;
+/// Whose ring goes round chosen letters: each app's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChosenRing {
+    /// The tablet's: a stroke [`TABLET_RING`] of the text's size, at least a pixel.
+    Tablet,
+    /// The phone's, as measured: it shows [`PHONE_RING`] of the text's size outside the letters
+    /// (about 0.4 of a regular stem), never under [`PHONE_RING_LEAST`] canvas pixels.
+    Phone,
+}
+
+const TABLET_RING: f32 = 0.08;
+const PHONE_RING: f32 = 0.05;
+const PHONE_RING_LEAST: f32 = 6.5;
+
+/// The stroke round a chosen letter's outline at `size` (canvas pixels). Half of it lies under the
+/// letter drawn again over it, so the phone's is twice the ring that shows.
+pub(crate) fn chosen_ring_stroke(size: f32, rule: ChosenRing) -> f32 {
+    match rule {
+        ChosenRing::Tablet => (size * TABLET_RING).max(1.0),
+        ChosenRing::Phone => 2.0 * (size * PHONE_RING).max(PHONE_RING_LEAST),
+    }
+}
+
+/// The most pixels the picture of chosen letters takes (64 MB): one bigger isn't made, as a
+/// phone may not have the memory for it (nor for the app's copy of it).
+const CHOSEN_MOST: i64 = 4096 * 4096;
 
 /// A picture of part of the canvas: its top left corner and size (pixels) and its premultiplied
 /// RGBA8.
@@ -945,14 +1135,26 @@ pub struct TextPicture {
 }
 
 /// The letters from character `start` to `end` of the text, chosen: ringed in `ring` (ARGB) with
-/// the letters over it in their own colour, cut to their lines' height; none if no letters are.
-/// Vertical text shows none.
+/// the letters over it in their own colour, cut to their lines' height; none if no letters are,
+/// or if the picture would be bigger than [`CHOSEN_MOST`]. Vertical text shows none. The tablet's
+/// ring; the phone app takes [`draw_chosen_text_phone`].
 #[uniffi::export]
 pub fn draw_chosen_text(info: TextInfo, start: u32, end: u32, ring: u32) -> Option<TextPicture> {
+    chosen_text(info, start, end, ring, ChosenRing::Tablet)
+}
+
+/// [`draw_chosen_text`] with the phone's ring round the letters.
+#[uniffi::export]
+pub fn draw_chosen_text_phone(info: TextInfo, start: u32, end: u32, ring: u32) -> Option<TextPicture> {
+    chosen_text(info, start, end, ring, ChosenRing::Phone)
+}
+
+fn chosen_text(info: TextInfo, start: u32, end: u32, ring: u32, rule: ChosenRing) -> Option<TextPicture> {
     let (start, end) = (start.min(end) as usize, start.max(end) as usize);
     if info.vertical || start == end {
         return None;
     }
+    let info = sane(info);
     let mut guard = fonts();
     let f = &mut *guard;
     let laid = lay_out(f, &info);
@@ -987,7 +1189,14 @@ pub fn draw_chosen_text(info: TextInfo, start: u32, end: u32, ring: u32) -> Opti
     }
     let (left, top) = (info.x, info.y - info.baseline * info.size);
     let (x, y) = ((left + bounds[0]).floor() as i32, (top + bounds[1]).floor() as i32);
-    let (w, h) = (((left + bounds[2]).ceil() as i32 - x).max(1), ((top + bounds[3]).ceil() as i32 - y).max(1));
+    let (w, h) = (
+        ((left + bounds[2]).ceil() as i32).saturating_sub(x).max(1),
+        ((top + bounds[3]).ceil() as i32).saturating_sub(y).max(1),
+    );
+    // letters chosen in a picture too big to hold (huge text, all of it chosen) show no ring
+    if i64::from(w) * i64::from(h) > CHOSEN_MOST {
+        return None;
+    }
     let mut out = Picture::new(w as u32, h as u32);
     // the picture's pixels, back in box pixels: inside a chosen stretch
     let (ox, oy) = (left - x as f32, top - y as f32);
@@ -1000,7 +1209,7 @@ pub fn draw_chosen_text(info: TextInfo, start: u32, end: u32, ring: u32) -> Opti
     for line in &laid.lines {
         for glyph in line.glyphs.iter().filter(|g| chosen(line.paragraph, g)) {
             let Some(look) = laid.looks.get(glyph.metadata) else { continue };
-            let width = (look.size * CHOSEN_RING).max(1.0);
+            let width = chosen_ring_stroke(look.size, rule);
             let baseline = oy + line.baseline - look.raise;
             let Some((image, x0, y0)) = glyph_image(f, glyph, ox, baseline, Some(width)) else { continue };
             each_pixel(&image, x0, y0, |px, py, c| {
@@ -1027,7 +1236,8 @@ fn stroked(f: &mut Fonts, key: CacheKey, width: f32) -> Option<swash::scale::ima
         .size(f32::from_bits(key.font_size_bits))
         .hint(!key.flags.contains(CacheKeyFlags::DISABLE_HINTING));
     if let Some(axis) = font.as_swash().variations().find_by_tag(wght) {
-        let weight = f32::from(key.font_weight.0).clamp(axis.min_value(), axis.max_value());
+        // (a font's own axis can be wrong way round: never a panic for it)
+        let weight = f32::from(key.font_weight.0).min(axis.max_value()).max(axis.min_value());
         builder = builder.normalized_coords(font.as_swash().variations().normalized_coords([(wght, weight)]));
     }
     let mut scaler = builder.build();

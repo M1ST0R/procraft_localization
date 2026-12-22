@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -283,7 +284,7 @@ internal fun FloatingMenuButton(modifier: Modifier, menu: WindowMenu) {
     var open by remember { mutableStateOf(false) }
     Box(modifier) {
         Box(
-            Modifier.size(40.dp).semantics { contentDescription = "Window" }.clickable { open = true }.drawBehind {
+            Modifier.size(40.dp).semantics { contentDescription = tr("Window") }.clickable { open = true }.drawBehind {
                 drawCircle(androidx.compose.ui.graphics.Color.White.copy(alpha = 0.15f), 8.5.dp.toPx())
                 for (dx in listOf(-3.6f, 0f, 3.6f)) {
                     drawCircle(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.35f), 1.1.dp.toPx(), center + Offset(dx.dp.toPx(), 0f))
@@ -343,7 +344,7 @@ internal fun PieceGrabber(vm: CanvasViewModel, piece: LayoutPiece, modifier: Mod
 @Composable
 internal fun FloatingFold(modifier: Modifier, onFold: () -> Unit) {
     Box(
-        modifier.size(40.dp).semantics { contentDescription = "Fold" }.clickable(onClick = onFold).drawBehind {
+        modifier.size(40.dp).semantics { contentDescription = tr("Fold") }.clickable(onClick = onFold).drawBehind {
             drawCircle(androidx.compose.ui.graphics.Color.White.copy(alpha = 0.15f), 8.5.dp.toPx())
             val d = 3.6.dp.toPx()
             drawLine(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.3f), center + Offset(-d, 0f), center + Offset(d, 0f), 1.3.dp.toPx())
@@ -377,7 +378,7 @@ internal fun FloatingTab(vm: CanvasViewModel, piece: LayoutPiece, shown: PieceSh
             shown.width.dp,
             0.dp,
             at.height(shown.height.dp)
-                .semantics { contentDescription = "$title, folded" }
+                .semantics { contentDescription = tr("{0}, folded", title) }
                 .pointerInput(Unit) { detectTapGestures { vm.foldPiece(piece, false) } }
                 .pointerInput(Unit) { dragsFrame({ now }, sizing = false, { tabNow }, { dp }) },
             side = ArrowSide.NONE,
@@ -603,6 +604,33 @@ private class Docked(var rect: androidx.compose.ui.geometry.Rect? = null)
 private val MostBottomHeight = 400.dp
 
 /**
+ * How far a piece at the bottom moves (dp) from [home], where it shows while it doesn't float, to where the layout has
+ * its window at [floatingX], [floatingY] (its strip's top left), the piece under its strip.
+ */
+internal fun floatingShift(floatingX: Float, floatingY: Float, home: androidx.compose.ui.geometry.Rect): Offset =
+    Offset(floatingX - home.left, floatingY + FloatingTopHeight.value - home.top)
+
+/** The whole pixels a layer moved [shift] (dp) is drawn moved by, at [density] pixels a dp. */
+internal fun shiftPixels(shift: Offset, density: Float): IntOffset =
+    IntOffset((shift.x * density).roundToInt(), (shift.y * density).roundToInt())
+
+/**
+ * Where something drawn moved [shift] (dp) off where it is laid out lies laid out (dp), from where it is drawn ([bounds],
+ * pixels). The whole pixels it was really drawn moved by ([shiftPixels]) are taken off, not the shift they were rounded
+ * from: less that, a shift a part of a pixel off a whole one changed where it was measured, so the next shift, each
+ * frame anew, and a floating window at the bottom shook by a pixel without end.
+ */
+internal fun unshiftedRect(bounds: androidx.compose.ui.geometry.Rect, shift: Offset, density: Float): androidx.compose.ui.geometry.Rect {
+    val moved = shiftPixels(shift, density)
+    return androidx.compose.ui.geometry.Rect(
+        (bounds.left - moved.x) / density,
+        (bounds.top - moved.y) / density,
+        (bounds.right - moved.x) / density,
+        (bounds.bottom - moved.y) / density,
+    )
+}
+
+/**
  * [content] (a toolbar, or an adjustment's controls), [piece] in the layout: where it always is at the bottom of the window,
  * with a grabber over it while a plugin lets it float; or, torn off, where the layout has it, a strip over it to move it
  * (its menu, its fold and its Close on it). It shows while [visible]; it draws itself [lift] above where it is laid out.
@@ -630,12 +658,9 @@ fun BoxScope.FloatableBottom(
     // where it shows, where it always is
     val home = measured?.translate(0f, -lift.value)
     // from where it always is to where the layout has it (its strip over it)
-    val shift = if (floating != null && home != null) {
-        Offset(floating.x - home.left, floating.y + FloatingTopHeight.value - home.top)
-    } else {
-        Offset.Zero
-    }
-    val layer = Modifier.matchParentSize().offset { IntOffset((shift.x * density).roundToInt(), (shift.y * density).roundToInt()) }
+    val shift = if (floating != null && home != null) floatingShift(floating.x, floating.y, home) else Offset.Zero
+    // (in whole pixels, the same ones taken off again where it is measured)
+    val layer = Modifier.matchParentSize().offset { shiftPixels(shift, density) }
     Box(layer) {
         androidx.compose.animation.AnimatedVisibility(
             visible && shown?.folded != true,
@@ -646,8 +671,7 @@ fun BoxScope.FloatableBottom(
             Box(
                 Modifier.onGloballyPositioned { c ->
                     // where it is drawn, less the shift: where it always is
-                    val b = c.boundsInRoot().translate(-corner)
-                    val r = androidx.compose.ui.geometry.Rect(b.left / density - shift.x, b.top / density - shift.y, b.right / density - shift.x, b.bottom / density - shift.y)
+                    val r = unshiftedRect(c.boundsInRoot().translate(-corner), shift, density)
                     // (a menu of its own over the whole window is passed over)
                     if (r.height > MostBottomHeight.value) return@onGloballyPositioned
                     if (docked.rect != r) {
@@ -759,9 +783,9 @@ fun BoxScope.EditLayoutHandles(vm: CanvasViewModel) {
     var text by remember(asking) { mutableStateOf(asking?.second ?: "") }
     Alert(
         asking,
-        title = { if (it.first == null) "Save Layout" else "Rename Layout" },
+        title = { if (it.first == null) tr("Save Layout") else tr("Rename Layout") },
         message = { "" },
-        action = if (asking?.first == null) "Save" else "Rename",
+        action = if (asking?.first == null) tr("Save") else tr("Rename"),
         onCancel = { asking = null },
         onAction = { (from, _) ->
             if (from == null) vm.saveLayout(text) else vm.renameLayout(from, text)
@@ -781,7 +805,7 @@ fun BoxScope.EditLayoutHandles(vm: CanvasViewModel) {
             Box(
                 Modifier.offset { IntOffset((r.x * d).roundToInt(), (r.y * d).roundToInt()) }.size(r.width.dp, r.height.dp)
                     .border(2.dp, Pc.Accent, androidx.compose.foundation.shape.RoundedCornerShape(12.dp))
-                    .semantics { contentDescription = "Move" }
+                    .semantics { contentDescription = tr("Move") }
                     .pointerInput(bar) {
                         var total = Offset.Zero
                         detectDragGestures(
@@ -811,15 +835,15 @@ fun BoxScope.EditLayoutHandles(vm: CanvasViewModel) {
         // the named layouts, the windows hidden from their menus (Show Hidden), Reset and Done
         var layouts by remember { mutableStateOf(false) }
         if (layouts) NamedLayoutsList(vm, onAsk = { asking = it }) { layouts = false }
-        val rows = mutableListOf<Pair<String, () -> Unit>>("Layouts" to { layouts = !layouts })
-        if (vm.hiddenPieces().isNotEmpty()) rows += "Show Hidden" to { vm.showHiddenPieces() }
+        val rows = mutableListOf<Pair<String, () -> Unit>>(tr("Layouts") to { layouts = !layouts })
+        if (vm.hiddenPieces().isNotEmpty()) rows += tr("Show Hidden") to { vm.showHiddenPieces() }
         // Collapse to edge: every bar and window against a side into it, or back out
         if (vm.layoutLook.collapse) {
             val any = vm.anyCollapsed()
-            rows += (if (any) "Open All" else "Collapse All") to { vm.collapseAll(!any) }
+            rows += (if (any) tr("Open All") else tr("Collapse All")) to { vm.collapseAll(!any) }
         }
-        rows += "Reset" to { vm.resetLayout() }
-        rows += "Done" to { vm.doneEditLayout() }
+        rows += tr("Reset") to { vm.resetLayout() }
+        rows += tr("Done") to { vm.doneEditLayout() }
         for ((label, act) in rows) {
             androidx.compose.material3.Text(
                 label,
@@ -857,13 +881,13 @@ private fun NamedLayoutsList(vm: CanvasViewModel, onAsk: (Pair<String?, String>)
                         modifier = Modifier.weight(1f),
                     )
                     androidx.compose.material3.Text(
-                        "Rename",
+                        tr("Rename"),
                         color = Pc.Accent,
                         fontSize = androidx.compose.ui.unit.TextUnit(15f, androidx.compose.ui.unit.TextUnitType.Sp),
                         modifier = Modifier.clickable { onAsk(name to name) }.padding(horizontal = 8.dp, vertical = 10.dp),
                     )
                     androidx.compose.material3.Text(
-                        "Delete",
+                        tr("Delete"),
                         color = Pc.Accent,
                         fontSize = androidx.compose.ui.unit.TextUnit(15f, androidx.compose.ui.unit.TextUnitType.Sp),
                         modifier = Modifier.clickable { vm.deleteLayout(name) }.padding(horizontal = 8.dp, vertical = 10.dp),
@@ -871,7 +895,7 @@ private fun NamedLayoutsList(vm: CanvasViewModel, onAsk: (Pair<String?, String>)
                 }
             }
             androidx.compose.material3.Text(
-                "Save Layout",
+                tr("Save Layout"),
                 color = Pc.Accent,
                 fontSize = androidx.compose.ui.unit.TextUnit(17f, androidx.compose.ui.unit.TextUnitType.Sp),
                 modifier = Modifier.fillMaxWidth().height(44.dp).clickable { onAsk(null to vm.nextLayoutName()) }.padding(horizontal = 16.dp, vertical = 12.dp),
@@ -911,7 +935,7 @@ private fun ToolBelt(vm: CanvasViewModel, belt: io.github.artcraftandroid.procra
         chips {
             if (belt.pieces.isEmpty()) {
                 androidx.compose.material3.Text(
-                    "Tool Belt",
+                    tr("Tool Belt"),
                     color = Pc.PanelTitle.copy(alpha = 0.5f),
                     fontSize = androidx.compose.ui.unit.TextUnit(13f, androidx.compose.ui.unit.TextUnitType.Sp),
                     maxLines = 1,

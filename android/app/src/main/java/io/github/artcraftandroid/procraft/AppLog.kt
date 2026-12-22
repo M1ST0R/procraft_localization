@@ -64,8 +64,20 @@ object AppLog {
         val before = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             runCatching { toFile(LogLevel.ERROR, "crash", "uncaught on thread \"${thread.name}\"", error) }
+            // what led up to it: the last actions, odd strokes and the drawing's pace
+            runCatching { io.github.artcraftandroid.procraft.core.logCrashTrail() }
             before?.uncaughtException(thread, error)
         }
+    }
+
+    /**
+     * A warning of memory from the system, into the log with what the app and its canvas hold (the
+     * core says it, at most once a while for the same warning, the actions trail with it): [what] as
+     * the system named it, [availableMb] what it says is still there.
+     */
+    fun memoryWarning(what: String, availableMb: Long) {
+        if (!kept) return
+        runCatching { io.github.artcraftandroid.procraft.core.logMemoryWarning(what, availableMb.coerceAtLeast(0).toULong()) }
     }
 
     /**
@@ -135,9 +147,10 @@ object AppLog {
 
     /**
      * Hands the core how the last runs ended, with the system's trace of each crash in native code,
-     * so that a GPU driver that crashed them is left for the other graphics backend (see the core's
-     * gpu_last_runs). Call it once the core's GPU record has its folder, before the GPU's device is
-     * made. Quick: a trace is read only for a recent crash in native code.
+     * so that a GPU driver that crashed them is left for the other graphics backend, and a run ended
+     * for its memory lowers what the layers' textures may take (see the core's gpu_last_runs). Call
+     * it once the core's GPU record has its folder, before the GPU's device is made. Quick: a trace
+     * is read only for a recent crash in native code.
      */
     fun toGpuStart(context: Context) {
         val runs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) endedRuns(context) else emptyList()
@@ -152,7 +165,11 @@ object AppLog {
             .map { exit ->
                 val native = exit.reason == ApplicationExitInfo.REASON_CRASH_NATIVE
                 val trace = if (native) runCatching { exit.traceInputStream?.use { readAtMost(it, GPU_TRACE_READ_MOST) } }.getOrNull() else null
-                io.github.artcraftandroid.procraft.core.EndedRun(exit.timestamp, native, trace)
+                // and why, how much it mattered then and what it held: a run the system ended short of memory
+                // in front lowers what the layers' textures may take (see the core's memory_ceiling)
+                io.github.artcraftandroid.procraft.core.EndedRun(
+                    exit.timestamp, native, trace, exit.reason, exit.importance, (exit.rss.coerceAtLeast(0L) * 1024L).toULong(),
+                )
             }
     }.getOrElse {
         w(TAG, "how the last runs ended couldn't be read for the GPU", it)
@@ -230,7 +247,7 @@ object AppLog {
         val abi = File(context.applicationInfo.nativeLibraryDir ?: "").name
         fun gb(bytes: Long) = "%.1f GB".format(java.util.Locale.ROOT, bytes / 1e9)
         return buildString {
-            appendLine("ProCraft ${info?.versionName ?: "?"} (version code ${info?.let { androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(it) } ?: "?"}), started ${java.time.Instant.now()}")
+            appendLine("ProCraft ${info?.versionName ?: "?"} (version code ${info?.let { androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(it) } ?: "?"}, commit ${runCatching { io.github.artcraftandroid.procraft.core.buildCommit() }.getOrDefault("?")}), started ${java.time.Instant.now()}")
             appendLine("device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE}), build ${Build.FINGERPRINT}")
             appendLine("Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), ABIs ${Build.SUPPORTED_ABIS.joinToString()}; the app's library: $abi")
             appendLine(
@@ -238,6 +255,7 @@ object AppLog {
                     "the app's heap up to ${Runtime.getRuntime().maxMemory() shr 20} MB",
             )
             appendLine("screen: ${screen.widthPixels}×${screen.heightPixels}, ${screen.densityDpi} dpi")
+            appendLine("storage: ${gb(context.filesDir.usableSpace)} free of ${gb(context.filesDir.totalSpace)}")
             appendLine(display(context))
         }
     }
@@ -269,3 +287,15 @@ object AppLog {
             "Wide Color ${when (wideColor) { true -> "on"; false -> "off"; null -> "unknown" }}"
     }
 }
+
+/** What the system's trim [level] says, for the log: its number and name, as `onTrimMemory` gives it. */
+internal fun trimLevelSaid(level: Int): String = "trim level $level (" + when (level) {
+    5 -> "running moderate"
+    10 -> "running low"
+    15 -> "running critical"
+    20 -> "the interface hidden"
+    40 -> "in the background"
+    60 -> "moderate, in the background"
+    80 -> "complete, in the background"
+    else -> "another level"
+} + ")"

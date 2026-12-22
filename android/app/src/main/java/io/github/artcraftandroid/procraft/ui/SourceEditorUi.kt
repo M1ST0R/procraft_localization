@@ -1,6 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
-import android.content.res.Configuration
+import io.github.artcraftandroid.procraft.tr
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -32,9 +32,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text as MaterialText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -49,7 +51,6 @@ import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -95,6 +96,7 @@ fun SourceEditor(vm: CanvasViewModel) {
     var shipped by remember(kind) { mutableStateOf<Int?>(null) }
     var importing by remember { mutableStateOf(false) }
     var library by remember { mutableStateOf(false) }
+    var picked by remember(kind) { mutableStateOf<Int?>(null) }
     // Auto repeat and its settings
     var repeating by remember { mutableStateOf(false) }
     var scale by remember { mutableFloatStateOf(0f) }
@@ -120,8 +122,8 @@ fun SourceEditor(vm: CanvasViewModel) {
     val file = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { scope.launch { take(vm.decodeSource(it)) } } }
     val photo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let { scope.launch { take(vm.decodeSource(it)) } } }
     BackHandler { vm.sourceEditing = null }
-    // landscape: a page sliding over the studio from the right, its pages' card still showing
-    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    // laid side by side: a page sliding over the studio from the right, its pages' card still showing
+    val landscape = LocalStudioSideBySide.current
     Box(Modifier.fillMaxSize().pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } }) {
         Box(
             Modifier.fillMaxSize()
@@ -158,10 +160,10 @@ fun SourceEditor(vm: CanvasViewModel) {
             }
             Text(
                 when (kind) {
-                    SourceKind.SHAPE -> "Shape Editor"
-                    SourceKind.GRAIN -> "Grain Editor"
-                    SourceKind.METALLIC -> "Metallic Editor"
-                    SourceKind.ROUGHNESS -> "Roughness Editor"
+                    SourceKind.SHAPE -> tr("Shape Editor")
+                    SourceKind.GRAIN -> tr("Grain Editor")
+                    SourceKind.METALLIC -> tr("Metallic Editor")
+                    SourceKind.ROUGHNESS -> tr("Roughness Editor")
                 },
                 color = EditorTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold,
                 modifier = Modifier.offset(24.dp, if (landscape) 16.dp else 26.dp),
@@ -172,7 +174,7 @@ fun SourceEditor(vm: CanvasViewModel) {
             ) {
                 Row(Modifier.height(43.dp).clip(CircleShape).background(CapsuleFill).border(1.dp, CapsuleEdge, CircleShape), verticalAlignment = Alignment.CenterVertically) {
                     Box {
-                        CapsuleButton("Import", 71) { importing = true }
+                        CapsuleButton(tr("Import"), 71) { importing = true }
                         ImportMenu(importing, onDismiss = { importing = false }) { choice ->
                             importing = false
                             when (choice) {
@@ -183,8 +185,8 @@ fun SourceEditor(vm: CanvasViewModel) {
                             }
                         }
                     }
-                    if (grain) CapsuleButton("Auto repeat", 107, on = repeating) { repeating = !repeating }
-                    CapsuleButton("Cancel", 73) { vm.sourceEditing = null }
+                    if (grain) CapsuleButton(tr("Auto repeat"), 107, on = repeating) { repeating = !repeating }
+                    CapsuleButton(tr("Cancel"), 73) { vm.sourceEditing = null }
                 }
                 Spacer(Modifier.width(13.dp))
                 Box(
@@ -193,7 +195,7 @@ fun SourceEditor(vm: CanvasViewModel) {
                     },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(PcIcons.DoneTick, contentDescription = "Done", tint = Color.White, modifier = Modifier.requiredSize(40.dp))
+                    Icon(PcIcons.DoneTick, contentDescription = tr("Done"), tint = Color.White, modifier = Modifier.requiredSize(40.dp))
                 }
             }
             if (repeating) RepeatPanel(
@@ -202,12 +204,21 @@ fun SourceEditor(vm: CanvasViewModel) {
                 onScale = { scale = it }, onRotate = { rotate = it }, onOverlap = { overlap = it }, onHardness = { hardness = it },
                 onMirror = { mirror = it }, onPyramid = { pyramid = it },
             )
-            if (library) SourceLibrary(vm, grain, onPick = { i ->
-                image = vm.librarySource(grain, i)
-                shipped = vm.shippedOf(grain, i)
+            if (library) SourceLibrary(vm, grain, onPick = { picked = it }) {
+                picked = null
                 library = false
-            }) { library = false }
+            }
         }
+    }
+    LaunchedEffect(picked) {
+        val index = picked ?: return@LaunchedEffect
+        val pixels = vm.librarySource(grain, index)
+        if (pixels.isNotEmpty()) {
+            image = pixels
+            shipped = index
+            library = false
+        }
+        picked = null
     }
 }
 
@@ -235,17 +246,17 @@ private fun ImportMenu(open: Boolean, onDismiss: () -> Unit, onPick: (Int) -> Un
         ) {
             Popover(320.dp, 160.dp, look, fill = Pc.LightPanel, corner = 24.dp, side = ArrowSide.TOP) {
                 Column(Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp)) {
-                    Text("Image source options", color = Pc.LightText, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 12.dp, top = 16.dp, bottom = 12.dp))
+                    Text(tr("Image source options"), color = Pc.LightText, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 12.dp, top = 16.dp, bottom = 12.dp))
                     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Pc.LightRow)) {
-                        MenuRow(PcIcons.SourcePhotoFill, "Import a photo", iconSize = 30.dp) { onPick(0) }
+                        MenuRow(PcIcons.SourcePhotoFill, tr("Import a photo"), iconSize = 30.dp) { onPick(0) }
                         Box(Modifier.padding(start = 52.dp).fillMaxWidth().height(1.dp).background(Pc.LightSeparator))
-                        MenuRow(PcIcons.FolderFill, "Import a file", iconSize = 30.dp) { onPick(1) }
+                        MenuRow(PcIcons.FolderFill, tr("Import a file"), iconSize = 30.dp) { onPick(1) }
                         Box(Modifier.padding(start = 52.dp).fillMaxWidth().height(1.dp).background(Pc.LightSeparator))
-                        MenuRow(PcIcons.SourceBooksFill, "Source Library", iconSize = 30.dp) { onPick(2) }
+                        MenuRow(PcIcons.SourceBooksFill, tr("Source Library"), iconSize = 30.dp) { onPick(2) }
                     }
                     Spacer(Modifier.height(20.dp))
                     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Pc.LightRow)) {
-                        MenuRow(PcIcons.TextPaste, "Paste", iconSize = 40.dp) { onPick(3) }
+                        MenuRow(PcIcons.TextPaste, tr("Paste"), iconSize = 40.dp) { onPick(3) }
                     }
                 }
             }
@@ -277,16 +288,16 @@ private fun RepeatPanel(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            RepeatSlider("Grain scale", "%.1f".format(1f + scale * 3f).trimEnd('0').trimEnd('.'), scale, onScale)
-            RepeatSlider("Rotate", "${(rotate * 360f).roundToInt()}°", rotate, onRotate)
+            RepeatSlider(tr("Grain scale"), "%.1f".format(1f + scale * 3f).trimEnd('0').trimEnd('.'), scale, onScale)
+            RepeatSlider(tr("Rotate"), "${(rotate * 360f).roundToInt()}°", rotate, onRotate)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            RepeatSlider("Border overlap", if (overlap >= 1f) "Maximal" else if (overlap <= 0f) "None" else "${(overlap * 100).roundToInt()}%", overlap, onOverlap)
-            RepeatSlider("Mask hardness", if (hardness <= 0f) "Soft" else if (hardness >= 1f) "Hard" else "${(hardness * 100).roundToInt()}%", hardness, onHardness)
+            RepeatSlider(tr("Border overlap"), if (overlap >= 1f) tr("Maximal") else if (overlap <= 0f) tr("None") else "${(overlap * 100).roundToInt()}%", overlap, onOverlap)
+            RepeatSlider(tr("Mask hardness"), if (hardness <= 0f) tr("Soft") else if (hardness >= 1f) tr("Hard") else "${(hardness * 100).roundToInt()}%", hardness, onHardness)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            RepeatSwitch("Mirror overlap", mirror, onMirror)
-            RepeatSwitch("Pyramid blending", pyramid, onPyramid)
+            RepeatSwitch(tr("Mirror overlap"), mirror, onMirror)
+            RepeatSwitch(tr("Pyramid blending"), pyramid, onPyramid)
         }
     }
 }
@@ -346,8 +357,9 @@ private fun SimpleSlider(value: Float, onChange: (Float) -> Unit, modifier: Modi
 private fun SourceLibrary(vm: CanvasViewModel, grain: Boolean, onPick: (Int) -> Unit, onCancel: () -> Unit) {
     var showGrains by remember { mutableStateOf(grain) }
     var query by remember { mutableStateOf("") }
-    val all: List<Pair<String, ImageBitmap?>> = if (showGrains) vm.grainLibrary else vm.shapeLibrary
-    val shown = all.withIndex().filter { query.isBlank() || it.value.first.contains(query.trim(), ignoreCase = true) }
+    val tab = showGrains
+    val all = if (tab) vm.studioGrainLibrary else vm.studioShapeLibrary
+    val shown = all.withIndex().filter { query.isBlank() || it.value.contains(query.trim(), ignoreCase = true) }
     // over the whole window, the studio's pages dimmed too, the sheet in the window's middle
     val atOrigin = remember {
         object : androidx.compose.ui.window.PopupPositionProvider {
@@ -366,11 +378,11 @@ private fun SourceLibrary(vm: CanvasViewModel, grain: Boolean, onPick: (Int) -> 
                 .pointerInput(Unit) { awaitEachGesture { awaitFirstDown(requireUnconsumed = false) } },
         ) {
             Row(Modifier.fillMaxWidth().padding(start = 19.dp, end = 19.dp, top = 69.dp).height(39.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Source Library", color = LibraryTitle, fontSize = 32.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
-                Text("Cancel", color = LibraryDim, fontSize = 17.sp, maxLines = 1, modifier = Modifier.tap(onCancel))
+                Text(tr("Source Library"), color = LibraryTitle, fontSize = 32.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
+                Text(tr("Cancel"), color = LibraryDim, fontSize = 17.sp, maxLines = 1, modifier = Modifier.tap(onCancel))
             }
             Row(Modifier.padding(start = 43.dp, top = 25.dp).height(45.dp), verticalAlignment = Alignment.CenterVertically) {
-                for ((label, isGrain) in listOf("Shape Source" to false, "Grain Source" to true)) {
+                for ((label, isGrain) in listOf(tr("Shape Source") to false, tr("Grain Source") to true)) {
                     Box(Modifier.padding(end = 11.dp).size(115.dp, 41.dp).tap { showGrains = isGrain }, contentAlignment = Alignment.Center) {
                         Text(label, color = if (showGrains == isGrain) Pc.MenuInk else LibraryDim, fontSize = 17.sp, maxLines = 1)
                     }
@@ -384,14 +396,18 @@ private fun SourceLibrary(vm: CanvasViewModel, grain: Boolean, onPick: (Int) -> 
                 horizontalArrangement = Arrangement.spacedBy(53.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp),
                 modifier = Modifier.fillMaxSize(),
+                flingBehavior = rememberScrollFling(),
+                overscrollEffect = rememberScrollEdges(),
             ) {
-                items(shown.size) { k ->
-                    val (i, item) = shown[k]
-                    val (name, image) = item
+                items(shown.size, key = { k -> "$tab:${shown[k].index}" }) { k ->
+                    val (i, name) = shown[k]
+                    val image by produceState<ImageBitmap?>(null, tab, i) {
+                        value = vm.libraryThumbnail(tab, i)
+                    }
                     Column(
                         Modifier.width(147.dp).tap {
                             // each kind takes its own: a grain picked in the shape editor is not taken
-                            if (showGrains == grain) onPick(i)
+                            if (tab == grain) onPick(i)
                         },
                     ) {
                         Box(Modifier.size(147.dp, 146.dp).clip(RoundedCornerShape(8.dp)).background(Color.Black).border(1.dp, LibraryEdge, RoundedCornerShape(8.dp))) {
@@ -422,7 +438,7 @@ private fun LibrarySearch(query: String, onQuery: (String) -> Unit) {
             drawLine(LibraryHint, c + androidx.compose.ui.geometry.Offset(d, d), c + androidx.compose.ui.geometry.Offset(d + 5.dp.toPx(), d + 5.dp.toPx()), 2.4.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
         }
         Box(Modifier.padding(start = 9.dp, end = 12.dp).weight(1f), contentAlignment = Alignment.CenterStart) {
-            if (query.isEmpty()) Text("Search Library", color = LibraryHint, fontSize = 17.sp, maxLines = 1)
+            if (query.isEmpty()) Text(tr("Search Library"), color = LibraryHint, fontSize = 17.sp, maxLines = 1)
             androidx.compose.foundation.text.BasicTextField(
                 query,
                 onValueChange = onQuery,

@@ -92,17 +92,41 @@ final class AnimationAssist {
         readThumbnails()
     }
 
+    /// Reads every frame's picture again. One the core has none of yet (the artwork just opened, its
+    /// canvas not made yet, or a stroke still being laid) keeps the picture it shows and is asked for
+    /// again shortly, until it comes: asked for once as the artwork opened, the timeline stayed blank
+    /// until the layers next changed.
     private func readThumbnails() {
         reading?.cancel()
         let session = model.session
         let ids = frames
         reading = Task { @MainActor [weak self] in
-            for id in ids {
-                let made = await Task.detached(priority: .utility) {
-                    session.frameThumbnail(id: id, maxSide: frameThumbSide).flatMap { CanvasModel.image($0) }
-                }.value
-                guard let self, !Task.isCancelled else { return }
-                self.thumbnails[id] = made
+            var asking = ids
+            var wait: UInt64 = 100_000_000
+            let until = ProcessInfo.processInfo.systemUptime + 120
+            while !asking.isEmpty {
+                var later: [UInt64] = []
+                for id in asking {
+                    let made: (image: UIImage?, notYet: Bool) = await Task.detached(priority: .utility) {
+                        switch session.framePicture(id: id, maxSide: frameThumbSide) {
+                        case .shown(let picture): return (CanvasModel.image(picture), false)
+                        case .blank: return (nil, false)
+                        case .notYet: return (nil, true)
+                        }
+                    }.value
+                    guard let self, !Task.isCancelled else { return }
+                    if made.notYet {
+                        later.append(id)
+                    } else {
+                        self.thumbnails[id] = made.image
+                    }
+                }
+                if later.isEmpty || ProcessInfo.processInfo.systemUptime > until {
+                    return
+                }
+                try? await Task.sleep(nanoseconds: wait)
+                wait = min(wait * 2, 1_000_000_000)
+                asking = later
             }
         }
     }
@@ -194,7 +218,7 @@ final class AnimationAssist {
             DispatchQueue.main.async {
                 guard let self, self.model.session === session else { return }
                 if made == nil {
-                    self.model.showNotice("An in-between goes between two frames of one layer each, with something drawn.", warning: true)
+                    self.model.showNotice(tr("An in-between goes between two frames of one layer each, with something drawn."), warning: true)
                 }
                 self.model.refresh()
             }
@@ -263,6 +287,8 @@ final class AnimationAssist {
         playing = Task { @MainActor [weak self] in
             var at = 0
             var step: Int32 = 1
+            // each frame on the beat, however long the one before took to show
+            var due = ProcessInfo.processInfo.systemUptime * 1000
             while !Task.isCancelled {
                 guard let self else { return }
                 let frame = places[order[at]]
@@ -270,7 +296,9 @@ final class AnimationAssist {
                 self.playingSlot = order[at]
                 session.setPlayFrame(frame: UInt32(frame))
                 let fps = max(Int(self.settings?.fps ?? first.fps), 1)
-                try? await Task.sleep(for: .milliseconds(1000 / fps))
+                due = animationNextDue(due: due, now: ProcessInfo.processInfo.systemUptime * 1000, fps: UInt32(fps))
+                let wait = max(due - ProcessInfo.processInfo.systemUptime * 1000, 0)
+                try? await Task.sleep(for: .milliseconds(Int(wait)))
                 // round again, turned back, or (a single pass) done, its last frame still shown
                 guard let next = animationNextStep(playback: first.playback, len: UInt32(order.count), at: UInt32(at), step: step) else { return }
                 at = Int(next.at)
@@ -358,11 +386,11 @@ struct AnimationBar: View {
                 }
                 ZStack(alignment: .topLeading) {
                     HStack(spacing: 0) {
-                        word(pages ? "Page Assist" : tool.playingFrame != nil ? "Pause" : "Play", bold: true,
+                        word(pages ? tr("Page Assist") : tool.playingFrame != nil ? tr("Pause") : tr("Play"), bold: true,
                              action: pages ? nil : { tool.togglePlaying() })
                         Spacer(minLength: 0)
                         if !pages {
-                            word("Settings") {
+                            word(tr("Settings")) {
                                 colorsPage = false
                                 tool.settingsOpen.toggle()
                                 tool.frameOptionsOpen = false
@@ -375,7 +403,7 @@ struct AnimationBar: View {
                                 }
                             }
                         }
-                        word(pages ? "New Page" : "Add Frame") { tool.addFrame() }
+                        word(pages ? tr("New Page") : tr("Add Frame")) { tool.addFrame() }
                             .padding(.leading, 23)
                     }
                     .padding(.horizontal, barInset)
@@ -416,10 +444,12 @@ private struct Timeline: View {
     let tool: AnimationAssist
     let width: CGFloat
 
-    /// The place in the middle while a drag moves it, and where it began.
+    /// The place in the middle while dragging or coasting.
     @State private var dragged: CGFloat?
-    @State private var from: CGFloat = 0
+    @State private var dragTranslation: CGFloat = 0
+    @State private var dragging = false
     @State private var shown = 0
+    @State private var coast = FrameLoop()
 
     var body: some View {
         let slots = tool.slots
@@ -447,7 +477,14 @@ private struct Timeline: View {
                     .clipShape(card)
                     .overlay(card.strokeBorder(frameEdge, lineWidth: 1))
                     .contentShape(card)
-                    .onTapGesture { tool.tapFrame(i) }
+                    .onTapGesture {
+                        if dragged != nil {
+                            coast.stop()
+                            tool.endScrub(nil)
+                            dragged = nil
+                        }
+                        tool.tapFrame(i)
+                    }
                     .offset(x: x, y: 2)
                 }
             }
@@ -461,28 +498,54 @@ private struct Timeline: View {
             DragGesture(minimumDistance: 6)
                 .onChanged { drag in
                     guard slots.count > 1 else { return }
-                    if dragged == nil {
-                        from = CGFloat(focus)
+                    if !dragging {
+                        coast.stop()
+                        dragging = true
+                        dragTranslation = 0
+                        dragged = dragged ?? CGFloat(focus)
                         shown = focus
                         tool.beginScrub()
                     }
-                    let p = min(max(from - drag.translation.width / pitch, 0), CGFloat(last))
-                    dragged = p
-                    let i = Int(p.rounded())
-                    if i != shown {
-                        shown = i
-                        tool.scrub(i)
-                    }
+                    let delta = dragTranslation - drag.translation.width
+                    dragTranslation = drag.translation.width
+                    let p = scrollDrag(position: Float((dragged ?? CGFloat(focus)) * pitch), delta: Float(delta),
+                                       min: 0, max: Float(last) * Float(pitch), viewport: Float(width))
+                    show(CGFloat(p) / pitch, last: last)
                 }
                 .onEnded { drag in
-                    guard dragged != nil else { return }
-                    // it coasts as far as the flick would take it, and settles on a frame
-                    let target = Int(min(max(from - drag.predictedEndTranslation.width / pitch, 0), CGFloat(last)).rounded())
-                    withAnimation(Motion.frameSlide) { dragged = CGFloat(target) }
-                    tool.endScrub(target)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { dragged = nil }
+                    guard dragging, let dragged else { return }
+                    dragging = false
+                    let from = Float(dragged * pitch)
+                    let end = Float(last) * Float(pitch)
+                    let velocity = scrollDragVelocity(position: from, velocity: -Float(drag.velocity.width),
+                                                      min: 0, max: end, viewport: Float(width))
+                    let motion = scrollMotion(from: from, velocity: velocity, min: 0, max: end, snap: Float(pitch))
+                    let started = CACurrentMediaTime()
+                    coast.start { _ in
+                        let sample = scrollMotionAt(motion: motion, seconds: Float(CACurrentMediaTime() - started))
+                        let position = CGFloat(sample.position) / pitch
+                        show(position, last: last)
+                        if sample.done {
+                            tool.endScrub(min(max(Int(position.rounded()), 0), last))
+                            self.dragged = nil
+                        }
+                        return !sample.done
+                    }
                 }
         )
+        .onDisappear {
+            coast.stop()
+            if dragged != nil { tool.endScrub(nil) }
+        }
+    }
+
+    private func show(_ position: CGFloat, last: Int) {
+        dragged = position
+        let slot = min(max(Int(position.rounded()), 0), last)
+        if slot != shown {
+            shown = slot
+            tool.scrub(slot)
+        }
     }
 }
 
@@ -649,10 +712,10 @@ private struct AnimationSettingsPage: View {
     let onColors: () -> Void
 
     var body: some View {
-        let ways: [(AnimationPlayback, String)] = [(.loop, "Loop"), (.pingPong, "Ping-Pong"), (.oneShot, "One Shot")]
+        let ways: [(AnimationPlayback, String)] = [(.loop, tr("Loop")), (.pingPong, tr("Ping-Pong")), (.oneShot, tr("One Shot"))]
         let onion = Int(settings.onionFrames)
         VStack(alignment: .leading, spacing: 0) {
-            title("Settings", bottom: 21)
+            title(tr("Settings"), bottom: 21)
             group {
                 ForEach(ways.indices, id: \.self) { i in
                     let (way, label) = ways[i]
@@ -677,26 +740,26 @@ private struct AnimationSettingsPage: View {
                 }
             }
             sliderGroup {
-                ValueSlider(label: "Frames Per Second", value: "\(settings.fps)", share: Float(settings.fps - 1) / 59) { v in
+                ValueSlider(label: tr("Frames Per Second"), value: "\(settings.fps)", share: Float(settings.fps - 1) / 59) { v in
                     tool.change { $0.fps = UInt32(1 + wholeNumber(v * 59)) }
                 }
                 ValueSlider(
-                    label: "Onion skin frames", value: onion == 0 ? "None" : onion == mostOnion ? "Max" : "\(onion)",
+                    label: tr("Onion skin frames"), value: onion == 0 ? tr("None") : onion == mostOnion ? tr("Max") : "\(onion)",
                     share: Float(onion) / Float(mostOnion)
                 ) { v in
                     tool.change { $0.onionFrames = UInt32(wholeNumber(v * Float(mostOnion))) }
                 }
-                ValueSlider(label: "Onion skin opacity", value: "\(wholeNumber(settings.onionOpacity * 100)) %", share: settings.onionOpacity) { v in
+                ValueSlider(label: tr("Onion skin opacity"), value: "\(wholeNumber(settings.onionOpacity * 100)) %", share: settings.onionOpacity) { v in
                     tool.change { $0.onionOpacity = v }
                 }
             }
             .padding(.top, 10)
             group {
-                ToggleLine(label: "Blend primary frame", on: settings.blendPrimary, height: 44.5) {
+                ToggleLine(label: tr("Blend primary frame"), on: settings.blendPrimary, height: 44.5) {
                     tool.change { $0.blendPrimary.toggle() }
                 }
                 RowLine()
-                ActLine(label: "Onion skin colors", height: 44.5, action: onColors)
+                ActLine(label: tr("Onion skin colors"), height: 44.5, action: onColors)
             }
             .padding(.top, 9)
         }
@@ -743,11 +806,11 @@ private struct OnionColorsPage: View {
                     .frame(width: 44, height: 34)
                     .contentShape(Rectangle())
                     .onTapGesture(perform: onBack)
-                Text(verbatim: "Colors")
+                Text(verbatim: tr("Colors"))
                     .font(.system(size: 23, weight: .bold))
                     .foregroundStyle(Pc.panelTitle)
                 Spacer(minLength: 0)
-                Text(verbatim: "Reset")
+                Text(verbatim: tr("Reset"))
                     .font(.system(size: 17))
                     .foregroundStyle(Pc.slideValue)
                     .padding(.leading, 12)
@@ -802,11 +865,11 @@ private struct FrameOptionsPage: View {
             let foreground = !settings.pages && index == tool.frames.count - 1 && tool.heldPlace == 0
             let background = index == 0 && tool.heldPlace == 0
             VStack(alignment: .leading, spacing: 0) {
-                title(settings.pages ? "Page options" : "Frame options", bottom: 15)
+                title(settings.pages ? tr("Page options") : tr("Frame options"), bottom: 15)
                 if !settings.pages {
                     sliderGroup(top: 4) {
                         ValueSlider(
-                            label: "Hold duration", value: hold == 0 ? "None" : "\(hold)",
+                            label: tr("Hold duration"), value: hold == 0 ? tr("None") : "\(hold)",
                             share: Float(hold) / Float(mostHold), onEnd: { tool.endHold() }
                         ) { v in
                             tool.changeHold(wholeNumber(v * Float(mostHold)))
@@ -818,13 +881,13 @@ private struct FrameOptionsPage: View {
                 // asked again as the plugins change
                 let _ = plugins.changes
                 group {
-                    ActLine(label: "Duplicate") { tool.duplicateFrame() }
+                    ActLine(label: tr("Duplicate")) { tool.duplicateFrame() }
                     RowLine()
-                    ActLine(label: "Delete") { tool.deleteFrame() }
+                    ActLine(label: tr("Delete")) { tool.deleteFrame() }
                     // a plugin's in-betweens: a frame drawn between this one and the next
                     if plugins.store.tweens(), !settings.pages, tool.heldPlace == 0, index < tool.frames.count - 1 {
                         RowLine()
-                        ActLine(label: "In-between") { tool.addInbetween() }
+                        ActLine(label: tr("In-between")) { tool.addInbetween() }
                     }
                     // a plugin's actions for the frame, after the app's own
                     ForEach(plugins.store.actionsIn(place: .frame), id: \.key) { action in
@@ -835,7 +898,7 @@ private struct FrameOptionsPage: View {
                 if foreground || background {
                     group {
                         if foreground {
-                            ToggleLine(label: "Foreground", on: settings.foreground, height: 44) {
+                            ToggleLine(label: tr("Foreground"), on: settings.foreground, height: 44) {
                                 tool.change { $0.foreground.toggle() }
                             }
                         }
@@ -843,7 +906,7 @@ private struct FrameOptionsPage: View {
                             RowLine()
                         }
                         if background {
-                            ToggleLine(label: "Background", on: settings.background, height: 44) {
+                            ToggleLine(label: tr("Background"), on: settings.background, height: 44) {
                                 tool.change { $0.background.toggle() }
                             }
                         }

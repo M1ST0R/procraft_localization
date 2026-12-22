@@ -46,8 +46,14 @@ class Pick(val entries: List<GalleryEntry>, val artworks: List<Artwork>, val can
  * kept by the shared core (crates/core gallery.rs): their order (new folders first, newest first,
  * keeping their place from then on; only a drag moves them), stacks and names.
  */
-class ArtworkStore(val root: File) {
-    private val core = CoreArtworkStore.open(root.path)
+class ArtworkStore private constructor(val root: File, private val core: CoreArtworkStore) {
+    /** The app's gallery: what runs of the app that ended left that is no artwork is taken away as it opens. */
+    constructor(root: File) : this(root, CoreArtworkStore.open(root.path))
+
+    companion object {
+        /** The gallery in [root], only read: nothing taken away (the home screen's widget, which reads it after every save). */
+        fun reading(root: File): ArtworkStore = ArtworkStore(root, CoreArtworkStore.forReading(root.path))
+    }
 
     /** [at] as the core names a folder: none for the gallery. */
     private fun folder(at: File): String? = at.takeIf { it != root }?.path
@@ -57,6 +63,14 @@ class ArtworkStore(val root: File) {
 
     /** The artwork changed last, in the gallery or a stack (each is saved when it is left). */
     fun mostRecent(): Artwork? = core.mostRecent()?.let(::artwork)
+
+    /** The artwork saved in [dir], in the gallery or a stack; none if it isn't there. */
+    fun artworkAt(dir: File): Artwork? {
+        val entries = list()
+        return (entries + entries.filterIsInstance<Stack>().flatMap { list(it.dir) })
+            .filterIsInstance<Artwork>()
+            .firstOrNull { it.dir.canonicalPath == dir.canonicalPath }
+    }
 
     fun newFolder(at: File = root): File = File(core.newFolder(folder(at)))
 
@@ -117,6 +131,9 @@ class ArtworkStore(val root: File) {
 
     /** Puts artworks the gallery can't show in a new stack, Recovered Artworks; how many it found. */
     fun recoverLost(): Int = core.recoverLostArtworks().toInt()
+
+    /** What to tell of artworks kept here that the gallery can't show (a newer version's, or damaged), once; they are kept as they are. */
+    fun takeUnreadableSaid(): String? = core.takeUnreadableSaid()
 
     fun renameStack(s: Stack, name: String) = core.renameStack(s.dir.path, name)
 

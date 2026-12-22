@@ -57,6 +57,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSDictionary",
     "NSEnumerator",
     "NSError",
+    "NSFileManager",
+    "NSLocale",
     "NSObject",
     "NSProcessInfo",
     "NSString",
@@ -87,7 +89,6 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 ] }
 # The fonts for other scripts found by family (Core Text), and their faces in a collection
 objc2-core-text = { version = "0.3", default-features = false, features = ["std", "CTFont", "CTFontDescriptor"] }
-swash = "0.2"
 # A PDF's pages drawn by the system's renderer (Core Graphics)
 objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "std",
@@ -118,11 +119,14 @@ objc2-core-video = { version = "0.3", default-features = false, features = [
 
 # An artwork dragged out of the gallery, handed to the system as a file
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# A plugin's web panel in the system's web view: WebView2 on Windows, WKWebView on a Mac
+wry = { version = "0.53", default-features = false, features = ["protocol", "os-webview"] }
 drag = "2.1"
 
 # Animated MP4 and HEVC through the system's own encoders (Media Foundation); Feedback Sounds'
 # click played by the system (PlaySound); a PDF's pages drawn by the system's renderer; a pen's
-# lean from the pointer messages; a crash in a driver's code logged with its file
+# lean from the pointer messages; a crash in a driver's code logged with its file; the GPUs' own
+# memory (DXGI)
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Data_Pdf",
@@ -130,7 +134,9 @@ windows = { version = "0.62", features = [
     "UI",
     "UI_ViewManagement",
     "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
     "Win32_Graphics_Gdi",
+    "Win32_Globalization",
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
@@ -142,6 +148,7 @@ windows = { version = "0.62", features = [
     "Win32_System_WinRT",
     "Win32_UI_Controls",
     "Win32_UI_Input_Pointer",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 # A copy put on the system's clipboard as PNG and CF_DIBV5, both made before it is opened (the
@@ -152,6 +159,7 @@ clipboard-win = "5.4"
 # unwinder; the version the workspace already has)
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+swash = "0.2"
 
 # A tablet's pen under X11, which winit gives as the mouse: its pressure, lean and eraser end from
 # its own XInput 2 events
@@ -165,6 +173,14 @@ wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 rustix = { version = "1", default-features = false, features = ["std", "event"] }
+# A plugin's web panel in WebKitGTK 4.1, through the app's own library (web-view/), loaded while
+# it runs and only where WebKitGTK is installed: never linked, so the app starts without it (the
+# panel then shows a card saying it needs a web view)
+libloading = "0.8"
+
+# the web view library's loader, tested on every system
+[dev-dependencies]
+libloading = "0.8"
 
 [build-dependencies]
 winresource = "0.1"

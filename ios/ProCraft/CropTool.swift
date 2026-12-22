@@ -97,32 +97,39 @@ final class CropTool {
         self.model = model
     }
 
-    private func read() {
+    /// The crop as the core has it now (the view moved, or the canvas's touches moved its frame:
+    /// they drag it, and two fingers move the canvas with the frame on it).
+    func read() {
         shown = model.session.cropShown()
     }
 
     /// The canvas fitted to the screen and shrunk, in the middle, so the frame's handles are clear.
     func begin() {
+        start(reset: false)
+    }
+
+    /// Reset: as it starts, but snapping stays as it is.
+    func reset() {
+        start(reset: true)
+    }
+
+    private func start(reset: Bool) {
         model.closePanels()
-        model.session.cropBegin()
+        if reset {
+            model.session.cropReset()
+        } else {
+            model.session.cropBegin()
+        }
         model.refreshView()
         model.followView()
         read()
         settingsOpen = false
     }
 
-    func press(_ at: CGPoint) {
-        model.session.cropPress(x: Float(at.x * model.pixels), y: Float(at.y * model.pixels))
-        read()
-    }
-
-    func drag(_ at: CGPoint) {
-        model.session.cropDrag(x: Float(at.x * model.pixels), y: Float(at.y * model.pixels))
-        read()
-    }
-
-    func release() {
-        model.session.cropRelease()
+    /// The turn: the picture turns under the frame, which stays where it shows.
+    func turn(_ radians: Float) {
+        model.session.cropSetAngle(radians: radians)
+        model.refreshView()
         read()
     }
 
@@ -155,12 +162,26 @@ final class CropTool {
 }
 
 /// Crop and Resize: the canvas, fitted inside a margin, with a frame over it in quarters whose
-/// corners and sides are dragged to change what is kept (inside it, to move it); the header with
-/// Cancel, Settings, Reset and Done.
+/// corners and sides are dragged to change what is kept (inside it, to move it: the canvas's
+/// touches do it, two fingers moving the canvas with the frame on it); outside the frame darkened,
+/// and the frame past the canvas in the background's colour; the header with Cancel, Settings,
+/// Reset and Done.
 struct CropOverlay: View {
     let model: CanvasModel
 
-    @State private var pressed = false
+    /// Convex polygons (x, y in turn, window pixels) filled with `argb`.
+    private func fill(_ context: GraphicsContext, _ parts: [[Float]], _ argb: UInt32) {
+        let px = model.pixels
+        var path = Path()
+        for part in parts where part.count >= 6 {
+            path.move(to: CGPoint(x: CGFloat(part[0]) / px, y: CGFloat(part[1]) / px))
+            for i in 1 ..< part.count / 2 {
+                path.addLine(to: CGPoint(x: CGFloat(part[2 * i]) / px, y: CGFloat(part[2 * i + 1]) / px))
+            }
+            path.closeSubpath()
+        }
+        context.fill(path, with: .color(Color(argb: argb)))
+    }
 
     /// The frame's corners in the window, turned with the crop.
     private func corners(_ c: CropShown) -> [CGPoint] {
@@ -221,41 +242,60 @@ struct CropOverlay: View {
         context.stroke(marks, with: .color(mark), lineWidth: 3)
     }
 
+    /// While the frame is dragged with snapping on: the lines it lies on, across the canvas,
+    /// fading out past it.
+    private func drawGuides(_ context: GraphicsContext, _ c: CropShown) {
+        let px = model.pixels
+        let fade = CGFloat(c.snapFade) / px
+        let s = c.snapLines
+        for i in 0 ..< s.count / 4 {
+            let a = CGPoint(x: CGFloat(s[4 * i]) / px, y: CGFloat(s[4 * i + 1]) / px)
+            let b = CGPoint(x: CGFloat(s[4 * i + 2]) / px, y: CGFloat(s[4 * i + 3]) / px)
+            var line = Path()
+            line.move(to: a)
+            line.addLine(to: b)
+            context.stroke(line, with: .color(snapGuide), lineWidth: 1)
+            let u = unit(a, b)
+            let tails = [
+                (a, CGPoint(x: a.x - u.x * fade, y: a.y - u.y * fade)),
+                (b, CGPoint(x: b.x + u.x * fade, y: b.y + u.y * fade)),
+            ]
+            for (end, out) in tails {
+                var tail = Path()
+                tail.move(to: end)
+                tail.addLine(to: out)
+                let gradient = Gradient(colors: [snapGuide, snapGuide.opacity(0)])
+                context.stroke(tail, with: .linearGradient(gradient, startPoint: end, endPoint: out), lineWidth: 1)
+            }
+        }
+    }
+
     var body: some View {
         let tool = model.crop
         if let shown = tool.shown {
             let cs = corners(shown)
             ZStack(alignment: .topTrailing) {
                 Canvas { context, _ in
+                    // the frame past the canvas in the background's colour, outside it darkened
+                    fill(context, shown.surround, shown.surroundColour)
+                    fill(context, shown.veil, shown.veilColour)
                     draw(context, cs)
+                    drawGuides(context, shown)
                 }
-                .contentShape(Rectangle())
-                // the core takes the part pressed and follows the drag (snapping, a locked aspect)
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { drag in
-                            if !pressed {
-                                pressed = true
-                                tool.press(drag.startLocation)
-                            }
-                            tool.drag(drag.location)
-                        }
-                        .onEnded { _ in
-                            pressed = false
-                            tool.release()
-                        }
-                )
+                // (the canvas's touches work the frame: nothing here takes them)
+                .allowsHitTesting(false)
                 ToolHeader(
-                    title: "Crop and Resize",
+                    title: tr("Crop and Resize"),
                     buttons: [
-                        ToolHeaderButton(label: "Cancel") { tool.end(keep: false) },
-                        ToolHeaderButton(label: "Settings", chosen: tool.settingsOpen) { tool.settingsOpen.toggle() },
-                        ToolHeaderButton(label: "Reset") { tool.begin() },
+                        ToolHeaderButton(label: tr("Cancel")) { tool.end(keep: false) },
+                        ToolHeaderButton(label: tr("Settings"), chosen: tool.settingsOpen) { tool.settingsOpen.toggle() },
+                        ToolHeaderButton(label: tr("Reset")) { tool.reset() },
                     ],
                     onDone: { tool.end(keep: true) }
                 )
                 CropSizeReadout(readout: shown.readout, pixels: model.pixels)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .allowsHitTesting(false)
                 // 9 from the screen's right edge, its arrow up at Settings (183 from that edge)
                 if tool.settingsOpen {
                     CropSettings(tool: tool, shown: shown)
@@ -284,7 +324,7 @@ private struct CropSizeReadout: View {
                 .lineLimit(1)
                 .padding(.leading, 4)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            Text(verbatim: "\(value)px")
+            Text(verbatim: tr("{0}px", value))
                 .font(.system(size: 13))
                 .foregroundStyle(settingsInk)
                 .lineLimit(1)
@@ -299,8 +339,8 @@ private struct CropSizeReadout: View {
         ZStack(alignment: .topLeading) {
             if let shown = readout ?? last {
                 VStack(spacing: 16) {
-                    row("Width", shown.width)
-                    row("Height", shown.height)
+                    row(tr("Width"), shown.width)
+                    row(tr("Height"), shown.height)
                 }
                 .padding(.top, 3)
                 .frame(width: 148, height: 54, alignment: .top)
@@ -343,7 +383,7 @@ private struct CropSettings: View {
         let group = RoundedRectangle(cornerRadius: 14, style: .circular)
         Popover(width: 348, arrowX: 174.5, fill: popoverFill, corner: 24) {
             VStack(alignment: .leading, spacing: 10) {
-                Text(verbatim: "Settings")
+                Text(verbatim: tr("Settings"))
                     .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(settingsInk)
                     .padding(.leading, 14)
@@ -371,7 +411,7 @@ private struct CropSettings: View {
                 .frame(height: 44)
                 VStack(spacing: 0) {
                     HStack(spacing: 0) {
-                        Text(verbatim: "DPI")
+                        Text(verbatim: tr("DPI"))
                             .font(.system(size: 17))
                             .foregroundStyle(settingsInk)
                         Spacer(minLength: 0)
@@ -387,13 +427,13 @@ private struct CropSettings: View {
                     .frame(height: 44)
                     // rows a point apart, no line between them, as measured
                     Color.clear.frame(height: 1)
-                    switchRow("Resample canvas", on: shown.resample) { tool.change { $0.cropSetResample(on: !shown.resample) } }
+                    switchRow(tr("Resample canvas"), on: shown.resample) { tool.change { $0.cropSetResample(on: !shown.resample) } }
                     Color.clear.frame(height: 1)
-                    switchRow("Snapping", on: shown.snapping) { tool.change { $0.cropSetSnapping(on: !shown.snapping) } }
+                    switchRow(tr("Snapping"), on: shown.snapping) { tool.change { $0.cropSetSnapping(on: !shown.snapping) } }
                 }
                 .background(group.fill(groupFill))
                 .clipShape(group)
-                RotationSlider(radians: shown.angle) { v in tool.change { $0.cropSetAngle(radians: v) } }
+                RotationSlider(radians: shown.angle) { v in tool.turn(v) }
                     .frame(height: 64)
                     .background(group.fill(groupFill))
             }
@@ -460,7 +500,7 @@ private struct RotationSlider: View {
         let degrees = radians * 180 / .pi
         VStack(spacing: -2) {
             HStack(spacing: 0) {
-                Text(verbatim: "Rotation")
+                Text(verbatim: tr("Rotation"))
                 Spacer(minLength: 0)
                 Text(verbatim: String(format: "%.1f°", degrees))
             }

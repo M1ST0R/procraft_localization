@@ -97,6 +97,11 @@ pub(crate) struct OnCopy {
 /// The most brushes whose looks couldn't be made are remembered, the latest kept.
 const MOST_NO_LOOKS: usize = 1024;
 
+/// A plugin's hook is timed once in this many asks (see [`Hooks::through_by_id`]), and how many
+/// there have been.
+const HOOK_SAMPLED: u64 = 64;
+static SAMPLED: AtomicU64 = AtomicU64::new(0);
+
 /// Starts a copy of a plugin's code of its own, as it is on now, with that much memory at most.
 pub(crate) type Copier = Arc<dyn Fn(usize) -> Result<Running, Stop> + Send + Sync>;
 
@@ -132,6 +137,13 @@ pub(crate) struct Hooks {
     canvases: Mutex<Vec<(String, std::sync::Weak<crate::PluginCanvas>)>>,
     /// Counts the plugins coming on and off and their controls changing.
     generation: std::sync::atomic::AtomicU64,
+    /// The version 2 plugins running (`plugin_host.rs`), each on a thread of its own.
+    v2: Mutex<Vec<Arc<crate::plugin_host::HostShared>>>,
+    /// The events any of them subscribed to, as bits: all a change with none listening pays for.
+    v2_events: AtomicU64,
+    /// Whether any of them holds a value of the app's (`app.hold`, [`crate::app_values`]): all a
+    /// feature asking pays for while none does.
+    v2_holds: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Hooks {
@@ -156,7 +168,7 @@ impl Hooks {
             plugin_file::note_stopped(store, &id, stop.text());
         }
         working.stopped.push((id, stop));
-        working.untold = Some(format!("A plugin stopped. {}", stop.text()));
+        working.untold = Some(crate::trf("A plugin stopped. {0}", &[("0", &crate::plugin_run::stop_message(stop))]));
         self.changed();
     }
 
@@ -170,7 +182,8 @@ impl Hooks {
         at - before
     }
 
-    fn has(&self, hook: Hook) -> bool {
+    /// Whether a version 1 plugin (or a door) is on `hook`.
+    pub(crate) fn has(&self, hook: Hook) -> bool {
         self.hooked.load(Ordering::Relaxed) & hook.bit() != 0
     }
 
@@ -211,7 +224,15 @@ impl Hooks {
                 i += 1;
                 continue;
             }
+            // how long it took, told if slow: one call in [`HOOK_SAMPLED`] timed (a hook slow at
+            // all is slow on most of its calls), so most read no clock: some are asked for each
+            // sample of a stroke, or many times as the interface is laid out
+            let timed = SAMPLED.fetch_add(1, Ordering::Relaxed).is_multiple_of(HOOK_SAMPLED);
+            let started = timed.then(std::time::Instant::now);
             let answer = step(&plugin.id, &mut at_work(&plugin.running), at);
+            if let Some(took) = started.map(|s| s.elapsed()).filter(|t| *t >= crate::frame_costs::CALL_LEAST) {
+                crate::watch_notes::plugin_took(&plugin.id, &format!("its {hook:?} hook"), took);
+            }
             match answer {
                 Ok(to) => {
                     at = to;
@@ -237,15 +258,17 @@ impl Hooks {
     /// The pick hook: whether the eyedropper reads the current layer, not the canvas as it is
     /// composited. It only asks: reading either is the app's, and it is a read like any other.
     pub(crate) fn pick_layer(&self) -> bool {
-        self.has(Hook::PickLayer)
-            && self.through(Hook::PickLayer, false, |running, said| Ok(said | running.pick_layer()?))
+        (self.has(Hook::PickLayer)
+            && self.through(Hook::PickLayer, false, |running, said| Ok(said | running.pick_layer()?)))
+            || self.held_on("eyedropper.current_layer")
     }
 
     /// The fill-by-all hook: whether ColorDrop measures what it fills on the canvas as composited
     /// (every layer seen) rather than on the current layer or the reference layer. It only asks.
     pub(crate) fn fill_all_layers(&self) -> bool {
-        self.has(Hook::FillAllLayers)
-            && self.through(Hook::FillAllLayers, false, |running, said| Ok(said | running.fill_all_layers()?))
+        (self.has(Hook::FillAllLayers)
+            && self.through(Hook::FillAllLayers, false, |running, said| Ok(said | running.fill_all_layers()?)))
+            || self.held_on("colordrop.all_layers")
     }
 
     /// The colour hook: the colour (0xRRGGBB) the interface draws `role` in, if a plugin says (the
@@ -303,19 +326,24 @@ impl Hooks {
         }
     }
 
-    /// Whether a plugin is on `hook`, an event's (see [`Hooks::tell`]).
+    /// Whether a plugin is on `hook`, an event's (see [`Hooks::tell`]): a version 2 plugin
+    /// subscribed to it too.
     pub(crate) fn listens(&self, hook: Hook) -> bool {
-        self.has(hook)
+        self.has(hook) || v2_event(hook).is_some_and(|event| self.v2_listens(event))
     }
 
     /// Tells the plugins on `hook` (`stroke_kept` or `layer_added`) that it happened, on the artwork
     /// `session`: each acts as an action does, briefly. One that goes wrong comes off and says why.
+    /// The version 2 plugins subscribed to it are sent it, to take in turn.
     pub(crate) fn tell(&self, hook: Hook, session: Arc<CanvasSession>) {
         let kind = match hook {
             Hook::StrokeKept => 1,
             Hook::LayerAdded => 2,
             _ => return,
         };
+        if let Some(event) = v2_event(hook) {
+            self.post_v2(event, &serde_json::json!({}));
+        }
         if !self.has(hook) {
             return;
         }
@@ -384,15 +412,17 @@ impl Hooks {
     /// The opacity hook: whether a layer's opacity changed while it is one of several picked sets
     /// every picked layer's.
     pub(crate) fn opacity_together(&self) -> bool {
-        self.has(Hook::OpacityTogether)
-            && self.through(Hook::OpacityTogether, false, |running, said| Ok(said | running.opacity_together()?))
+        (self.has(Hook::OpacityTogether)
+            && self.through(Hook::OpacityTogether, false, |running, said| Ok(said | running.opacity_together()?)))
+            || self.held_on("layers.opacity_together")
     }
 
     /// The pin hook: whether a touch on the canvas with a panel open paints at once and leaves the
     /// panel up, rather than closing it (a tap) or fading it (a drag).
     pub(crate) fn pin_panels(&self) -> bool {
-        self.has(Hook::PinPanels)
-            && self.through(Hook::PinPanels, false, |running, said| Ok(said | running.pin_panels()?))
+        (self.has(Hook::PinPanels)
+            && self.through(Hook::PinPanels, false, |running, said| Ok(said | running.pin_panels()?)))
+            || self.held_on("panels.stay_open")
     }
 
     /// The clear hook: whether the interface keeps clear of the status bar and the screen's cutouts
@@ -405,20 +435,23 @@ impl Hooks {
     /// The undo notice hook: whether undo and redo go by without the notice naming what they took
     /// back or brought back.
     pub(crate) fn hide_undo_notice(&self) -> bool {
-        self.has(Hook::HideUndoNotice)
-            && self.through(Hook::HideUndoNotice, false, |running, said| Ok(said | running.hide_undo_notice()?))
+        (self.has(Hook::HideUndoNotice)
+            && self.through(Hook::HideUndoNotice, false, |running, said| Ok(said | running.hide_undo_notice()?)))
+            || self.held_on("notices.undo_hidden")
     }
 
     /// The radial hook: how many parts radial symmetry makes, if a plugin says (the first that
     /// does); the guide's usual eight otherwise.
     pub(crate) fn radial_segments(&self) -> Option<u32> {
-        if !self.has(Hook::RadialSegments) {
-            return None;
-        }
-        self.through(Hook::RadialSegments, None, |running, said| match said {
-            Some(n) => Ok(Some(n)),
-            None => running.radial_segments(),
-        })
+        let said = if self.has(Hook::RadialSegments) {
+            self.through(Hook::RadialSegments, None, |running, said| match said {
+                Some(n) => Ok(Some(n)),
+                None => running.radial_segments(),
+            })
+        } else {
+            None
+        };
+        said.or_else(|| self.held_whole("guide.radial_segments").and_then(|n| u32::try_from(n).ok()))
     }
 
     /// The scale hook: how big the interface shows in a window `width` × `height` points at 1. The
@@ -574,6 +607,19 @@ impl Hooks {
     /// The copy of a plugin's code `copy` says (one feature's, interface 16) on `hooks`, in place of
     /// the one there was. A plugin's copies go in their features' order.
     pub(crate) fn put_on_copy(&self, copy: OnCopy, running: Running, hooks: &[Hook]) {
+        self.put_on_copy_with(copy, running, hooks, Vec::new(), None);
+    }
+
+    /// The same, with the brush engines it has and how a copy of its code starts for their
+    /// imports, there as soon as it is (a version 2 plugin's `brush_engine` door).
+    pub(crate) fn put_on_copy_with(
+        &self,
+        copy: OnCopy,
+        running: Running,
+        hooks: &[Hook],
+        brush_engines: Vec<crate::plugin_brushes::BrushEngine>,
+        copier: Option<Copier>,
+    ) {
         let OnCopy { id, feature, features, marks } = copy;
         let mut working = self.working();
         working.on.retain(|p| p.id != id || (feature.is_some() && p.feature != feature));
@@ -593,9 +639,9 @@ impl Hooks {
                 picture: None,
                 events: None,
                 layer_kinds: Vec::new(),
-                brush_engines: Vec::new(),
+                brush_engines,
                 looks: Vec::new(),
-                copier: None,
+                copier,
                 no_looks: Vec::new(),
                 making: Vec::new(),
             },
@@ -704,8 +750,14 @@ impl Hooks {
     /// The gesture lock's hook: whether a two-finger gesture leaves part `part` of the view (by
     /// [`GESTURE_TURN`] and [`GESTURE_FIT`]) as it is, as any plugin on it says.
     pub(crate) fn gesture_lock(&self, part: i32) -> bool {
-        self.has(Hook::GestureLock)
-            && self.through(Hook::GestureLock, false, |running, said| Ok(said || running.gesture_lock(part)?))
+        let held = match part {
+            GESTURE_TURN => "gesture.keep_turn",
+            GESTURE_FIT => "gesture.keep_fit",
+            _ => "",
+        };
+        (self.has(Hook::GestureLock)
+            && self.through(Hook::GestureLock, false, |running, said| Ok(said || running.gesture_lock(part)?)))
+            || self.held_on(held)
     }
 
     /// The view look's hook: the matrix the canvas's colours go through on the screen, each
@@ -739,10 +791,11 @@ impl Hooks {
     /// The reference windows' hook: how many Reference windows may be open at once, the most any
     /// plugin on it says (1 with none).
     pub(crate) fn reference_windows(&self) -> u32 {
+        let held = self.held_whole("reference.windows").and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
         if !self.has(Hook::ReferenceWindows) {
-            return 1;
+            return held;
         }
-        self.through(Hook::ReferenceWindows, 1, |running, most| Ok(most.max(running.reference_windows()?)))
+        self.through(Hook::ReferenceWindows, held, |running, most| Ok(most.max(running.reference_windows()?)))
     }
 
     /// The pressure hook: the pressure a stroke's sample draws with, as the plugins on it say in
@@ -817,6 +870,14 @@ impl Hooks {
             return 0.0;
         }
         self.through(Hook::ViewDimOthers, 0.0_f32, |running, most| Ok(most.max(running.view_dim_others()?)))
+    }
+
+    /// The smoothing hook (interface 23): whether the canvas shows smoothed between its pixels
+    /// however far it is zoomed in, on the screen alone, as any plugin on it says.
+    pub(crate) fn view_smooth(&self) -> bool {
+        (self.has(Hook::ViewSmooth)
+            && self.through(Hook::ViewSmooth, false, |running, said| Ok(said || running.view_smooth()?)))
+            || self.held_on("view.smooth")
     }
 
     /// The colour panel's hook (interface 12): whether a plugin on it says the panel does `part` of
@@ -1226,6 +1287,179 @@ impl Hooks {
     pub(crate) fn take_stopped(&self) -> Vec<(String, Stop)> {
         std::mem::take(&mut self.working().stopped)
     }
+
+    fn v2_list(&self) -> MutexGuard<'_, Vec<Arc<crate::plugin_host::HostShared>>> {
+        self.v2.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Something about the plugins changed: what they answered before may not be what they answer now.
+    pub(crate) fn bump(&self) {
+        self.changed();
+    }
+
+    /// The plugins whose code runs, of either version, by id, each once, in id order.
+    pub(crate) fn running_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.working().on.iter().map(|p| p.id.clone()).collect();
+        ids.extend(self.v2_list().iter().map(|h| h.id.clone()));
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// The version 2 plugins running.
+    pub(crate) fn v2_hosts(&self) -> Vec<Arc<crate::plugin_host::HostShared>> {
+        self.v2_list().clone()
+    }
+
+    /// Version 2 plugin `id`, if it runs.
+    pub(crate) fn v2_host(&self, id: &str) -> Option<Arc<crate::plugin_host::HostShared>> {
+        self.v2_list().iter().find(|h| h.id == id).cloned()
+    }
+
+    /// `host` is running, in place of any it was before.
+    pub(crate) fn put_on_v2(&self, host: Arc<crate::plugin_host::HostShared>) {
+        let mut list = self.v2_list();
+        for old in list.iter().filter(|h| h.id == host.id) {
+            old.stop();
+        }
+        list.retain(|h| h.id != host.id);
+        list.push(host);
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        drop(list);
+        self.v2_rehook();
+        self.changed();
+    }
+
+    /// Version 2 plugin `id` asked to stop and taken off; whether it ran.
+    pub(crate) fn take_off_v2(&self, id: &str) -> bool {
+        let mut list = self.v2_list();
+        let before = list.len();
+        for host in list.iter().filter(|h| h.id == id) {
+            host.stop();
+        }
+        list.retain(|h| h.id != id);
+        let ran = list.len() != before;
+        drop(list);
+        self.v2_rehook();
+        self.changed();
+        ran
+    }
+
+    /// `host` ended by itself (it stopped, `stop` saying why): off, if it is still the one running.
+    pub(crate) fn v2_ended(&self, host: &Arc<crate::plugin_host::HostShared>, stop: Option<Stop>) {
+        let mut list = self.v2_list();
+        let was = list.len();
+        list.retain(|h| !Arc::ptr_eq(h, host));
+        let ran = list.len() != was;
+        drop(list);
+        self.v2_rehook();
+        if ran {
+            // what it held goes with it
+            self.changed();
+        }
+        if let (true, Some(stop)) = (ran, stop) {
+            self.note_stop(&mut self.working(), host.id.clone(), stop);
+        }
+    }
+
+    /// The events the version 2 plugins subscribed to, gathered again.
+    pub(crate) fn v2_rehook(&self) {
+        let list = self.v2_list();
+        let bits = list.iter().fold(0, |bits, h| bits | h.events());
+        let holds = list.iter().any(|h| !h.registry().held.is_empty());
+        drop(list);
+        self.v2_events.store(bits, Ordering::Relaxed);
+        self.v2_holds.store(holds, Ordering::Relaxed);
+    }
+
+    /// The value of the app's own feature `key` ([`crate::app_values`]) a version 2 plugin running
+    /// holds: the first by id that holds it. None while none does.
+    pub(crate) fn held(&self, key: &str) -> Option<serde_json::Value> {
+        if !self.v2_holds.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.v2_list().iter().find_map(|h| h.registry().held.get(key).cloned())
+    }
+
+    /// Whether a plugin holds the switch `key` on.
+    fn held_on(&self, key: &str) -> bool {
+        self.held(key).and_then(|v| v.as_bool()).unwrap_or(false)
+    }
+
+    /// The whole number a plugin holds `key` at.
+    fn held_whole(&self, key: &str) -> Option<i64> {
+        self.held(key).and_then(|v| v.as_i64())
+    }
+
+    /// Whether a version 2 plugin subscribed to `event`.
+    pub(crate) fn v2_listens(&self, event: crate::plugin_host::PluginEvent) -> bool {
+        self.v2_events.load(Ordering::Relaxed) & event.bit() != 0
+    }
+
+    /// `event` happened, with `fields`: sent to each version 2 plugin subscribed to it.
+    pub(crate) fn post_v2(&self, event: crate::plugin_host::PluginEvent, fields: &serde_json::Value) {
+        if !self.v2_listens(event) {
+            return;
+        }
+        for host in self.v2_hosts() {
+            host.post_event(event, fields);
+        }
+    }
+}
+
+/// How long each part of telling a canvas the plugins took ([`CanvasSession::use_plugins`]): kept
+/// in a test's run, for the tests of how long the interface is held to print; nothing elsewhere.
+pub(crate) struct Lap {
+    #[cfg(test)]
+    at: std::time::Instant,
+    #[cfg(test)]
+    parts: Vec<(&'static str, f64)>,
+}
+
+impl Lap {
+    fn start() -> Lap {
+        Lap {
+            #[cfg(test)]
+            at: std::time::Instant::now(),
+            #[cfg(test)]
+            parts: Vec::new(),
+        }
+    }
+
+    /// The part called `what` done.
+    fn mark(&mut self, what: &'static str) {
+        #[cfg(test)]
+        {
+            let now = std::time::Instant::now();
+            self.parts.push((what, (now - self.at).as_secs_f64() * 1000.0));
+            self.at = now;
+        }
+        #[cfg(not(test))]
+        let _ = what;
+    }
+
+    fn keep(self) {
+        #[cfg(test)]
+        {
+            *TOLD_PARTS.lock().unwrap_or_else(|e| e.into_inner()) = self.parts;
+        }
+    }
+}
+
+/// The parts of the last telling of the plugins and how long each took, milliseconds.
+#[cfg(test)]
+pub(crate) static TOLD_PARTS: Mutex<Vec<(&'static str, f64)>> = Mutex::new(Vec::new());
+
+/// The version 2 event a version 1 event hook is.
+fn v2_event(hook: Hook) -> Option<crate::plugin_host::PluginEvent> {
+    match hook {
+        Hook::StrokeKept => Some(crate::plugin_host::PluginEvent::StrokeEnd),
+        Hook::LayerAdded => Some(crate::plugin_host::PluginEvent::LayerAdd),
+        Hook::ArtworkSaved => Some(crate::plugin_host::PluginEvent::DocumentSave),
+        Hook::VideoExported => Some(crate::plugin_host::PluginEvent::ExportDone),
+        Hook::GalleryOpened => Some(crate::plugin_host::PluginEvent::GalleryOpen),
+        _ => None,
+    }
 }
 
 impl CanvasSession {
@@ -1249,25 +1483,32 @@ impl CanvasSession {
 impl CanvasSession {
     /// Strokes go through the plugins on in `plugins`, as they come and go, from here on.
     pub fn use_plugins(&self, plugins: Arc<Plugins>) {
+        let mut lap = Lap::start();
         // the controls kept with this artwork, as it keeps them, the first time it comes
         if let Some(me) = self.me.upgrade() {
             plugins.take_up_artwork(&me);
         }
         let hooks = plugins.hooks();
+        lap.mark("hooks");
         // where the brush cursor shows goes through them too, as a stroke's samples do
         *self.shared.cursor.hooks.lock() = Some(Arc::clone(&hooks));
         // the filter layers they offer, their code read now rather than as it is drawn
         let layer_filters = plugins.layer_filter_defs();
+        lap.mark("filter layers");
         // how the plugins have the window show the canvas, and the paper they give, asked now
         // rather than as it is drawn
         let look = hooks.view_look();
         let dim = hooks.view_dim_others();
+        let smooth = hooks.view_smooth();
+        lap.mark("view");
         let sets = plugins.brush_sets();
+        lap.mark("brush sets");
         // the colour round the canvas and the picture there, read again only as it changes
         let surround =
             hooks.interface_colour(SURROUND_ROLE).map(|rgb| [16, 8, 0].map(|s| ((rgb >> s) & 0xFF) as f32 / 255.0));
         let kept = self.shared.lock().surround_picture.clone();
         let picture = crate::surround::picture_now(plugins.surround_picture_file(), kept);
+        lap.mark("surround");
         // a paper's picture made its tile, again only as the file changes
         let kept_paper = self.shared.lock().paper_picture.clone();
         let mut paper_picture = None;
@@ -1290,6 +1531,7 @@ impl CanvasSession {
                 colour: p.colour.map(|rgb| [16, 8, 0].map(|shift| ((rgb >> shift) & 0xFF) as f32 / 255.0)),
             })
         });
+        lap.mark("paper");
         // each save told to the folders the plugins name (interface 22)
         *self.shared.folders.lock().unwrap_or_else(|e| e.into_inner()) = Some(plugins.folders());
         let mut st = self.shared.lock();
@@ -1304,6 +1546,10 @@ impl CanvasSession {
         }
         if st.plugin_dim != dim {
             st.plugin_dim = dim;
+            changed = true;
+        }
+        if st.plugin_smooth != smooth {
+            st.plugin_smooth = smooth;
             changed = true;
         }
         if st.plugin_surround != surround {
@@ -1326,8 +1572,11 @@ impl CanvasSession {
             self.shared.frame(&mut st);
         }
         drop(st);
+        lap.mark("canvas");
         // the brushes they come with, into the library once it is open
         self.give_plugin_sets();
+        lap.mark("library");
+        lap.keep();
     }
 
     /// The picker plugin's picture for `hue` (0..1), `side` pixels square: premultiplied RGBA rows,
@@ -1377,8 +1626,12 @@ impl CanvasSession {
         if hooks.is_some_and(|hooks| hooks.hide_undo_notice() || hooks.hide_notice(step)) {
             return None;
         }
-        let word = if undo { "Undo" } else { "Redo" };
-        Some(name.map_or_else(|| word.to_owned(), |name| format!("{word} {name}")))
+        Some(match (undo, name) {
+            (true, Some(name)) => crate::trf("Undo {0}", &[("0", &crate::tr(&name))]),
+            (false, Some(name)) => crate::trf("Redo {0}", &[("0", &crate::tr(&name))]),
+            (true, None) => crate::tr("Undo").to_owned(),
+            (false, None) => crate::tr("Redo").to_owned(),
+        })
     }
 }
 
@@ -1549,6 +1802,8 @@ pub(crate) mod tests {
         for name in ANSWERING {
             assert!(plugins.set_on(id(name), true), "{name}");
         }
+        // (radial segments is a version 2 plugin: it starts on a thread of its own)
+        crate::plugin_migrate_tests::settled(&plugins);
         // each waits for its feature and its switch, and radial symmetry makes eight until its
         // slider moves
         assert_eq!(said(&hooks), ([false; 5], Some(8)));
@@ -1570,6 +1825,7 @@ pub(crate) mod tests {
             assert!(plugins.set_switch(format!("{}.{switch}", id(name)), true), "{switch}");
         }
         assert!(plugins.set_slider(format!("{}.parts", id("radial-segments")), 12.0).is_some());
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(said(&hooks), ([true; 5], Some(12)));
         for name in ANSWERING {
             assert!(plugins.set_on(id(name), false), "{name}");
@@ -2041,6 +2297,39 @@ pub(crate) mod tests {
             assert!(!hooks.listens(Hook::ViewDimOthers), "{odd}");
             assert_eq!(hooks.take_stopped().len(), 1, "{odd}");
         }
+    }
+
+    /// A plugin on the smoothing hook answering `body` (WAT).
+    fn smoothing(body: &str) -> Running {
+        let text = format!(r#"(module (func (export "procraft_view_smooth") (result i32) {body}))"#);
+        Running::start(&wat::parse_str(text).unwrap(), &[]).unwrap()
+    }
+
+    #[test]
+    fn the_canvas_shows_smoothed_while_any_plugin_on_the_smoothing_hook_says_and_a_trap_stops_one() {
+        let hooks = Hooks::default();
+        assert!(!hooks.view_smooth(), "none on");
+        hooks.put_on("a".to_owned(), smoothing("(i32.const 0)"), &[Hook::ViewSmooth]);
+        assert!(!hooks.view_smooth(), "one that says no");
+        hooks.put_on("b".to_owned(), smoothing("(i32.const 7)"), &[Hook::ViewSmooth]);
+        assert!(hooks.view_smooth(), "any not 0 is yes");
+        hooks.take_off("b");
+        assert!(!hooks.view_smooth());
+        // asked as the plugins change: quick
+        hooks.put_on("b".to_owned(), smoothing("(i32.const 1)"), &[Hook::ViewSmooth]);
+        let t = Instant::now();
+        for _ in 0..10_000 {
+            assert!(std::hint::black_box(hooks.view_smooth()));
+        }
+        let each = t.elapsed() / 10_000;
+        println!("the smoothing hook asked in {each:?}");
+        assert!(each < std::time::Duration::from_micros(200), "{each:?}");
+        // a trap: it stops, and goes off its hook
+        let hooks = Hooks::default();
+        hooks.put_on("odd".to_owned(), smoothing("unreachable"), &[Hook::ViewSmooth]);
+        assert!(!hooks.view_smooth());
+        assert!(!hooks.listens(Hook::ViewSmooth));
+        assert_eq!(hooks.take_stopped().len(), 1);
     }
 
     #[test]
@@ -3043,6 +3332,97 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #411: a frame holding the canvas a long while (a big fill's on a large canvas took a tenth of
+    /// a second and more) never holds up the stroke's sound: each 10 ms block its thread asks for
+    /// comes at once, going on as it was (the airbrush's steady hiss as loud), where it had waited
+    /// for the frame, and the apps, 30 ms ahead, ran dry and crackled. Printed: the longest a block
+    /// took with the canvas free and while a frame held it 120 ms, and how long the sound waited
+    /// for that frame as it was. Bound: no block took over 10 ms more than the slowest free one, nor
+    /// 60 ms; every block's hiss within half and twice as loud as the free ones'; heard from the
+    /// canvas again once it is free (the stroke ended: quiet).
+    #[test]
+    fn a_frame_holding_the_canvas_never_holds_up_the_stroke_s_sound() {
+        use std::time::Duration;
+        let Some(s) = session() else { return };
+        let dir = store("sound-held");
+        let plugins = brush_sounds(&dir);
+        assert!(plugins.set_on(SOUNDS.to_owned(), true));
+        s.use_plugins(Arc::clone(&plugins));
+        // every brush the airbrush, which hisses while pressed, moving or not
+        assert!(plugins.set_slider(format!("{SOUNDS}.sound"), 5.0).is_some());
+        s.stroke_begin(PointerKind::Finger, vec![sample(100.0, 100.0, 0.0)]);
+        s.stroke_add(vec![sample(101.0, 100.0, 4.0)]);
+        // (the first readies the plugin's sounds)
+        let _ = s.stroke_sound(9_600, 48_000);
+        let block = |s: &CanvasSession| {
+            let t = Instant::now();
+            let made = s.stroke_sound(480, 48_000);
+            (t.elapsed(), rms(&made))
+        };
+        // (the hiss settled first: how loud the last 15 of 30 are)
+        let (mut free, mut free_loud) = (Duration::ZERO, Vec::new());
+        for i in 0..30 {
+            let (took, loud) = block(&s);
+            free = free.max(took);
+            if i >= 15 {
+                free_loud.push(loud);
+            }
+        }
+        // a frame holding the canvas 120 ms; as it was, the sound's thread took the canvas as it
+        // asked, waiting for the frame
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let frame = std::thread::spawn({
+            let s = Arc::clone(&s);
+            move || {
+                let guard = s.shared.lock();
+                let _ = held_tx.send(());
+                std::thread::sleep(Duration::from_millis(120));
+                drop(guard);
+            }
+        });
+        let _ = held_rx.recv();
+        let as_it_was = std::thread::spawn({
+            let s = Arc::clone(&s);
+            move || {
+                let t = Instant::now();
+                drop(s.shared.lock());
+                t.elapsed()
+            }
+        });
+        let begun = Instant::now();
+        let (mut held, mut held_loud) = (Duration::ZERO, Vec::new());
+        while begun.elapsed() < Duration::from_millis(100) {
+            let (took, loud) = block(&s);
+            held = held.max(took);
+            held_loud.push(loud);
+        }
+        assert!(frame.join().is_ok());
+        let waited = as_it_was.join().unwrap();
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
+        let (quietest, loudest) = held_loud.iter().fold((f32::MAX, 0.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        println!(
+            "10 ms of sound: at most {:.2} ms to make with the canvas free, {:.2} ms over {} blocks while a frame held it \
+             (as it was: waited {:.0} ms for the frame); hiss {:.4} free, {quietest:.4}..{loudest:.4} held",
+            ms(free),
+            ms(held),
+            held_loud.len(),
+            ms(waited),
+            mean(&free_loud),
+        );
+        assert!(waited >= Duration::from_millis(80), "as it was, the sound waited {:.0} ms", ms(waited));
+        assert!(held <= free + Duration::from_millis(10), "{:.2} ms held against {:.2} ms free", ms(held), ms(free));
+        assert!(held < Duration::from_millis(60), "{:.2} ms", ms(held));
+        let loud = mean(&free_loud);
+        assert!(loud > 0.005, "the airbrush hisses: {loud}");
+        assert!(quietest >= loud * 0.5 && loudest <= loud * 2.0, "{quietest}..{loudest} against {loud}");
+        // the canvas free again, the sound goes by it: the stroke ended, quiet
+        s.stroke_end(vec![]);
+        let _ = s.stroke_sound(9_600, 48_000);
+        assert!(rms(&s.stroke_sound(2_400, 48_000)) < 0.002);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_recording_picked_is_kept_with_its_plugin_and_played_by_it() {
         let Some(s) = session() else { return };
@@ -3141,6 +3521,58 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A loop bending in and out (a heart, a cloud) snaps to the plugin's closed curve; chosen as a
+    /// circle straight from it, it is the circle its stroke is round, as chosen from the ellipse
+    /// first. It was a small flat ellipse, and only a turn through Ellipse gave the circle (#480).
+    #[test]
+    fn a_curve_chosen_as_a_circle_is_the_loop_s_circle() {
+        use crate::QuickShapeKind;
+        let Some(s) = session() else { return };
+        let dir = store("curves-circle");
+        let plugins = brush_extras(&dir, "quickshape_curves");
+        s.use_plugins(Arc::clone(&plugins));
+        assert!(plugins.set_on(SOUNDS.to_owned(), true));
+        // round (120 across) with five bumps in and out, held at its end
+        let looped = |s: &CanvasSession, t0: f64| {
+            let n = 120;
+            let samples: Vec<PenSample> = (0..=n)
+                .map(|i| {
+                    let t = i as f32 / n as f32 * std::f32::consts::TAU;
+                    let r = 60.0 + 15.0 * (5.0 * t).sin();
+                    sample(100.0 + r * t.cos(), 100.0 + r * t.sin(), t0 + f64::from(i) * 8.0)
+                })
+                .collect();
+            s.stroke_begin(PointerKind::Finger, samples[..1].to_vec());
+            s.stroke_add(samples[1..].to_vec());
+            s.quickshape_hold()
+        };
+        // a circle's centre and radius from its handles (the ends of its axes, screen points)
+        let round = |handles: &[f32]| -> (f32, f32, f32) {
+            let points: Vec<(f32, f32)> = handles.chunks(2).map(|p| (p[0], p[1])).collect();
+            let n = points.len() as f32;
+            let (cx, cy) = points.iter().fold((0.0, 0.0), |(x, y), p| (x + p.0 / n, y + p.1 / n));
+            let r = points.iter().map(|p| (p.0 - cx).hypot(p.1 - cy)).sum::<f32>() / n;
+            (cx, cy, r)
+        };
+        let shape = looped(&s, 0.0).expect("it snaps");
+        assert_eq!(shape.kind, QuickShapeKind::Curve, "{shape:?}");
+        assert!(shape.choices.contains(&QuickShapeKind::Circle), "{:?}", shape.choices);
+        let direct = s.quickshape_choose(QuickShapeKind::Circle).expect("a circle");
+        assert_eq!(direct.kind, QuickShapeKind::Circle);
+        let (cx, cy, r) = round(&direct.handles);
+        assert!((cx - 100.0).abs() < 4.0 && (cy - 100.0).abs() < 4.0, "centre ({cx}, {cy})");
+        assert!((r - 60.0).abs() < 8.0, "radius {r}");
+        // the same circle as by way of the ellipse
+        s.quickshape_choose(QuickShapeKind::Curve);
+        s.quickshape_choose(QuickShapeKind::Ellipse);
+        let by_ellipse = s.quickshape_choose(QuickShapeKind::Circle).expect("a circle");
+        let (ex, ey, er) = round(&by_ellipse.handles);
+        assert!((ex - cx).abs() < 0.5 && (ey - cy).abs() < 0.5 && (er - r).abs() < 0.5, "{er} vs {r}");
+        s.quickshape_done();
+        s.stroke_end(vec![]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_stroke_bending_twice_snaps_to_a_curve_while_a_plugin_says_so() {
         use crate::{QuickShapeAnchor, QuickShapeKind};
@@ -3189,6 +3621,45 @@ pub(crate) mod tests {
         assert_eq!(s.quickshape_choose(QuickShapeKind::Curve).map(|i| i.kind), Some(QuickShapeKind::Curve));
         s.quickshape_done();
         s.stroke_end(vec![]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #411: small loops drawn by hand, run on past their start (crossing inside it, or landing
+    /// with a tick) or stopped short, stay QuickShape's ellipses with QuickShape curves on: where a
+    /// loop's ends meet is no bend turning back (it was, and the loop became a curve with a notch).
+    #[test]
+    fn hand_drawn_loops_stay_ellipses_with_quickshape_curves_on() {
+        use crate::QuickShapeKind;
+        use crate::quickshape_tests::Hand;
+        let Some(s) = session() else { return };
+        let dir = store("curves-hand-loops");
+        let plugins = brush_extras(&dir, "quickshape_curves");
+        s.use_plugins(Arc::clone(&plugins));
+        assert!(plugins.set_on(SOUNDS.to_owned(), true));
+        let mut t0 = 0.0;
+        for (turns, tick, end_in) in [
+            (1.04, 0.0, 6.0),
+            (1.1, 5.0, 4.0),
+            (1.0, 4.0, 0.0),
+            (1.12, 0.0, 6.0),
+            (1.5, 0.0, 0.0),
+            (2.5, 0.0, 0.0),
+            (0.8, 0.0, 0.0),
+        ] {
+            for seed in [2, 5] {
+                let hand = Hand { centre: (100.0, 100.0), turns, tick, end_in, seed, ..Hand::small(turns) };
+                let samples: Vec<PenSample> =
+                    hand.samples(0.0).into_iter().map(|p| PenSample { time_ms: p.time_ms + t0, ..p }).collect();
+                t0 += 5000.0;
+                s.stroke_begin(PointerKind::Finger, samples[..1].to_vec());
+                s.stroke_add(samples[1..].to_vec());
+                let shape = s.quickshape_hold().expect("it snaps");
+                assert_eq!(shape.kind, QuickShapeKind::Ellipse, "{turns} round, tick {tick}, {end_in} in, seed {seed}");
+                s.quickshape_done();
+                s.stroke_end(vec![]);
+            }
+        }
+        assert!(plugins.plugins().iter().find(|p| p.id == SOUNDS).is_some_and(|p| p.on && p.problem.is_none()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3781,10 +4252,16 @@ pub(crate) mod tests {
     fn a_long_call_holds_up_no_other_hook() {
         // a plugin on the fill hook at work, and another on the position hook goes on answering
         let hooks = Arc::new(Hooks::default());
-        let body = "(local $i i32) (local.set $i (i32.const 30000000))
+        // long enough to be at work 20 ms on, on either engine (compiled, the loop runs many times
+        // quicker than interpreted)
+        let compiled = craft_plugin_host::runtime::preferred() == craft_plugin_host::runtime::EngineKind::Compiler;
+        let turns = if compiled { 900_000_000 } else { 30_000_000 };
+        let body = format!(
+            "(local $i i32) (local.set $i (i32.const {turns}))
             (loop (local.set $i (i32.sub (local.get $i) (i32.const 1))) (br_if 0 (local.get $i)))
-            (i32.const 0)";
-        let slow = fill_module(FILL_AT, body, "");
+            (i32.const 0)"
+        );
+        let slow = fill_module(FILL_AT, &body, "");
         hooks.put_on("fill".to_owned(), Running::start(&slow, &[]).unwrap(), &[Hook::FillMask]);
         let mut moves = Running::start(&offset(), &[]).unwrap();
         moves.control(0, 1.0).unwrap();

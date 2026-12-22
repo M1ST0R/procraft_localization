@@ -1,4 +1,5 @@
 import java.io.ByteArrayOutputStream
+import java.util.Properties
 import javax.inject.Inject
 import org.gradle.process.ExecOperations
 
@@ -15,24 +16,44 @@ val rustAbis: List<String> =
 val minApi = 26
 
 // The app's version: gradle.properties' procraft.version, or the version tag's when the release
-// workflow builds a release. The version code follows from it (0.0.1-beta → 101, 0.0.1-beta.2 →
-// 102, 0.0.1 → 199, 0.1.0-beta → 10001), so a pre-release comes before its release and every
-// release before the next version's pre-releases; times ten plus the ABI of a one-ABI build
-// (armeabi-v7a 1, arm64-v8a 2, x86_64 3; 0 for several), so each APK of a release has its own code.
+// workflow builds a release or a nightly. The version code follows from it (0.0.1-beta → 101,
+// 0.0.1-beta.2 → 102, 0.0.1 → 199, 0.1.0-beta → 10001), so a pre-release comes before its release
+// and every release before the next version's pre-releases; times ten plus the ABI of a one-ABI
+// build (armeabi-v7a 1, arm64-v8a 2, x86_64 3; 0 for several), so each APK of a release has its
+// own code. A nightly (<version>-nightly.<YYYYMMDD>.<n>) is named in full, so About and the log say
+// which build runs, but keeps its version's code: Android installs an APK over one with the same
+// code, so a nightly goes over the release it was built from (and that release back over it), and
+// the next release's higher code over it. The core's library is built with the same name
+// (PROCRAFT_APP_VERSION).
 val appVersion: String = providers.gradleProperty("procraft.version").get()
-val appVersionCode: Int = run {
-    val m = requireNotNull(Regex("""(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z-]+?(\.(\d+))?)?""").matchEntire(appVersion)) {
-        "procraft.version $appVersion is not a version like 1.2.3, 1.2.3-beta or 1.2.3-beta.4"
+val appVersionCode: Int = versionCodeOf(appVersion, "procraft.version", "procraft.versionCode")
+
+// ProCraft Pocket, the same app under its own app ID, starting on the phone interface: its version
+// and code are numbered the same way, from ../pocket/android/version.properties or -Ppocket.version
+val pocketVersions = Properties().apply { file("../../pocket/android/version.properties").reader().use { load(it) } }
+fun pocketProperty(name: String): String? = providers.gradleProperty(name).orNull ?: pocketVersions.getProperty(name)
+val pocketVersion: String = requireNotNull(pocketProperty("pocket.version"))
+val pocketVersionCode: Int = versionCodeOf(pocketVersion, "pocket.version", "pocket.versionCode", pocketProperty("pocket.versionCode"))
+
+fun versionCodeOf(
+    appVersion: String,
+    versionName: String,
+    codeName: String,
+    listedCode: String? = providers.gradleProperty(codeName).orNull,
+): Int = run {
+    val released = appVersion.replace(Regex("""-nightly\.\d{8}\.[1-9]\d*$"""), "")
+    val m = requireNotNull(Regex("""(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z-]+?(\.(\d+))?)?""").matchEntire(released)) {
+        "$versionName $appVersion is not a version like 1.2.3, 1.2.3-beta or 1.2.3-beta.4"
     }
     val (major, minor, patch) = m.groupValues.subList(1, 4).map { it.toInt() }
     val pre = if (m.groupValues[4].isEmpty()) null else m.groupValues[6].toIntOrNull() ?: 1
     require(minor < 100 && patch < 100 && (pre ?: 1) in 1..98) {
-        "procraft.version $appVersion: minor and patch must be under 100, and a pre-release's number 1 to 98"
+        "$versionName $appVersion: minor and patch must be under 100, and a pre-release's number 1 to 98"
     }
     val base = ((major * 100 + minor) * 100 + patch) * 100 + (pre ?: 99)
-    providers.gradleProperty("procraft.versionCode").orNull?.let { listed ->
+    listedCode?.let { listed ->
         require(listed.trim().toIntOrNull() == base) {
-            "gradle.properties: procraft.versionCode=$listed, but version $appVersion's is $base (set both before tagging)"
+            "$codeName=$listed, but version $appVersion's is $base (set both before tagging)"
         }
     }
     val abi = when (rustAbis.singleOrNull()) {
@@ -66,6 +87,7 @@ abstract class CargoNdkBuild : DefaultTask() {
     @get:Input abstract val ndkDir: Property<String>
     @get:Input abstract val abis: ListProperty<String>
     @get:Input abstract val apiLevel: Property<Int>
+    @get:Input abstract val appVersion: Property<String>
     @get:OutputDirectory abstract val outputDir: DirectoryProperty
 
     @TaskAction
@@ -86,6 +108,7 @@ abstract class CargoNdkBuild : DefaultTask() {
         execOperations.exec {
             workingDir(workspaceDir.get())
             environment("ANDROID_NDK_HOME", ndkDir.get())
+            environment("PROCRAFT_APP_VERSION", appVersion.get())
             environment("CARGO_ENCODED_RUSTFLAGS", remap.joinToString("\u001f"))
             // never incremental: it splits the code differently, and the library would differ from a release's
             environment("CARGO_INCREMENTAL", "0")
@@ -110,6 +133,21 @@ abstract class CargoNdkBuild : DefaultTask() {
             standardOutput = printed
         }
         return printed.toString().trim()
+    }
+}
+
+/** Copies the phone interface's own package (not the stand-ins it keeps for the app's classes) for the app to compile. */
+abstract class PocketSources : DefaultTask() {
+    @get:Inject abstract val files: FileSystemOperations
+    @get:InputDirectory @get:PathSensitive(PathSensitivity.RELATIVE) abstract val from: DirectoryProperty
+    @get:OutputDirectory abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun copy() {
+        files.sync {
+            from(this@PocketSources.from) { include("io/github/artcraftandroid/procraftpocket/**") }
+            into(outputDir)
+        }
     }
 }
 
@@ -139,6 +177,7 @@ abstract class UniffiBindgen : DefaultTask() {
 android {
     namespace = "io.github.artcraftandroid.procraft"
     compileSdk = 37
+    sourceSets["main"].res.directories.add("src/main/locale-res")
     ndkVersion = "29.0.14206865"
 
     defaultConfig {
@@ -148,6 +187,30 @@ android {
         versionCode = appVersionCode
         versionName = appVersion
         ndk { abiFilters.addAll(rustAbis) }
+    }
+
+    // Both downloads carry both interfaces (the full one and the phone's, Pocket), from one source:
+    // they differ in app ID, name, icon, version and the interface a first start shows
+    // (bool/phone_interface_first, src/pocket/res)
+    flavorDimensions += "edition"
+    productFlavors {
+        create("full") {
+            dimension = "edition"
+            isDefault = true
+        }
+        create("pocket") {
+            dimension = "edition"
+            applicationId = "io.github.artcraftandroid.procraftpocket"
+            versionCode = pocketVersionCode
+            versionName = pocketVersion
+        }
+    }
+    // the phone interface's screens (../pocket/android/ui), compiled here with the app rather than
+    // as their module: that module compiles its own copies of the app's helpers and the core's
+    // bindings, which would be in the app twice. Its code comes in by its package (pocketSources
+    // below: not its stand-ins for the app's own classes), its resources as they are.
+    sourceSets.getByName("main") {
+        res.srcDir("../../pocket/android/ui/src/main/res")
     }
 
     signingConfigs {
@@ -187,11 +250,85 @@ android {
     buildFeatures {
         compose = true
     }
+    // Robolectric's Android for the Compose touch tests
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
+}
+
+abstract class LocalizedResources : DefaultTask() {
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun writeResources() {
+        outputDir.file("xml/procraft_locales.xml").get().asFile.delete()
+        writeWidgetStrings("ar", "آخر عمل فني", "يفتح ProCraft على آخر عمل فني عدّلته.")
+        writeWidgetStrings(
+            "bn",
+            "সাম্প্রতিক শিল্পকর্ম",
+            "শেষ যে শিল্পকর্মে কাজ করেছিলেন, ProCraft সেটি খুলবে।"
+        )
+        writeWidgetStrings(
+            "pt-rBR",
+            "Arte recente",
+            "Abre o ProCraft na última arte em que você trabalhou."
+        )
+        writeWidgetStrings("de", "Letztes Bild", "Öffnet das zuletzt bearbeitete Bild in ProCraft.")
+        writeWidgetStrings("es", "Última obra", "Abre en ProCraft la última obra que editaste.")
+        for (qualifier in listOf("tl", "b+fil")) {
+            writeWidgetStrings(qualifier, "Huling gawa", "Binubuksan sa ProCraft ang huling gawang in-edit mo.")
+        }
+        writeWidgetStrings(
+            "fr",
+            "Dernière création",
+            "Ouvre dans ProCraft la dernière création sur laquelle vous avez travaillé."
+        )
+        writeWidgetStrings("hi", "पिछली कलाकृति", "ProCraft में पिछली बार संपादित की गई कलाकृति खोलता है।")
+        // Older Android versions look for Indonesian resources under "in".
+        for (qualifier in listOf("in", "b+id")) {
+            writeWidgetStrings(qualifier, "Karya terakhir", "Membuka karya yang terakhir Anda kerjakan di ProCraft.")
+        }
+        writeWidgetStrings("it", "Ultima opera", "Apre in ProCraft l\\'ultima opera su cui hai lavorato.")
+        writeWidgetStrings("ja", "最近の作品", "ProCraftで最後に編集した作品を開きます。")
+        writeWidgetStrings("ko", "최근 작품", "ProCraft에서 마지막으로 편집한 작품을 엽니다.")
+        writeWidgetStrings("mr", "शेवटची कलाकृती", "ProCraft मध्ये तुम्ही शेवटी संपादित केलेली कलाकृती उघडते.")
+        writeWidgetStrings("ms", "Karya terakhir", "Membuka karya yang kali terakhir anda sunting dalam ProCraft.")
+        writeWidgetStrings("b+pa+Guru", "ਆਖਰੀ ਰਚਨਾ", "ProCraft ਵਿੱਚ ਪਿਛਲੀ ਵਾਰ ਸੋਧੀ ਰਚਨਾ ਖੋਲ੍ਹਦਾ ਹੈ।")
+        writeWidgetStrings("pl", "Ostatnia praca", "Otwiera ostatnią edytowaną pracę w ProCraft.")
+        writeWidgetStrings("ru", "Последняя работа", "Открывает в ProCraft работу, которую вы редактировали последней.")
+        writeWidgetStrings("sw", "Mchoro wa mwisho", "Hufungua ProCraft kwenye mchoro uliohariri mara ya mwisho.")
+        writeWidgetStrings("ta", "அண்மைய படைப்பு", "ProCraft இல் கடைசியாகத் திருத்திய படைப்பைத் திறக்கும்.")
+        writeWidgetStrings("te", "ఇటీవలి చిత్రం", "మీరు చివరిగా సవరించిన చిత్రాన్ని ProCraftలో తెరుస్తుంది.")
+        writeWidgetStrings("th", "ผลงานล่าสุด", "เปิดผลงานที่คุณแก้ไขล่าสุดใน ProCraft")
+        writeWidgetStrings("tr", "Son çalışma", "ProCraft son düzenlediğiniz çalışmayı açar.")
+        writeWidgetStrings("uk", "Остання робота", "Відкриває в ProCraft роботу, яку ви редагували останньою.")
+        writeWidgetStrings("ur", "حالیہ فن پارہ", "ProCraft میں وہ فن پارہ کھولتا ہے جس پر آپ نے آخری بار کام کیا تھا۔")
+        writeWidgetStrings("vi", "Tác phẩm gần đây", "Mở tác phẩm bạn chỉnh sửa gần nhất trong ProCraft.")
+        writeWidgetStrings("b+zh+Hans", "最近的作品", "打开 ProCraft 中上次编辑的作品。")
+        writeWidgetStrings("b+zh+Hant", "最近的作品", "在 ProCraft 中開啟上次編輯的作品。")
+    }
+
+    private fun writeWidgetStrings(qualifier: String, name: String, description: String) {
+        val strings = outputDir.file("values-$qualifier/strings.xml").get().asFile
+        strings.parentFile.mkdirs()
+        strings.writeText(
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <resources>
+                <string name="widget_recent_name">$name</string>
+                <string name="widget_recent_description">$description</string>
+            </resources>
+            """.trimIndent() + "\n"
+        )
+    }
 }
 
 androidComponents {
     onVariants { variant ->
         val name = variant.name.replaceFirstChar { it.uppercase() }
+        // the task's own appVersion hides the script's inside the block
+        val appVersionName = if (variant.flavorName == "pocket") pocketVersion else appVersion
         val cargoBuild = tasks.register<CargoNdkBuild>("cargoBuild$name") {
             group = "rust"
             description = "Builds libprocraft_core.so for $rustAbis"
@@ -200,6 +337,7 @@ androidComponents {
             ndkDir.set(androidComponents.sdkComponents.ndkDirectory.map { it.asFile.absolutePath })
             abis.set(rustAbis)
             apiLevel.set(minApi)
+            appVersion.set(appVersionName)
             // cargo knows what changed
             outputs.upToDateWhen { false }
         }
@@ -210,8 +348,15 @@ androidComponents {
             workspaceDir.set(cargoWorkspaceDir.absolutePath)
             library.set(cargoBuild.flatMap { it.outputDir.file("${rustAbis.first()}/libprocraft_core.so") })
         }
+        val pocketSources = tasks.register<PocketSources>("pocketSources$name") {
+            description = "Copies the phone interface's sources"
+            from.set(rootProject.layout.projectDirectory.dir("../pocket/android/ui/src/main/java"))
+        }
+        variant.sources.java?.addGeneratedSourceDirectory(pocketSources, PocketSources::outputDir)
         variant.sources.jniLibs?.addGeneratedSourceDirectory(cargoBuild, CargoNdkBuild::outputDir)
         variant.sources.java?.addGeneratedSourceDirectory(bindgen, UniffiBindgen::outputDir)
+        val localized = tasks.register<LocalizedResources>("localizedResources$name")
+        variant.sources.res?.addGeneratedSourceDirectory(localized, LocalizedResources::outputDir)
     }
 }
 
@@ -223,11 +368,17 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
+    // the phone interface follows the app coming to the front and going away
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:${libs.versions.lifecycle.get()}")
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.input.motionprediction)
+    implementation(libs.androidx.webkit)
     implementation(libs.jna) { artifact { type = "aar" } }
     testImplementation(libs.junit)
+    testImplementation(platform(libs.androidx.compose.bom))
+    testImplementation(libs.androidx.compose.ui.test.junit4)
+    testImplementation(libs.robolectric)
     testImplementation("org.json:json:20250517")
 }

@@ -32,10 +32,17 @@ pub const TIME_LAPSE_FPS: u32 = 30;
 pub(crate) const FRAME_SIDE: u32 = 1280;
 /// The longest a save (or a frame taken with none drawn) waits for the frames taken to be kept.
 pub(crate) const KEEP_MOST: std::time::Duration = std::time::Duration::from_secs(5);
+/// The most frames taken that wait to be kept (see [`FrameKeeper::keep`]): far more than strokes
+/// one after another leave waiting, each at most a picture of [`FRAME_SIDE`] square on its way back.
+pub(crate) const WAITING_MOST: usize = 16;
 const JPEG_QUALITY: u8 = 85;
 /// A package's videos are made again as one rather than be more than this (while every frame is
 /// still a picture to make them of).
 const MOST_SEGMENTS: usize = 32;
+/// The frames kept as pictures after the last video at which they are made into one more while the
+/// artwork is open ([`TimeLapse::pack_due`]): ten seconds of the video, some 60 MB of pictures at
+/// most waiting on the storage, where a long session's thousands piled up until it was shared.
+pub(crate) const PACK_AT: u32 = 300;
 
 /// The layout of a time-lapse's folder, as `version` in its note of videos (`segments.json`):
 /// - 1 (no `version`; every release to 0.0.6): the frames as `frame-000000.jpg` on, `settings.json`,
@@ -84,12 +91,26 @@ struct KeepQueue {
     pictures: std::collections::VecDeque<(Arc<TimeLapse>, procraft_gpu::PendingThumbnail)>,
     /// The thread is keeping them (one it took from the queue, it may be).
     running: bool,
+    /// The next this many pictures panic as they are kept: for tests.
+    #[cfg(test)]
+    panics: u32,
+    /// A panic in keeping a picture ends the thread, as it did: for tests holding that it no
+    /// longer does.
+    #[cfg(test)]
+    unguarded: bool,
 }
 
 impl FrameKeeper {
-    /// `picture` to be kept as `lapse`'s next frame, after those handed over before it.
+    /// `picture` to be kept as `lapse`'s next frame, after those handed over before it. With
+    /// [`WAITING_MOST`] waiting already, the oldest of them is let go for it: each holds a copy
+    /// coming back from the GPU in a buffer of its own, and taken faster than they were kept (a
+    /// frame each while a layer's opacity was dragged) hundreds piled up, more than a tablet's GPU
+    /// had memory for, and its device was lost.
     pub(crate) fn keep(&self, lapse: Arc<TimeLapse>, picture: procraft_gpu::PendingThumbnail) {
         let mut queue = self.inner.queue.lock();
+        while queue.pictures.len() >= WAITING_MOST {
+            queue.pictures.pop_front();
+        }
         queue.pictures.push_back((lapse, picture));
         if queue.running {
             return;
@@ -107,6 +128,12 @@ impl FrameKeeper {
         }
     }
 
+    /// How many pictures handed over wait to be kept (not the one being kept).
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.inner.queue.lock().pictures.len()
+    }
+
     /// Waits until every picture handed over is kept, for at most `most`: whether they are.
     pub(crate) fn settle(&self, most: std::time::Duration) -> bool {
         let until = std::time::Instant::now() + most;
@@ -121,7 +148,10 @@ impl FrameKeeper {
 }
 
 impl Keeping {
-    /// Keeps the pictures handed over until none is left.
+    /// Keeps the pictures handed over until none is left. One whose keeping panics is let go (told)
+    /// and those after it kept: the panic ended the thread with it still said to be keeping them,
+    /// so no frame handed over later started another, none was kept again, and whatever waited for
+    /// them to settle (an artwork closing) waited its whole limit.
     fn run(&self) {
         loop {
             let next = {
@@ -134,12 +164,39 @@ impl Keeping {
                 next
             };
             let Some((lapse, picture)) = next else { return };
-            match picture.pixels() {
-                Ok(t) => {
-                    lapse.record(t.rgba, t.width, t.height);
-                }
-                Err(e) => log::warn!("a time-lapse frame couldn't be read: {e}"),
+            #[cfg(test)]
+            if self.queue.lock().unguarded {
+                self.keep_one(&lapse, picture);
+                continue;
             }
+            let kept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.keep_one(&lapse, picture)));
+            if let Err(panic) = kept {
+                log::error!("a time-lapse frame couldn't be kept: {}", procraft_gpu::panic_message(panic.as_ref()));
+            }
+        }
+    }
+
+    /// `picture` waited for and kept as `lapse`'s next frame.
+    fn keep_one(&self, lapse: &TimeLapse, picture: procraft_gpu::PendingThumbnail) {
+        #[cfg(test)]
+        self.panic_if_asked();
+        match picture.pixels() {
+            Ok(t) => {
+                lapse.record(t.rgba, t.width, t.height);
+            }
+            Err(e) => log::warn!("a time-lapse frame couldn't be read: {e}"),
+        }
+    }
+
+    /// Panics where a test asked for it ([`KeepQueue::panics`]).
+    #[cfg(test)]
+    #[allow(clippy::panic)] // (only ever asked by a test)
+    fn panic_if_asked(&self) {
+        let mut queue = self.queue.lock();
+        if queue.panics > 0 {
+            queue.panics -= 1;
+            drop(queue);
+            panic!("a time-lapse frame panicking as it is kept, as a test asked");
         }
     }
 }
@@ -197,18 +254,115 @@ pub fn time_lapse_bits_per_pixel(s: TimeLapseSettings) -> u32 {
 /// codec (Good, 1080p, H.264).
 #[uniffi::export]
 pub fn time_lapse_setting_names(s: TimeLapseSettings) -> Vec<String> {
-    let quality = ["Low", "Good", "Studio", "Lossless"].get(s.quality as usize).copied().unwrap_or("Good");
+    let quality = match s.quality {
+        0 => crate::tr("Low"),
+        2 => crate::tr("Studio"),
+        3 => crate::tr("Lossless"),
+        _ => crate::tr("Good"),
+    };
     let resolution = ["1080p", "2K", "4K"].get(s.resolution as usize).copied().unwrap_or("1080p");
     let codec = if s.hevc { "HEVC" } else { "H.264" };
     vec![quality.to_owned(), resolution.to_owned(), codec.to_owned()]
 }
 
-/// The frames a video `seconds` long takes out of `frames`, spread evenly; all of them when it
-/// is none, or they wouldn't fill it.
+/// The frames of the intro an exported time-lapse opens with ([`time_lapse_intro`]).
+pub const TIME_LAPSE_INTRO_FRAMES: u32 = 50;
+/// Of those, the frames the finished artwork shows alone, and then dissolving into the first frame.
+const INTRO_HELD: u32 = 31;
+const INTRO_DISSOLVE: u32 = 10;
+/// A video cut to a length ends with this many frames one after another, the last but one the
+/// recording's last but one (the frames before them eased over the rest).
+const CUT_TAIL: u32 = 19;
+
+/// The intro an exported time-lapse opens with, a frame each: how much of the recording's first
+/// frame shows over its last, the finished artwork (0 to 1). The finished artwork alone for 31
+/// frames, then dissolving into the first frame over 10 (the share eased in, squared), then the
+/// first frame for 9 more; the recording follows.
+#[uniffi::export]
+pub fn time_lapse_intro() -> Vec<f32> {
+    (0..TIME_LAPSE_INTRO_FRAMES)
+        .map(|i| match i.checked_sub(INTRO_HELD - 1) {
+            Some(d) if d > 0 && d <= INTRO_DISSOLVE => {
+                let t = d as f32 / INTRO_DISSOLVE as f32;
+                t * t
+            }
+            Some(d) if d > INTRO_DISSOLVE => 1.0,
+            _ => 0.0,
+        })
+        .collect()
+}
+
+/// The phone's intro, as measured: where the wipe's middle stands in each of its frames, as a share
+/// of the video's width. The finished artwork alone for 34 frames, then wiped away from the left
+/// over 7 (quicker as it goes), then the blank for the rest; the recording follows.
+const WIPE_HELD: u32 = 34;
+const WIPE_MIDDLES: [f32; 6] = [-0.145, 0.011, 0.228, 0.483, 0.787, 1.127];
+/// The wipe's soft edge, as a share of the video's width.
+const WIPE_EDGE: f32 = 1.0;
+/// The blank the phone's intro clears to (RGB), a shade off the canvas's white.
+pub const TIME_LAPSE_WIPE_BLANK: u32 = 0xFD_FD_FD;
+
+/// Intro frame `frame` (of [`TIME_LAPSE_INTRO_FRAMES`]) of the phone's export, `width` pixels wide:
+/// how much of the finished artwork shows in each column over the blank
+/// ([`TIME_LAPSE_WIPE_BLANK`]), 0 to 1, rising from the left across the wipe's soft edge. All 1 as
+/// the artwork holds, all 0 once it is wiped away.
+#[uniffi::export]
+pub fn time_lapse_wipe(frame: u32, width: u32) -> Vec<f32> {
+    let middle = match frame.checked_sub(WIPE_HELD) {
+        None => -WIPE_EDGE / 2.0,
+        Some(i) => WIPE_MIDDLES.get(i as usize).copied().unwrap_or(1.0 + WIPE_EDGE / 2.0),
+    };
+    let w = width.max(1) as f32;
+    (0..width).map(|x| (((x as f32 + 0.5) / w - middle) / WIPE_EDGE + 0.5).clamp(0.0, 1.0)).collect()
+}
+
+/// The blank the phone's intro clears to, RGB ([`TIME_LAPSE_WIPE_BLANK`]).
+#[uniffi::export]
+pub fn time_lapse_wipe_blank() -> u32 {
+    TIME_LAPSE_WIPE_BLANK
+}
+
+/// The phone's video of a `width` × `height` canvas made with `s`: the canvas fitted into the
+/// setting's frame (1920 × 1080 at 1080p; 2732 × 1536, 3840 × 2160), stood upright for an upright
+/// canvas, each side then rounded up to a multiple of 16 (a 2048 square at 1080p: 1088 × 1088).
+#[uniffi::export]
+pub fn time_lapse_video_size(width: u32, height: u32, s: TimeLapseSettings) -> Vec<u32> {
+    let long = time_lapse_side(s) as f32;
+    let short = (long * 9.0 / 16.0).floor();
+    let (w, h) = (width.max(1) as f32, height.max(1) as f32);
+    let (box_w, box_h) = if h > w { (short, long) } else { (long, short) };
+    let k = (box_w / w).min(box_h / h);
+    let up = |v: f32| (((v * k).round().max(1.0) as u32).div_ceil(16)) * 16;
+    vec![up(w), up(h)]
+}
+
+/// The recording's frames an exported video shows after its intro, out of `frames`: all of them,
+/// or with `seconds` and a recording longer than that, the video `seconds` long with its intro:
+/// the frames eased over the recording, slow at first and quicker towards the end (a frame may
+/// show again), then the last [`CUT_TAIL`] one after another. Too short a length for its intro to
+/// fit: the frames spread evenly over it.
 #[uniffi::export]
 pub fn time_lapse_picks(frames: u32, seconds: Option<u32>) -> Vec<u32> {
     let wanted = seconds.map(|s| s.saturating_mul(TIME_LAPSE_FPS));
+    let tail = CUT_TAIL + 1;
     match wanted {
+        Some(n) if frames > n && n > TIME_LAPSE_INTRO_FRAMES + tail + 1 => {
+            // the frames eased over all but the last 21 (the intro's frames before them, the
+            // tail's after)
+            let eased = n - TIME_LAPSE_INTRO_FRAMES - CUT_TAIL;
+            let span = f64::from(eased - 1);
+            let reach = f64::from(frames - tail - 1);
+            let mut picks: Vec<u32> = (0..eased)
+                .map(|u| {
+                    let x = f64::from(u) / span;
+                    let along = 1.0 - (1.0 - x.powf(1.5)).max(0.0).powf(2.0 / 3.0);
+                    (along * reach) as u32
+                })
+                .collect();
+            let last = picks.last().copied().unwrap_or(0);
+            picks.extend((1..=CUT_TAIL).map(|k| (last + k).min(frames - 1)));
+            picks
+        }
         Some(n) if frames > n && n > 0 => {
             let last = u64::from(frames - 1);
             let gaps = u64::from(n - 1).max(1);
@@ -247,8 +401,9 @@ enum Problem {
 }
 
 /// What [`TimeLapse::take_problem`] says.
-const PROBLEM_TEXT: &str =
-    "The time-lapse couldn't be kept. The disk may be full: replay and export leave out what wasn't kept.";
+const PROBLEM_TEXT: &str = crate::message!(
+    "The time-lapse couldn't be kept. The disk may be full: replay and export leave out what wasn't kept."
+);
 
 struct State {
     /// Frames kept so far, and the last picture's hash (a picture the same as it isn't kept).
@@ -256,6 +411,8 @@ struct State {
     last: Option<u64>,
     /// A package's time-lapse being taken in.
     taking: Option<Taking>,
+    /// The count from which [`TimeLapse::pack_due`] looks again (before it, it can't be due).
+    pack_from: u32,
 }
 
 /// Taking a package's time-lapse in: its videos are kept (to go back into a package as they are)
@@ -282,7 +439,7 @@ impl TimeLapse {
         let lapse = TimeLapse {
             dir,
             noting,
-            state: Mutex::new(State { count: 0, last: None, taking: None }),
+            state: Mutex::new(State { count: 0, last: None, taking: None, pack_from: 0 }),
             problem: std::sync::atomic::AtomicU8::new(Problem::Fine as u8),
             full_at: Mutex::new(None),
         };
@@ -313,7 +470,7 @@ impl TimeLapse {
         let json = serde_json::json!({ "resolution": s.resolution, "quality": s.quality, "hevc": s.hevc });
         let written = fs::create_dir_all(&self.dir).map_err(|e| e.to_string()).and_then(|()| {
             write_atomically(&self.dir.join("settings.json"), |p| {
-                crate::storage::write(p, json.to_string()).map_err(|e| file_error("saving", e))
+                crate::storage::write(p, json.to_string()).map_err(|e| file_error(crate::message!("saving"), e))
             })
             .map_err(|e| e.to_string())
         });
@@ -369,6 +526,7 @@ impl TimeLapse {
         st.count = 0;
         st.last = None;
         st.taking = None;
+        st.pack_from = 0;
     }
 
     /// What the recorded frames take on disk (pictures and videos), bytes.
@@ -571,12 +729,12 @@ impl TimeLapse {
         let told = Problem::Told as u8;
         if self.problem.compare_exchange(Problem::UntoldFull as u8, told, Relaxed, Relaxed).is_ok() {
             // the storage full is told once, by this or a save, whichever meets it first
-            return crate::storage::tell_full().then(|| crate::storage::NO_ROOM.to_owned());
+            return crate::storage::tell_full().then(|| crate::tr(crate::storage::NO_ROOM).to_owned());
         }
         self.problem
             .compare_exchange(Problem::Untold as u8, told, Relaxed, Relaxed)
             .is_ok()
-            .then(|| PROBLEM_TEXT.to_owned())
+            .then(|| crate::tr(PROBLEM_TEXT).to_owned())
     }
 
     /// Frame `i`, straight RGBA (opaque); none if there is no such frame.
@@ -724,15 +882,52 @@ impl TimeLapse {
         self.plan()
     }
 
+    /// Whether the frames kept as pictures since its last video are [`PACK_AT`] or more, to be made
+    /// into videos now, in the background, while the artwork is open: as a share makes them
+    /// ([`Self::segment_plan`] on), their pictures then gone once the app has read the videos back
+    /// ([`Self::drop_clip_frames`]). Each picture lies on the storage until a video holds it, and an
+    /// artwork kept open (or never left, the app stopped) piled up thousands. The video comes out
+    /// as a share would have made it: the same frames, at the size and codec of those before it.
+    ///
+    /// Said once for every [`PACK_AT`] frames recorded at most, so an app whose video couldn't be
+    /// made tries again only that many frames later; never while a package's time-lapse is taken
+    /// in, nor while the storage is full and no save has found room since.
+    pub fn pack_due(&self) -> bool {
+        {
+            let st = self.state.lock();
+            if st.count < st.pack_from || st.taking.is_some() {
+                return false;
+            }
+        }
+        if self.waits_for_room() {
+            return false;
+        }
+        let _noting = self.noting.lock();
+        let done = self.kept_segments().and_then(|k| k.ends.last().copied()).unwrap_or(0);
+        let mut st = self.state.lock();
+        let due = st.count.saturating_sub(done) >= PACK_AT;
+        // (due: the next once that many more are recorded; else once that many wait)
+        let from = if due { st.count } else { done.min(st.count) };
+        st.pack_from = from.saturating_add(PACK_AT);
+        due
+    }
+
     /// `plan`'s video was made `width` x `height` (or `made` false: it couldn't be). It goes in
     /// with the videos noted when it holds every frame planned, no other was noted meanwhile and,
     /// added to those, it is their size; else it goes. Another video was noted meanwhile: what is
     /// still to make, planned again. A video added to the ones before that failed means all are
     /// made again as one: that plan; unless the ones before hold the only copy of their frames
-    /// (they stay, and the frames since stay out of the package this time).
+    /// (they stay, and the frames since stay out of the package this time). What was recorded
+    /// deleted while it was made (Purge while one was made in the background): it goes, and
+    /// nothing is planned.
     pub fn segment_made(&self, plan: SegmentPlan, width: u32, height: u32, made: bool) -> Option<SegmentPlan> {
         let _noting = self.noting.lock();
         let at = Path::new(&plan.path);
+        if plan.frames.last().is_some_and(|&last| last >= self.count()) {
+            log::info!("a time-lapse video was made of frames deleted meanwhile: it goes");
+            let _ = fs::remove_file(at);
+            return None;
+        }
         if made {
             let kept = self.kept_segments();
             let noted = kept.as_ref().map_or(0, |k| k.ends.len());
@@ -1130,7 +1325,7 @@ impl TimeLapse {
             let plan = serde_json::json!({ "moves": moves, "placing": false, "videos": videos, "note": after });
             log::info!("a time-lapse's {m} videos set aside, {total} frames made before it, put back in front of it");
             let kept = write_atomically(&self.dir.join(RENUMBERING), |p| {
-                crate::storage::write(p, plan.to_string()).map_err(|e| file_error("saving", e))
+                crate::storage::write(p, plan.to_string()).map_err(|e| file_error(crate::message!("saving"), e))
             });
             if kept.is_err() || !self.finish_renumbering() {
                 return;
@@ -1243,7 +1438,7 @@ impl TimeLapse {
         let moves: Vec<(u32, u32)> = pictures.iter().zip(from..).map(|(&(_, was), now)| (was, now)).collect();
         let plan = serde_json::json!({ "moves": moves, "placing": false });
         let written = write_atomically(&self.dir.join(RENUMBERING), |p| {
-            crate::storage::write(p, plan.to_string()).map_err(|e| file_error("saving", e))
+            crate::storage::write(p, plan.to_string()).map_err(|e| file_error(crate::message!("saving"), e))
         });
         if let Err(e) = written {
             log::warn!("numbering a time-lapse's pictures again: {e}");
@@ -1275,7 +1470,7 @@ impl TimeLapse {
                 p.insert("placing".to_owned(), serde_json::Value::Bool(true));
             }
             let written = write_atomically(&note, |p| {
-                crate::storage::write(p, placing.to_string()).map_err(|e| file_error("saving", e))
+                crate::storage::write(p, placing.to_string()).map_err(|e| file_error(crate::message!("saving"), e))
             });
             if written.is_err() {
                 return false;
@@ -1298,7 +1493,7 @@ impl TimeLapse {
         }
         if let Some(after) = plan.get("note") {
             let kept = write_atomically(&self.dir.join("segments.json"), |p| {
-                crate::storage::write(p, after.to_string()).map_err(|e| file_error("saving", e))
+                crate::storage::write(p, after.to_string()).map_err(|e| file_error(crate::message!("saving"), e))
             });
             if kept.is_err() {
                 return false;
@@ -1313,7 +1508,7 @@ impl TimeLapse {
     fn write_segments(&self, k: &Segments) {
         let written = serde_json::to_string(k).map_err(|e| e.to_string()).and_then(|text| {
             write_atomically(&self.dir.join("segments.json"), |p| {
-                crate::storage::write(p, text).map_err(|e| file_error("saving", e))
+                crate::storage::write(p, text).map_err(|e| file_error(crate::message!("saving"), e))
             })
             .map_err(|e| e.to_string())
         });
@@ -1469,18 +1664,184 @@ fn frame_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A painting-like picture `w` × `h` (premultiplied RGBA): a soft wash, round strokes with
+    /// anti-aliased edges, and a fine paper grain, so a JPEG of it is as large as one of a canvas.
+    fn painting(w: u32, h: u32) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+        let blobs: Vec<(f32, f32, f32, [f32; 3])> = (0..60u32)
+            .map(|i| {
+                let f = i as f32;
+                let x = ((f * 0.618_034).fract()) * w as f32;
+                let y = ((f * 0.414_214).fract()) * h as f32;
+                let r = (0.02 + (f * 0.271_8).fract() * 0.08) * w.min(h) as f32;
+                (x, y, r, [(f * 0.37).fract(), (f * 0.59).fract(), (f * 0.83).fract()])
+            })
+            .collect();
+        let mut seed = 0x1234_5678u32;
+        for y in 0..h {
+            for x in 0..w {
+                let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+                let mut c = [0.9 - 0.3 * fy, 0.85 - 0.2 * fx, 0.8];
+                for &(bx, by, r, col) in &blobs {
+                    let d = ((x as f32 - bx).hypot(y as f32 - by) - r).clamp(-1.0, 1.0);
+                    let cover = (0.5 - d * 0.5) * 0.85;
+                    for (ck, colk) in c.iter_mut().zip(col) {
+                        *ck += (colk - *ck) * cover;
+                    }
+                }
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let grain = (seed & 0x0f) as f32 / 255.0 - 0.03;
+                rgba.extend(c.map(|v| ((v + grain).clamp(0.0, 1.0) * 255.0) as u8));
+                rgba.push(255);
+            }
+        }
+        rgba
+    }
+
+    /// What a frame costs at each size it could be kept at (16:9, its long side each video's, and
+    /// 1280 as now): the CPU time to make it opaque, hash it and write it as a JPEG, its bytes on
+    /// disk, and its bytes while it waits to be kept. Run alone: it is timed.
+    #[test]
+    #[ignore = "measures; run alone with --ignored --nocapture"]
+    fn a_frame_costs_by_the_size_it_is_kept_at() {
+        for side in [FRAME_SIDE, 1920, 2732, 3840] {
+            let (w, h) = (side, side * 9 / 16);
+            let rgba = painting(w, h);
+            let runs = 3;
+            let mut best = std::time::Duration::MAX;
+            let mut bytes = 0;
+            for _ in 0..runs {
+                let start = std::time::Instant::now();
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                rgba.hash(&mut hasher);
+                std::hint::black_box(hasher.finish());
+                let rgb: Vec<u8> = rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|&[r, g, b, a]| {
+                        let under = 255 - u16::from(a);
+                        [r, g, b].map(|c| (u16::from(c) + under).min(255) as u8)
+                    })
+                    .collect();
+                let picture = image::RgbImage::from_raw(w, h, rgb).unwrap();
+                let mut out = Vec::new();
+                let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
+                picture.write_with_encoder(encoder).unwrap();
+                best = best.min(start.elapsed());
+                bytes = out.len();
+            }
+            println!(
+                "frame {w}x{h}: {:.1} ms, {:.0} KB on disk, {:.1} MB waiting",
+                best.as_secs_f64() * 1e3,
+                bytes as f64 / 1024.0,
+                (w * h * 4) as f64 / 1048576.0
+            );
+        }
+    }
 
     #[test]
     fn picks_spread_a_long_time_lapse_over_the_seconds() {
         assert_eq!(time_lapse_picks(5, None), [0, 1, 2, 3, 4]);
         // fewer frames than the seconds take: all of them
         assert_eq!(time_lapse_picks(5, Some(1)), [0, 1, 2, 3, 4]);
+        // a length too short for the intro: spread evenly
         let picks = time_lapse_picks(301, Some(1));
         assert_eq!(picks.len(), 30);
         assert_eq!((picks[0], picks[29]), (0, 300));
         assert!(picks.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    /// An export opens with 50 frames: the finished artwork alone for 31, dissolving into the
+    /// first frame over 10 (eased in, the share squared), then the first frame for 9.
+    #[test]
+    fn the_intro_shows_the_finished_artwork_then_dissolves_into_the_first_frame() {
+        let intro = time_lapse_intro();
+        assert_eq!(intro.len(), 50);
+        assert!(intro[..31].iter().all(|&m| m == 0.0), "{intro:?}");
+        let dissolve: Vec<f32> = (1..=10).map(|i| (i as f32 / 10.0).powi(2)).collect();
+        assert!(intro[31..41].iter().zip(&dissolve).all(|(a, b)| (a - b).abs() < 1e-6), "{intro:?}");
+        assert!(intro[41..].iter().all(|&m| m == 1.0), "{intro:?}");
+    }
+
+    /// The phone's intro, frame for frame as measured on a 1088-wide export: frames 1-34 the
+    /// artwork whole, 35-40 wiped from the left with the wipe's middle at -158, 12, 248, 526, 856
+    /// and 1226 px (within 8) across a soft edge about a frame wide, 41-50 the blank #FDFDFD.
+    #[test]
+    fn the_phones_intro_holds_the_artwork_then_wipes_it_away_from_the_left() {
+        let w = 1088;
+        let at = |frame: u32| time_lapse_wipe(frame, w);
+        for f in 0..34 {
+            assert!(at(f).iter().all(|&a| a == 1.0), "frame {} whole", f + 1);
+        }
+        for f in 40..TIME_LAPSE_INTRO_FRAMES {
+            assert!(at(f).iter().all(|&a| a == 0.0), "frame {} blank", f + 1);
+        }
+        // where each wiped frame's share crosses a half, and the edge's width from its slope
+        let measured = [-158.0, 12.0, 248.0, 526.0, 856.0, 1226.0];
+        for (i, want) in measured.iter().enumerate() {
+            let shares = at(34 + i as u32);
+            assert_eq!(shares.len(), w as usize);
+            assert!(shares.windows(2).all(|p| p[0] <= p[1]), "the left clears first");
+            // (along the edge, where it is in the frame: the middle may lie outside it)
+            let x = (0..shares.len() - 1).find(|&x| shares[x] > 0.0 && shares[x + 1] < 1.0 && shares[x + 1] > 0.0);
+            let x = x.expect("part of the edge in the frame");
+            let slope = shares[x + 1] - shares[x];
+            let middle = x as f32 + (0.5 - shares[x]) / slope;
+            assert!((middle - want).abs() < 8.0, "frame {}: middle {middle} want {want}", 35 + i);
+        }
+        // the edge is a frame wide: a share's rise across 100 px is 100/1088
+        let mid = at(36);
+        assert!((mid[600] - mid[500] - 100.0 / 1088.0).abs() < 1e-3, "{} {}", mid[500], mid[600]);
+        // quicker as it goes
+        let steps: Vec<f32> = WIPE_MIDDLES.windows(2).map(|p| p[1] - p[0]).collect();
+        assert!(steps.windows(2).all(|s| s[1] > s[0]), "{steps:?}");
+        assert_eq!(time_lapse_wipe_blank(), 0xFDFDFD);
+    }
+
+    /// The phone's 1080p video of a 2048 square is 1088 × 1088 (1080 rounded up to 16); a 4K
+    /// canvas fits 1920 wide, an upright screen-sized one 1920 tall.
+    #[test]
+    fn the_phones_video_fits_the_canvas_into_1080p_rounded_up_to_16() {
+        let s = TimeLapseSettings::default();
+        assert_eq!(time_lapse_video_size(2048, 2048, s), [1088, 1088]);
+        assert_eq!(time_lapse_video_size(4096, 1714, s), [1920, 816]);
+        assert_eq!(time_lapse_video_size(1170, 2532, s), [896, 1920]);
+        assert_eq!(time_lapse_video_size(500, 500, s), [1088, 1088]);
+        assert_eq!(time_lapse_video_size(4096, 4096, TimeLapseSettings { resolution: 2, ..s }), [2160, 2160]);
+        for (w, h) in [(1, 1), (3000, 7), (640, 480)] {
+            let v = time_lapse_video_size(w, h, s);
+            assert!(v.iter().all(|&side| side % 16 == 0 && side > 0), "{w}x{h}: {v:?}");
+        }
+    }
+
+    /// Cut to 30 seconds, a longer recording makes 900 frames with its intro: 831 eased over it,
+    /// slow at first and quicker towards the end, then its last 19 one after another.
+    #[test]
+    fn thirty_seconds_of_a_longer_recording_ease_over_it_after_the_intro() {
+        let frames = 3000;
+        let picks = time_lapse_picks(frames, Some(30));
+        assert_eq!(picks.len() + time_lapse_intro().len(), 900);
+        assert_eq!(picks[0], 0);
+        assert!(picks.windows(2).all(|w| w[0] <= w[1]), "never back");
+        // the eased part reaches the 21st frame from the end, the tail runs on to the last but one
+        assert_eq!(picks[830], frames - 21);
+        assert_eq!(&picks[831..], (frames - 20..=frames - 2).collect::<Vec<_>>().as_slice());
+        // slow at first (frames shown again), quick at the end
+        assert!(picks[..100].windows(2).any(|w| w[0] == w[1]));
+        let step = |at: usize| picks[at + 1] - picks[at];
+        assert!(step(820) > step(415) && step(415) > step(10), "{} {} {}", step(10), step(415), step(820));
+        // the curve: halfway along, 1 - (1 - 0.5^1.5)^(2/3) of the way
+        let half = 1.0 - (1.0 - 0.5f64.powf(1.5)).powf(2.0 / 3.0);
+        assert_eq!(picks[415], (half * f64::from(frames - 21)) as u32);
+        // a recording of 30 seconds or less: all of it after the intro
+        assert_eq!(time_lapse_picks(900, Some(30)).len(), 900);
+        assert_eq!(time_lapse_picks(901, Some(30)).len(), 850);
     }
 
     #[test]
@@ -1688,7 +2049,7 @@ mod tests {
     }
 
     /// An MP4 with only the header boxes read: a video track of `frames` frames, `w` x `h`.
-    fn fake_mp4(path: &Path, frames: u32, w: u32, h: u32) {
+    pub(crate) fn fake_mp4(path: &Path, frames: u32, w: u32, h: u32) {
         fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
             let mut b = (u32::try_from(body.len() + 8).unwrap()).to_be_bytes().to_vec();
             b.extend_from_slice(kind);
@@ -1823,6 +2184,122 @@ mod tests {
         fake_mp4(Path::new(&clip.path), 3, 2, 2);
         assert_eq!(t.drop_clip_frames(), 3);
         assert_eq!((t.count(), TimeLapse::new(dir.to_string_lossy().into_owned()).count()), (3, 3));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What an app does when [`TimeLapse::pack_due`] says so, and on a share or leaving the
+    /// artwork: every video planned made, of the frames' pictures in order (each read and kept in
+    /// `given`, as the encoder is given them), at the size planned or else `w` x `h` (the first
+    /// frame's within the settings' side); then the pictures the videos hold gone, as once it has
+    /// read them back. How many videos it made.
+    pub(crate) fn pack(t: &TimeLapse, w: u32, h: u32, given: &mut Vec<Vec<u8>>) -> usize {
+        let mut made = 0;
+        let mut plan = t.segment_plan();
+        while let Some(p) = plan {
+            let (pw, ph) = if p.width > 0 && p.height > 0 { (p.width, p.height) } else { (w, h) };
+            given.extend(p.frames.iter().map(|&i| t.frame(i).expect("a frame planned is a picture").rgba));
+            fake_mp4(Path::new(&p.path), u32::try_from(p.frames.len()).unwrap(), pw, ph);
+            made += 1;
+            plan = t.segment_made(p, pw, ph, true);
+        }
+        t.drop_clip_frames();
+        made
+    }
+
+    /// Stroke `i`'s frame: a 2 x 2 picture of its own.
+    fn stroke_frame(i: u32) -> Vec<u8> {
+        i.to_le_bytes().iter().flat_map(|&b| [b, 7, 9, 255]).collect()
+    }
+
+    /// #543: an artwork drawn on for a long while, never shared or left, keeps at most
+    /// [`PACK_AT`] pictures: each time that many wait, they go into one more video (and the
+    /// pictures it holds go). Every frame stays, in order; opened again it counts the same; and a
+    /// share afterwards gives the encoder the very frames, in the same order, at the same size and
+    /// codec as a share of the same strokes recorded without it: its package says the same.
+    #[test]
+    fn a_long_session_keeps_at_most_a_videos_worth_of_pictures_and_shares_the_same_video() {
+        let root = std::env::temp_dir().join(format!("procraft-packing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (packed, plain) = (root.join("packed"), root.join("plain"));
+        let t = TimeLapse::new(packed.to_string_lossy().into_owned());
+        let u = TimeLapse::new(plain.to_string_lossy().into_owned());
+        let strokes = PACK_AT * 3 + 17;
+        let (mut most, mut packs, mut given) = (0, 0, Vec::new());
+        for i in 0..strokes {
+            assert!(t.record(stroke_frame(i), 2, 2) && u.record(stroke_frame(i), 2, 2));
+            most = most.max(frame_files(&t.dir).len());
+            if t.pack_due() {
+                assert_eq!(pack(&t, 640, 480, &mut given), 1, "one video each time");
+                packs += 1;
+            }
+        }
+        assert!(most <= PACK_AT as usize, "{most} pictures waited at once");
+        assert_eq!(packs, 3);
+        assert_eq!(frame_files(&t.dir).len(), 17, "the frames since the last video");
+        assert_eq!(spans(&t), [(0, PACK_AT), (PACK_AT, PACK_AT), (2 * PACK_AT, PACK_AT)]);
+        assert!((0..strokes).all(|i| t.frame_kept(i)), "a frame lost");
+        // (the one without kept every picture)
+        assert_eq!(frame_files(&u.dir).len(), strokes as usize);
+        let reopened = TimeLapse::new(packed.to_string_lossy().into_owned());
+        assert_eq!(reopened.count(), strokes);
+        assert!(!reopened.pack_due(), "17 frames wait");
+
+        // a share: only the frames since go into one more video, as those before it
+        let plan = t.segment_plan().unwrap();
+        assert_eq!(plan.frames, (3 * PACK_AT..strokes).collect::<Vec<_>>());
+        assert_eq!((plan.width, plan.height, plan.append, plan.hevc), (640, 480, true, false));
+        let _ = fs::remove_file(&plan.path);
+        pack(&t, 640, 480, &mut given);
+        let mut whole = Vec::new();
+        assert_eq!(pack(&u, 640, 480, &mut whole), 1);
+        assert!(t.all_in_videos() && u.all_in_videos());
+        assert!(given == whole, "the encoder was given other frames");
+        assert_eq!(given.len(), strokes as usize);
+        let (a, b) = (t.for_package(), u.for_package());
+        assert_eq!((a.segments.len(), b.segments.len()), (4, 1));
+        assert_eq!(
+            (a.width, a.height, a.fps, a.bitrate, a.hevc, a.quality, a.resolution, a.recording),
+            (b.width, b.height, b.fps, b.bitrate, b.hevc, b.quality, b.resolution, b.recording)
+        );
+        let framed = |p: &PackageTimeLapse| {
+            p.segments.iter().map(|s| mp4_frames(Path::new(s)).map_or(0, |m| m.frames)).sum::<u32>()
+        };
+        assert_eq!((framed(&a), framed(&b)), (strokes, strokes));
+        assert!(frame_files(&t.dir).is_empty() && frame_files(&u.dir).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A video that couldn't be made in the background leaves the pictures (all there is) and is
+    /// tried again only [`PACK_AT`] frames later, not at every one; purged, it starts again.
+    #[test]
+    fn a_video_that_couldnt_be_made_is_tried_again_only_a_videos_worth_later() {
+        let dir = std::env::temp_dir().join(format!("procraft-packing-fails-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let t = TimeLapse::new(dir.to_string_lossy().into_owned());
+        let mut asked = Vec::new();
+        for i in 0..PACK_AT * 2 + 5 {
+            assert!(t.record(stroke_frame(i), 2, 2));
+            if t.pack_due() {
+                asked.push(i + 1);
+                let plan = t.segment_plan().unwrap();
+                assert_eq!(t.segment_made(plan, 0, 0, false), None);
+            }
+        }
+        assert_eq!(asked, [PACK_AT, PACK_AT * 2]);
+        assert_eq!(frame_files(&t.dir).len(), (PACK_AT * 2 + 5) as usize);
+        assert!(t.clips().is_empty());
+        // purged while one was made (the video still there, as a system that can't delete a file
+        // being written leaves it): it goes, and nothing is noted of what was deleted
+        let plan = t.segment_plan().unwrap();
+        t.purge();
+        fake_mp4(Path::new(&plan.path), u32::try_from(plan.frames.len()).unwrap(), 2, 2);
+        assert_eq!(t.segment_made(plan.clone(), 2, 2, true), None);
+        assert!(t.clips().is_empty() && !Path::new(&plan.path).exists());
+        assert_eq!(TimeLapse::new(dir.to_string_lossy().into_owned()).count(), 0);
+        for i in 0..PACK_AT {
+            assert!(t.record(stroke_frame(i), 2, 2));
+        }
+        assert!(t.pack_due());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2371,5 +2848,41 @@ mod tests {
         assert_eq!((t.count(), spans(&t)), (5, vec![(0, 5)]));
         assert!(dir.join("set-aside-0-segment-1.mp4").exists());
         let _ = fs::remove_dir_all(&artwork);
+    }
+
+    /// Set (to anything), the test below leaves the keeping of time-lapse frames unguarded, as it
+    /// was: for checking that it sees the fault, which it must then fail.
+    const LAPSE_UNGUARDED: &str = "PROCRAFT_LAPSE_KEEPING_UNGUARDED";
+
+    /// A time-lapse frame whose keeping panics is not the last kept: the panic ended the keeper's
+    /// thread with it still said to be keeping, so no later frame started another and none was
+    /// kept again. Here the first frame's keeping panics: it is let go, the keeper settles at once,
+    /// and the next frame is kept.
+    #[test]
+    fn a_time_lapse_frame_whose_keeping_panics_is_not_the_last_kept() {
+        use std::time::{Duration, Instant};
+        let Some(s) = crate::tests::session(128, 128) else { return };
+        let dir = std::env::temp_dir().join(format!("procraft-lapse-panic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        s.save(path.clone()).unwrap();
+        let lapse = TimeLapse::new(path);
+        let keeper = s.shared.lock().lapse_keeper.clone();
+        {
+            let mut queue = keeper.inner.queue.lock();
+            queue.unguarded = std::env::var_os(LAPSE_UNGUARDED).is_some();
+            queue.panics = 1;
+        }
+        let started = Instant::now();
+        assert!(!s.record_time_lapse(Arc::clone(&lapse)), "the frame that panicked was kept");
+        assert!(keeper.settle(Duration::from_secs(1)), "the keeper never settled after the panic");
+        let settled = started.elapsed();
+        assert!(settled < Duration::from_secs(4), "the keeper settled {settled:?} after the panic");
+        assert!(s.record_time_lapse(Arc::clone(&lapse)), "no frame kept after one panicked");
+        assert!(keeper.settle(Duration::from_secs(1)));
+        assert_eq!((lapse.count(), keeper.inner.queue.lock().panics), (1, 0));
+        eprintln!("a frame panicked as it was kept: settled in {} ms, the next kept", settled.as_millis());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

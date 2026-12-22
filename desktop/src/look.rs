@@ -83,6 +83,12 @@ pub fn argb(v: impl Shade) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
+/// A kind's icon and words on a modes track ([`pc::MODES_FILL`]): white on the chosen one's blue,
+/// [`pc::MODES_INK`] on the track itself.
+pub fn modes_ink(chosen: bool) -> Color32 {
+    if chosen { Color32::WHITE } else { argb(pc::MODES_INK) }
+}
+
 /// `a` turned `t` (0..1) of the way to `b`.
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
@@ -150,6 +156,18 @@ pub mod pc {
     pub const MODIFY_CORNER: f32 = 6.0;
 
     pub const GLASS_MENU_EDGE: Themed = Themed(0x24FFFFFF, 0x14000000);
+
+    /// The band under the top bar a snapped shape or an adjustment shows, translucent over the
+    /// canvas, and its words.
+    pub const MODE_BAR: Themed = Themed(0xD63B3B3B, 0xD6EEEEEE);
+    pub const MODE_TEXT: Themed = Themed(0xFFC5C5C5, 0xFF6A6A6A);
+    /// The track of the kinds a snapped shape or an adjustment can be (QuickShape's kinds, Layer /
+    /// Pencil) ...
+    pub const MODES_FILL: Themed = Themed(0xFF7B7B7B, 0xFFFFFFFF);
+    /// ... and the icon and words of the kinds not chosen on it: white on the dark look's grey,
+    /// the kinds' dark grey on the light look's white (as the light kinds tracks measure). The
+    /// chosen one's are white on the blue.
+    pub const MODES_INK: Themed = Themed(0xFFFFFFFF, 0xFF3B3B3B);
 
     /// The gaps between the tool buttons and between the action buttons for a bar `width` wide:
     /// the room left after both margins picks one of five steps, or where its two ends would run
@@ -224,8 +242,9 @@ pub static INTER_FACES: [(Weight, &[u8]); 4] = [
 pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts(Vec::new()));
     let ctx = ctx.clone();
+    let language = procraft_core::app_language();
     std::thread::spawn(move || {
-        let system = system_fonts();
+        let system = system_fonts(language);
         if !system.is_empty() {
             ctx.set_fonts(fonts(system));
             ctx.request_repaint();
@@ -261,12 +280,29 @@ fn fonts(system: Vec<(String, egui::FontData)>) -> egui::FontDefinitions {
 /// their families through Core Text (where the files are differs from one release to the next):
 /// `(name, font)` each, a collection's own face of the family.
 #[cfg(target_os = "macos")]
-fn system_fonts() -> Vec<(String, egui::FontData)> {
-    const FAMILIES: [&str; 5] =
-        ["PingFang SC", "Hiragino Sans GB", "Apple SD Gothic Neo", "Arial Unicode MS", "Apple Symbols"];
+fn system_fonts(language: &str) -> Vec<(String, egui::FontData)> {
+    const FAMILIES: &[&str] = &[
+        "PingFang SC",
+        "Hiragino Sans GB",
+        "Apple SD Gothic Neo",
+        "Kohinoor Devanagari", // i18n: literal
+        "Sama Gurmukhi",       // i18n: literal
+        "Tamil Sangam MN",     // i18n: literal
+        "Telugu Sangam MN",    // i18n: literal
+        "Thonburi",            // i18n: literal
+        "Arial Unicode MS",
+        "Apple Symbols",
+    ];
     let mut read: Vec<(std::path::PathBuf, String)> = Vec::new();
-    FAMILIES
-        .iter()
+    let preferred = match language {
+        "ja" => Some("Hiragino Sans"),       // i18n: literal
+        "ko" => Some("Apple SD Gothic Neo"), // i18n: literal
+        "zh-Hant" => Some("PingFang TC"),    // i18n: literal
+        _ => None,
+    };
+    preferred
+        .into_iter()
+        .chain(FAMILIES.iter().copied())
         .filter_map(|family| {
             let (file, face) = core_text::font_file(family)?;
             // two families in one face are read once
@@ -274,22 +310,26 @@ fn system_fonts() -> Vec<(String, egui::FontData)> {
                 return None;
             }
             let bytes = std::fs::read(&file).ok()?;
-            // its face in a collection, by its PostScript name
-            let index = swash::FontDataRef::new(&bytes)
-                .and_then(|data| {
-                    data.fonts().position(|font| {
-                        let name = font.localized_strings().find_by_id(swash::StringId::PostScript, None);
-                        name.is_some_and(|name| name.to_string() == face)
-                    })
-                })
-                .and_then(|i| u32::try_from(i).ok())
-                .unwrap_or(0);
+            let index = font_face_index(&bytes, &face);
             read.push((file, face));
             let mut font = egui::FontData::from_owned(bytes);
             font.index = index;
             Some((format!("system {family}"), font))
         })
         .collect()
+}
+
+#[cfg(unix)]
+fn font_face_index(bytes: &[u8], face: &str) -> u32 {
+    swash::FontDataRef::new(bytes)
+        .and_then(|data| {
+            data.fonts().position(|font| {
+                let name = font.localized_strings().find_by_id(swash::StringId::PostScript, None);
+                name.is_some_and(|name| name.to_string() == face)
+            })
+        })
+        .and_then(|i| u32::try_from(i).ok())
+        .unwrap_or(0)
 }
 
 /// Core Text's calls for the fonts' files, unsafe as the system's are.
@@ -320,7 +360,7 @@ mod core_text {
 /// Arabic, Hebrew, Indic, Thai, ...), those of them it has: names (a brush's from another app,
 /// an artwork's typed in any language) shown as written. `(name, font)` each.
 #[cfg(not(target_os = "macos"))]
-fn system_fonts() -> Vec<(String, egui::FontData)> {
+fn system_fonts(language: &str) -> Vec<(String, egui::FontData)> {
     #[cfg(windows)]
     let (dir, files): (std::path::PathBuf, &[&str]) = (
         std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts"),
@@ -346,18 +386,42 @@ fn system_fonts() -> Vec<(String, egui::FontData)> {
             "truetype/noto/NotoSansArabic-Regular.ttf",
             "truetype/noto/NotoSansHebrew-Regular.ttf",
             "truetype/noto/NotoSansDevanagari-Regular.ttf",
+            "truetype/noto/NotoSansGurmukhi-Regular.ttf",
+            "truetype/noto/NotoSansTamil-Regular.ttf",
+            "truetype/noto/NotoSansTelugu-Regular.ttf",
             "truetype/noto/NotoSansThai-Regular.ttf",
             "truetype/dejavu/DejaVuSans.ttf",
         ],
     );
     #[cfg(not(any(windows, unix)))]
     let (dir, files): (std::path::PathBuf, &[&str]) = (std::path::PathBuf::new(), &[]);
-    files
+    let preferred: &[&str] = match (cfg!(windows), language) {
+        (true, "ja") => &["YuGothR.ttc", "msgothic.ttc"],
+        (true, "ko") => &["malgun.ttf"],
+        (true, "zh-Hant") => &["msjh.ttc"],
+        _ => &[],
+    };
+    preferred
         .iter()
+        .copied()
+        .chain(files.iter().copied().filter(|file| !preferred.contains(file)))
         .filter_map(|file| {
             let bytes = std::fs::read(dir.join(file)).ok()?;
-            // a collection's first face (each of these has its regular weight first)
-            Some((format!("system {file}"), egui::FontData::from_owned(bytes)))
+            #[cfg(unix)]
+            let face = match language {
+                "ja" if file.ends_with("NotoSansCJK-Regular.ttc") => Some("NotoSansCJKjp-Regular"),
+                "ko" if file.ends_with("NotoSansCJK-Regular.ttc") => Some("NotoSansCJKkr-Regular"),
+                "zh-Hans" if file.ends_with("NotoSansCJK-Regular.ttc") => Some("NotoSansCJKsc-Regular"),
+                "zh-Hant" if file.ends_with("NotoSansCJK-Regular.ttc") => Some("NotoSansCJKtc-Regular"),
+                _ => None,
+            };
+            #[cfg(unix)]
+            let index = face.map_or(0, |face| font_face_index(&bytes, face));
+            #[cfg(not(unix))]
+            let index = 0;
+            let mut font = egui::FontData::from_owned(bytes);
+            font.index = index;
+            Some((format!("system {file}"), font))
         })
         .collect()
 }
@@ -422,21 +486,14 @@ fn tracked_runs(
         };
         job.append(text, 0.0, format);
     }
-    let galley = painter.layout_job(job);
+    let galley = layout_job(painter, job);
     let rect = align.anchor_size(at, galley.size());
-    painter.galley(rect.min, galley, colour);
+    draw_layout(painter, rect.min, galley, colour);
     rect
 }
 
 /// Text of one weight, `size` points, wrapped `width` wide, laid out to be drawn.
-pub fn wrapped(
-    painter: &Painter,
-    text: &str,
-    size: f32,
-    weight: Weight,
-    colour: Color32,
-    width: f32,
-) -> Arc<egui::Galley> {
+pub fn wrapped(painter: &Painter, text: &str, size: f32, weight: Weight, colour: Color32, width: f32) -> TextLayout {
     let translated = crate::translation::translate(text);
     let mut job = LayoutJob::default();
     let format = TextFormat {
@@ -447,7 +504,7 @@ pub fn wrapped(
     };
     job.append(translated.as_ref(), 0.0, format);
     job.wrap.max_width = width;
-    painter.layout_job(job)
+    layout_job(painter, job)
 }
 
 /// Text wrapped `width` wide with its lines centred (about x = 0 where it is drawn) and
@@ -460,7 +517,7 @@ pub fn wrapped_centred(
     colour: Color32,
     width: f32,
     line_height: f32,
-) -> Arc<egui::Galley> {
+) -> TextLayout {
     let translated = crate::translation::translate(text);
     let mut job = LayoutJob::default();
     let format = TextFormat {
@@ -473,7 +530,7 @@ pub fn wrapped_centred(
     job.append(translated.as_ref(), 0.0, format);
     job.wrap.max_width = width;
     job.halign = egui::Align::Center;
-    painter.layout_job(job)
+    layout_job(painter, job)
 }
 
 /// How far across (points) the pointer has gone since the last frame while held on `response`, a
@@ -503,7 +560,7 @@ pub fn text_width(painter: &Painter, text: &str, size: f32, weight: Weight) -> f
     let mut job = LayoutJob::default();
     let format = TextFormat { font_id: weight.font(size), extra_letter_spacing: TRACKING * size, ..Default::default() };
     job.append(translated.as_ref(), 0.0, format);
-    painter.layout_job(job).size().x
+    layout_job(painter, job).size().x
 }
 
 /// Text of one weight; see [`text_runs`].
@@ -517,6 +574,116 @@ pub fn text(
     colour: Color32,
 ) -> Rect {
     text_runs(painter, at, align, &[(text, weight)], size, colour)
+}
+
+#[derive(Clone)]
+pub enum TextLayout {
+    Galley(Arc<egui::Galley>),
+    Shaped { texture: TextureHandle, size: egui::Vec2, scale: f32, centered: bool },
+}
+
+impl TextLayout {
+    pub fn size(&self) -> egui::Vec2 {
+        match self {
+            Self::Galley(galley) => galley.size(),
+            Self::Shaped { size, .. } => *size,
+        }
+    }
+}
+
+pub fn layout(painter: &Painter, text: String, font: FontId, ink: Color32, width: f32) -> TextLayout {
+    layout_job(painter, LayoutJob::simple(text, font, ink, width))
+}
+
+pub fn layout_no_wrap(painter: &Painter, text: String, font: FontId, ink: Color32) -> TextLayout {
+    layout(painter, text, font, ink, f32::INFINITY)
+}
+
+pub fn layout_job(painter: &Painter, job: LayoutJob) -> TextLayout {
+    // Keep Arabic runs, Indic conjuncts and Thai marks together through font fallback.
+    if !job
+        .text
+        .chars()
+        .any(|ch| matches!(ch, '\u{0600}'..='\u{0a7f}' | '\u{0b80}'..='\u{0c7f}' | '\u{0e00}'..='\u{0e7f}' | '\u{fb50}'..='\u{feff}'))
+    {
+        return TextLayout::Galley(painter.layout_job(job));
+    }
+    let scale = painter.ctx().pixels_per_point();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    job.hash(&mut hasher);
+    scale.to_bits().hash(&mut hasher);
+    let id = egui::Id::unique("shaped_interface_text");
+    let key = hasher.finish();
+    type Cache = HashMap<u64, TextLayout>;
+    if let Some(shaped) = painter.ctx().data_mut(|data| data.get_temp_mut_or_default::<Cache>(id).get(&key).cloned()) {
+        return shaped;
+    }
+    crate::text::fonts_ready();
+    let runs = job
+        .sections
+        .iter()
+        .map(|section| {
+            let format = &section.format;
+            let size = format.font_id.size;
+            let weight = match &format.font_id.family {
+                FontFamily::Name(name) if name.as_ref() == Weight::Medium.name() => 500,
+                FontFamily::Name(name) if name.as_ref() == Weight::SemiBold.name() => 600,
+                FontFamily::Name(name) if name.as_ref() == Weight::Bold.name() => 700,
+                _ => 400,
+            };
+            procraft_core::InterfaceRun {
+                text: &job.text[section.byte_range.start.0..section.byte_range.end.0],
+                size,
+                line_height: format.line_height.unwrap_or(size * 1.2),
+                weight,
+                colour: format.color.to_srgba_unmultiplied(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let centered = job.halign == egui::Align::Center;
+    let width = job.wrap.max_width.is_finite().then_some(job.wrap.max_width);
+    let Some(drawn) = procraft_core::draw_interface_text(&runs, scale, width, centered, job.wrap.max_rows) else {
+        return TextLayout::Galley(painter.layout_job(job));
+    };
+    let image = egui::ColorImage::from_rgba_premultiplied(drawn.pixels, &drawn.rgba);
+    let texture = painter.ctx().load_texture("shaped_interface_text", image, TextureOptions::LINEAR);
+    let shaped = TextLayout::Shaped { texture, size: drawn.size.into(), scale, centered };
+    painter.ctx().data_mut(|data| {
+        let cache = data.get_temp_mut_or_default::<Cache>(id);
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(key, shaped.clone());
+    });
+    shaped
+}
+
+pub fn draw_layout(painter: &Painter, at: Pos2, words: TextLayout, ink: Color32) {
+    draw_layout_rotated(painter, at, words, ink, 0.0);
+}
+
+pub fn draw_layout_rotated(painter: &Painter, at: Pos2, words: TextLayout, ink: Color32, angle: f32) {
+    match words {
+        TextLayout::Galley(galley) => {
+            if angle == 0.0 {
+                painter.galley(at, galley, ink);
+            } else {
+                painter.add(egui::epaint::TextShape::new(at, galley, ink).with_angle(angle));
+            }
+        }
+        TextLayout::Shaped { texture, size, scale, centered } => {
+            let x = if centered { -size.x / 2.0 } else { 0.0 };
+            let pad = 2.0 / scale;
+            let min = vec2(x - pad, -pad);
+            let rect = Rect::from_min_size(at + min, texture.size_vec2() / scale);
+            let mut mesh = egui::Mesh::with_texture(texture.id());
+            mesh.add_rect_with_uv(rect, ALL, Color32::WHITE);
+            if angle != 0.0 {
+                mesh.rotate(egui::emath::Rot2::from_angle(angle), at);
+            }
+            painter.add(mesh);
+        }
+    }
 }
 
 /// The whole of a texture.
@@ -851,6 +1018,40 @@ mod tests {
         assert_eq!(pc::SLIDER_THUMB.1, 0xFFFFFFFF);
         assert_eq!(pc::SIDE_GLYPH.1 & 0xFF, 0xFF - (pc::SIDE_GLYPH.0 & 0xFF));
         assert!((over(pc::SIDE_GLYPH_DISABLED.1, over(pc::SIDE_BAR.1, 255.0)) - 204.0).abs() < 2.0);
+        // light over white, as the reference measures: both bars 235, the track 244, its hairline
+        // half a point
+        assert!((over(pc::SIDE_BAR.1, 255.0) - 235.0).abs() < 1.5);
+        assert!((over(pc::BAR.1, 255.0) - 235.0).abs() < 1.5);
+        assert!((over(pc::SLIDER_TRACK.1, 255.0) - 244.0).abs() < 1.5);
+        assert_eq!(pc::SLIDER_EDGE_WIDTH, 0.5);
+    }
+
+    /// A colour's grey (0..255), as the eye weighs its red, green and blue (0xAARRGGBB, opaque).
+    fn grey(c: u32) -> f32 {
+        let [_, r, g, b] = c.to_be_bytes();
+        0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)
+    }
+
+    #[test]
+    fn the_kinds_not_chosen_and_the_band_s_words_show_in_either_look() {
+        // QuickShape's kinds and Layer / Pencil: the ones not chosen on the track itself
+        for (fill, ink) in [(pc::MODES_FILL.0, pc::MODES_INK.0), (pc::MODES_FILL.1, pc::MODES_INK.1)] {
+            assert!((grey(ink) - grey(fill)).abs() >= 100.0, "{ink:x} on {fill:x}");
+        }
+        // as measured: white on the dark look's #7b7b7b, #3b3b3b on the light look's white (where
+        // white, as it was, showed nothing at all); the chosen one white on the blue
+        assert_eq!(pc::MODES_INK.0, 0xFFFF_FFFF);
+        assert_eq!(pc::MODES_INK.1, 0xFF3B_3B3B);
+        assert_eq!(grey(0xFFFF_FFFF), grey(pc::MODES_FILL.1));
+        assert_eq!(super::modes_ink(true), egui::Color32::WHITE);
+        // the band under the top bar and its words, over white: #c5c5c5 on the dark band (91),
+        // #6a6a6a on the light one (241), where the shape's band had #c5c5c5 (197 on 241)
+        for (band, words) in [(pc::MODE_BAR.0, pc::MODE_TEXT.0), (pc::MODE_BAR.1, pc::MODE_TEXT.1)] {
+            let under = over(band, 255.0);
+            assert!((over(words, under) - under).abs() >= 100.0, "{words:x} on {under}");
+        }
+        assert!((over(pc::MODE_BAR.1, 255.0) - 241.0).abs() < 1.5);
+        assert!((over(0xFFC5_C5C5, over(pc::MODE_BAR.1, 255.0)) - over(pc::MODE_BAR.1, 255.0)).abs() < 100.0);
     }
 
     #[test]

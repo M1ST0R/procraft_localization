@@ -239,6 +239,26 @@ fn on_canvas(st: &State, x: f32, y: f32) -> Option<Vec2> {
     m.inverse().map(|m| m.apply(Vec2::new(x, y))).filter(|p| p.is_finite())
 }
 
+/// The text layer a touch on a text layer that lifted at window pixel (`x`, `y`) edits: the
+/// current layer, when its text's box holds the point; else the top layer shown whose text's box
+/// holds it; none when no text is there.
+pub(crate) fn text_under(st: &State, x: f32, y: f32) -> Option<LayerId> {
+    let p = on_canvas(st, x, y)?;
+    let holds = |id: LayerId| {
+        let Some(text) = st.doc.layer(id).and_then(|l| l.text.as_ref()) else { return false };
+        let Ok([left, top, width, height]) = <[f32; 4]>::try_from(crate::text_draw::text_box(TextInfo::from(text)))
+        else {
+            return false;
+        };
+        p.x >= left && p.x <= left + width && p.y >= top && p.y <= top + height
+    };
+    let current = st.doc.current();
+    if holds(current) {
+        return Some(current);
+    }
+    st.doc.layers().iter().rev().map(|l| l.id).find(|id| *id != current && st.doc.in_picture(*id) && holds(*id))
+}
+
 /// The text being edited, and its layer.
 fn edited(st: &State) -> Option<(LayerId, TextInfo)> {
     let layer = st.text_edit.as_ref()?.layer;
@@ -269,11 +289,13 @@ impl CanvasSession {
     /// `base` (its words and look) placed as new text in a window `width` × `height` pixels,
     /// `density` pixels a point: its letters and box sized so they look the same at any zoom,
     /// the box centred across the window, its middle a quarter of the way down, kept on the
-    /// canvas.
+    /// canvas. A view still settling is taken where it is going.
     pub fn new_text_placed(&self, base: TextInfo, width: f32, height: f32, density: f32) -> TextInfo {
-        let m = self.view_matrix();
-        let [a, b, c, d, e, f] =
-            <[f32; 6]>::try_from(m.get(..6).unwrap_or_default()).unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let m = {
+            let st = self.shared.lock();
+            st.view_motion.as_ref().map(|m| m.to).or(st.view).map_or(Affine::IDENTITY, |v| v.to_screen())
+        };
+        let [a, b, c, d, e, f] = [m.a, m.b, m.c, m.d, m.e, m.f];
         // canvas pixels a window point, at the view's zoom (turned or not)
         let shown = a.hypot(b).max(1e-6);
         let per_point = density.max(0.1) / shown;
@@ -411,6 +433,8 @@ impl CanvasSession {
                 _ => text_runs::look_at(&text, start, start),
             };
             change.apply(&mut look);
+            // kept as text keeps a look, its numbers in range: the style sheet shows it
+            let look = look.sanitized();
             if count == 0 {
                 text.set_look(&look);
             }
@@ -472,7 +496,7 @@ impl CanvasSession {
         let keep = keep && !(new && empty) && !unchanged;
         if let Some(canvas) = st.canvas.as_mut() {
             if keep {
-                canvas.name_next_step("Text editing");
+                canvas.name_next_step(crate::message!("Text editing"));
             }
             canvas.release_layer(keep, keep.then(|| before.clone()));
         }
@@ -601,7 +625,7 @@ impl CanvasSession {
 
     /// Makes text layer `id` an ordinary layer, its pixels kept, as one undo step.
     pub fn rasterize_layer(&self, id: u64) -> bool {
-        self.change("rasterize", |d| d.rasterize(LayerId(id)).then_some(())).is_some()
+        self.change(crate::message!("rasterize"), |d| d.rasterize(LayerId(id)).then_some(())).is_some()
     }
 }
 
@@ -871,6 +895,41 @@ mod tests {
         let now = s.text_side_drag(40.0, 0.0).unwrap();
         assert_eq!(now.width, column + 40.0);
         s.text_end(true);
+    }
+
+    /// An undo while editing, as the apps make it (the edit kept, then undone): a finished text an
+    /// undo took back to editing, nothing changed, goes past its own step, not into editing again
+    /// and again; a change made since goes alone, the text staying. Both come back with redo.
+    #[test]
+    fn an_undo_while_editing_keeps_the_edit_and_undoes_its_step() {
+        crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        let Some(s) = session(Affine::IDENTITY) else { return };
+        let before = s.layers().len();
+        let id = s.text_begin(None, text("Hello")).unwrap();
+        s.text_end(true);
+        assert_eq!(s.layers().len(), before + 1);
+        // the first undo edits the text again
+        assert_eq!(s.text_undo_layer(), Some(id));
+        assert_eq!(s.text_begin(Some(id), s.layer_text(id).unwrap()), Some(id));
+        // the next, nothing changed: the edit makes no step and the text's own step goes
+        s.text_end(true);
+        assert_eq!(s.undo().as_deref(), Some("Text editing"));
+        assert!(s.layer_text(id).is_none());
+        assert_eq!(s.layers().len(), before);
+        assert_eq!(s.text_undo_layer(), None);
+        // redone, the text is back
+        assert_eq!(s.text_redo_layer(), Some(id));
+        s.redo();
+        assert_eq!(s.layer_text(id).unwrap().text, "Hello");
+        // edited again and changed: the change goes alone, the text stays and isn't edited
+        assert_eq!(s.text_begin(Some(id), s.layer_text(id).unwrap()), Some(id));
+        assert!(s.set_text(TextInfo { text: "Changed".to_owned(), ..s.layer_text(id).unwrap() }).is_some());
+        s.text_end(true);
+        assert_eq!(s.undo().as_deref(), Some("Text editing"));
+        assert_eq!(s.layer_text(id).unwrap().text, "Hello");
+        assert_eq!(s.editing_text(), None);
+        s.redo();
+        assert_eq!(s.layer_text(id).unwrap().text, "Changed");
     }
 
     /// Each run's length and family.

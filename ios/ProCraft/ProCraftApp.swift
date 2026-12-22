@@ -10,8 +10,14 @@ import UniformTypeIdentifiers
 @main
 struct ProCraftApp: App {
     init() {
+        prepareLanguage()
         // the log kept in a file too, for Help's Share log
         AppLog.start()
+        // the thermal state, Low Power Mode and the main thread's waits, told as they change
+        DeviceWatch.start()
+        // three fingers are the canvas's, not the system's editing gestures, wherever the touches
+        // land (but in text being typed)
+        EditingGestures.turnOff()
         // the layers' textures may take a quarter of what the app may use (an iPad app is ended
         // well short of the device's memory); none said (the simulator), all of them
         let available = os_proc_available_memory()
@@ -140,7 +146,8 @@ final class OpenCanvas {
                         "activity",
                         "\(front ? "away" : "in front") \(seconds) s: \(after.frames &- b.frames) frames drawn, "
                             + "\(after.wakeups &- b.wakeups) render wakeups, \(after.retries &- b.retries) retries, "
-                            + "\(after.autosaveLooks &- b.autosaveLooks) autosave looks"
+                            + "\(after.autosaveLooks &- b.autosaveLooks) autosave looks, "
+                            + "\(after.coalesced &- b.coalesced) frames waited for the GPU"
                     )
                 }
                 if let opened, OpenCanvas.shared.model === opened {
@@ -198,10 +205,13 @@ struct RootView: View {
         DispatchQueue.global(qos: .utility).async { session.trimMemory() }
     }
 
+    /// What a plugin file's name ends with: the format's every name, and ProCraft's old one.
+    fileprivate static let pluginEndings = [".craft-plugin", ".procraft-plugin", ".tooncraft-plugin", ".procraftplugin"]
+
     /// Whether `url` is a plugin file, by its name (the old ending still opens).
     private static func isPluginFile(_ url: URL) -> Bool {
         let name = url.lastPathComponent.lowercased()
-        return name.hasSuffix(".procraft-plugin") || name.hasSuffix(".procraftplugin")
+        return pluginEndings.contains { name.hasSuffix($0) }
     }
 
     /// Asks about the plugin file at `url`: nothing in it runs, and nothing is kept until it is
@@ -245,15 +255,22 @@ struct RootView: View {
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background {
                     OpenCanvas.shared.logActivity(front: false)
+                    // what waits to be told, with the run's worst moments so far
+                    logAppInBackground()
+                    // to the background as it should: nothing for safe mode to ask on the next start
+                    PluginsModel.shared.setForeground(false)
                     trimMemory()
                 } else if phase == .active {
                     OpenCanvas.shared.logActivity(front: true)
+                    PluginsModel.shared.setForeground(true)
                 }
             }
             .onChange(of: displayScale, initial: true) { _, scale in
                 OpenCanvas.shared.pixels = scale
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                // in the log with what the app holds (the core says it at most once a while)
+                logMemoryWarning(what: "the system's memory warning", availableMb: UInt64(max(os_proc_available_memory(), 0) >> 20))
                 trimMemory()
             }
             // a file opened with the app is brought into the gallery, which shows: an open artwork
@@ -340,7 +357,7 @@ enum ScreenCapture {
         { studio, ui in
             keypadPage = page
             ui.keypad = KeypadAsk(
-                id: "count", title: "Count", pill: pill, typed: typedNumber(.count, most: 16),
+                id: "count", title: tr("Count"), pill: pill, typed: typedNumber(.count, most: 16),
                 onValue: { _ in }, extras: keypadExtras(studio, "count")
             )
         }
@@ -407,7 +424,7 @@ enum ScreenCapture {
         guard let folder = pluginFiles, let names = try? FileManager.default.contentsOfDirectory(atPath: folder) else { return }
         let plugins = PluginsModel.shared
         // the old name still opens
-        for name in names where name.hasSuffix(".procraft-plugin") || name.hasSuffix(".procraftplugin") {
+        for name in names where RootView.pluginEndings.contains(where: { name.lowercased().hasSuffix($0) }) {
             guard let bytes = FileManager.default.contents(atPath: folder + "/" + name) else { continue }
             if plugins.store.inspect(bytes: bytes).refused == nil {
                 _ = plugins.store.install(bytes: bytes)
@@ -485,7 +502,7 @@ enum ScreenCapture {
                 let bytes = (try? out.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
                 // the pictures gone, so these come out of the video
                 let package = lapse.forPackage()
-                let text = "\(frames) frames recorded. Made: \(made), \(asset.duration.seconds) s, \(Int(size.width)) x \(Int(size.height)), \(bytes) bytes. "
+                let text = tr("{0} frames recorded. Made: {1}, {2} s, {3} x {4}, {5} bytes. ", frames, made, asset.duration.seconds, Int(size.width), Int(size.height), bytes)
                     + "Package: \(package.segments.count) videos, \(package.width) x \(package.height). "
                     + "From the video: first \(middle(of: lapse.frame(0))), last \(middle(of: lapse.frame(frames - 1))), count \(lapse.count)."
                 DispatchQueue.main.async { model.saying = ("Time-lapse check", text) }
@@ -644,7 +661,7 @@ enum ScreenCapture {
                         }
                         said.append("\(format.title): \(url == nil ? "failed" : "\(bytes) bytes")\(more)")
                     }
-                    let text = "\(session.animationFrameCount()) frames.\n" + said.joined(separator: "\n")
+                    let text = tr("{0} frames.\n", session.animationFrameCount()) + said.joined(separator: "\n")
                     DispatchQueue.main.async { model.saying = ("Export check", text) }
                 }
             }

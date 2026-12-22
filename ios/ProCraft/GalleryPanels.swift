@@ -32,8 +32,9 @@ private let renameFieldText: CGFloat = 18
 private var renameFieldInk: Color { Look.shared.light ? Color(argb: 0xFF22_2222) : Color(argb: 0xFFC1_C1C1) }
 
 /// The new-canvas list hanging from the + button, 2 from the screen's edge: the screen's size
-/// first, then the presets, each with its colour profile and size; a preset row swiped left shows
-/// Edit and Delete.
+/// first, and 1 under it, while the system's clipboard holds a picture, Clipboard (an artwork of
+/// that picture, its size); then the presets, each with its colour profile and size; a preset row
+/// swiped left shows Edit and Delete.
 struct NewCanvasPanel: View {
     let model: GalleryModel
     let screen: CGSize
@@ -42,10 +43,12 @@ struct NewCanvasPanel: View {
 
     /// The row swiped open, if one is.
     @State private var opened: Int?
+    /// The picture on the system's clipboard, while there is one: the Clipboard row's.
+    @State private var clipboard: GalleryModel.ClipboardPicture?
 
     private var header: some View {
         ZStack(alignment: .topTrailing) {
-            Text(verbatim: "New canvas")
+            Text(verbatim: tr("New canvas"))
                 .font(.system(size: 26, weight: .bold))
                 .foregroundStyle(Pc.lightText)
                 .padding(.leading, 23)
@@ -85,13 +88,27 @@ struct NewCanvasPanel: View {
         Popover(width: panelWidth, arrowX: screen.width - 49 - left, fill: Pc.lightPanel, corner: 32) {
             VStack(spacing: 0) {
                 header
-                PresetRow(name: "Screen Size", label: "\(width) × \(height)px", profile: "Display P3") {
+                PresetRow(name: tr("Screen Size"), label: tr("{0} × {1}px", width, height), profile: "Display P3") {
                     onDone()
                     model.newCanvas(width: width, height: height)
                 }
                 .frame(height: 38)
                 .background(Capsule().fill(Pc.lightRowStrong))
                 .padding(.horizontal, 9)
+                // the picture on the clipboard, its size and profile
+                if let clipboard {
+                    PresetRow(
+                        name: tr("Clipboard"), label: tr("{0} × {1}px", clipboard.width, clipboard.height),
+                        profile: clipboard.p3 ? "Display P3" : "sRGB IEC61966-2.1"
+                    ) {
+                        onDone()
+                        model.newFromPicture(clipboard.image.pngData())
+                    }
+                    .frame(height: 38)
+                    .background(Capsule().fill(Pc.lightRowStrong))
+                    .padding(.horizontal, 9)
+                    .padding(.top, 1)
+                }
                 // the presets scroll past 376 tall
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 0) {
@@ -135,7 +152,7 @@ struct NewCanvasPanel: View {
                 .padding(.bottom, kinds.isEmpty ? 30 : 0)
                 ForEach(kinds.indices, id: \.self) { k in
                     let kind = kinds[k]
-                    PresetRow(name: kind.label, label: "\(width) × \(height)px", profile: "Display P3") {
+                    PresetRow(name: kind.label, label: tr("{0} × {1}px", width, height), profile: "Display P3") {
                         onDone()
                         model.newCanvas(width: width, height: height, kind: kind.key)
                     }
@@ -150,6 +167,14 @@ struct NewCanvasPanel: View {
         .contentShape(Rectangle())
         .onTapGesture {}
         .offset(x: left, y: 56.5)
+        // its Clipboard row follows the system's clipboard while it is open
+        .onAppear { clipboard = GalleryModel.clipboardPicture() }
+        .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in
+            clipboard = GalleryModel.clipboardPicture()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            clipboard = GalleryModel.clipboardPicture()
+        }
     }
 }
 
@@ -216,8 +241,8 @@ private struct SwipeRow: View {
         ZStack(alignment: .trailing) {
             swipeBehind
             HStack(spacing: 3) {
-                button("Edit", fill: editFill, ink: editInk, action: onEdit)
-                button("Delete", fill: deleteFill, ink: .white, action: onDelete)
+                button(tr("Edit"), fill: editFill, ink: editInk, action: onEdit)
+                button(tr("Delete"), fill: deleteFill, ink: .white, action: onDelete)
             }
             .padding(.trailing, 13)
             PresetRow(name: preset.name, label: presetLabel(preset: preset), profile: preset.profile, action: onPick)
@@ -278,7 +303,7 @@ struct ImageFormats: View {
         let shape = RoundedRectangle(cornerRadius: 18, style: .circular)
         Popover(width: formatsWidth, arrowX: at.arrowAt, fill: Pc.galleryPopover, side: at.side) {
             VStack(alignment: .leading, spacing: 0) {
-                Text(verbatim: "Image Format")
+                Text(verbatim: tr("Image Format"))
                     .font(.system(size: 24, weight: .bold))
                     .foregroundStyle(Pc.panelTitle)
                     .padding(.leading, 22)
@@ -330,7 +355,7 @@ struct AboutApp: View {
         let info = Bundle.main.infoDictionary
         let name = info?["CFBundleShortVersionString"] as? String ?? ""
         let build = info?["CFBundleVersion"] as? String ?? ""
-        return "Version \(name) Build \(build)"
+        return tr("Version {0} Build {1}", name, build)
     }
 
     private var closeButton: some View {
@@ -368,7 +393,7 @@ struct AboutApp: View {
                 }
                 .frame(width: 300, height: 300)
                 .clipShape(RoundedRectangle(cornerRadius: 67, style: .circular))
-                Text(verbatim: "ProCraft")
+                Text(verbatim: tr("ProCraft"))
                     .font(.system(size: 64, weight: .bold))
                     .foregroundStyle(Color.white)
                     .lineLimit(1)
@@ -380,7 +405,7 @@ struct AboutApp: View {
                     .padding(.top, 14)
             }
             .padding(.top, 95)
-            Text(verbatim: "Start Gallery Recovery")
+            Text(verbatim: tr("Start Gallery Recovery"))
                 .font(.system(size: 15))
                 .foregroundStyle(aboutButtonInk)
                 .lineLimit(1)
@@ -433,7 +458,7 @@ struct MoreOptions: View {
         let shape = RoundedRectangle(cornerRadius: 18, style: .circular)
         Popover(width: 250, arrowX: centre - left, fill: Pc.galleryPopover) {
             VStack(alignment: .leading, spacing: 0) {
-                Text(verbatim: "More Options")
+                Text(verbatim: tr("More Options"))
                     .font(.system(size: 24, weight: .bold))
                     .foregroundStyle(Pc.panelTitle)
                     .padding(.leading, 24)

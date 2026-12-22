@@ -3,12 +3,17 @@
 //! second, onion skins, the onion skins' colours) or the current frame's options stand on it.
 //! Page Assist shows the same bar with pages.
 
+use procraft_core::tr;
+
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use egui::emath::TSTransform;
 use egui::{Align2, Color32, Id, LayerId, Order, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, pos2, vec2};
-use procraft_core::{AnimationPlayback, AnimationSettings, CanvasSession, Palettes, animation_next_step};
+use procraft_core::{
+    AnimationPlayback, AnimationSettings, CanvasSession, FramePicture, Palettes, ScrollMotion, animation_next_due,
+    animation_next_step, scroll_drag, scroll_drag_velocity, scroll_motion, scroll_motion_at,
+};
 
 use crate::colours::HarmonyKind;
 use crate::compact_colours::{self, CompactColours};
@@ -58,9 +63,9 @@ struct Track {
     /// Dragged by the pointer; the frame shown last as it passed the middle.
     dragging: bool,
     shown: Option<usize>,
-    /// Sliding to a frame: from, to, since; and whether it ends a drag (the frame then becomes the
-    /// current one).
-    slide: Option<(f32, f32, Instant, bool)>,
+    /// A frame chosen by a click, or a timeline released by a drag.
+    slide: Option<(f32, f32, Instant)>,
+    coast: Option<(ScrollMotion, f64)>,
     /// The frame it last settled on.
     focus: Option<usize>,
 }
@@ -173,11 +178,11 @@ impl AnimationBar {
             let y = bar.top() + 8.0 + 15.0;
             let ink = argb(BAR_INK);
             let play = if pages {
-                "Page Assist"
+                tr("Page Assist")
             } else if self.playing.is_some() {
-                "Pause"
+                tr("Pause")
             } else {
-                "Play"
+                tr("Play")
             };
             let shown =
                 text(ui.painter(), pos2(bar.left() + BAR_INSET, y), Align2::LEFT_CENTER, play, 17.0, Weight::Bold, ink);
@@ -196,7 +201,7 @@ impl AnimationBar {
                 ui.painter(),
                 pos2(bar.right() - BAR_INSET, y),
                 Align2::RIGHT_CENTER,
-                if pages { "New Page" } else { "Add Frame" },
+                if pages { tr("New Page") } else { tr("Add Frame") },
                 17.0,
                 Weight::Regular,
                 ink,
@@ -210,7 +215,7 @@ impl AnimationBar {
             }
             if !pages {
                 let at = pos2(add.left() - 23.0, y);
-                let s = text(ui.painter(), at, Align2::RIGHT_CENTER, "Settings", 17.0, Weight::Regular, ink);
+                let s = text(ui.painter(), at, Align2::RIGHT_CENTER, tr("Settings"), 17.0, Weight::Regular, ink);
                 settings_at = s.center().x - bar.left();
                 if tapped(ui, s, "settings") {
                     self.settings_open = !self.settings_open;
@@ -257,8 +262,12 @@ impl AnimationBar {
             Some(next) => {
                 p.at = next.at;
                 p.step = next.step;
-                p.due = Some(now + frame_time(settings));
-                ctx.request_repaint_after(frame_time(settings));
+                // on the beat, however late this frame came (#445)
+                let late = now.saturating_duration_since(due).as_secs_f64() * 1000.0;
+                let next_ms = animation_next_due(0.0, late, settings.fps).max(0.0);
+                let next_due = due + Duration::from_secs_f64(next_ms / 1000.0);
+                p.due = Some(next_due);
+                ctx.request_repaint_after(next_due.saturating_duration_since(now));
             }
             // a single pass ends on its last frame, still shown
             None => p.due = None,
@@ -299,18 +308,26 @@ impl AnimationBar {
             }
         }
         self.thumbs.retain(|id, _| frames.contains(id));
+        let mut waiting = false;
         for &id in frames {
-            match session.frame_thumbnail(id, FRAME_THUMB_SIDE) {
-                Some(t) => {
+            match session.frame_picture(id, FRAME_THUMB_SIDE) {
+                FramePicture::Shown { picture: t } => {
                     let image =
                         egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
                     self.thumbs
                         .insert(id, ctx.load_texture(format!("frame {id}"), image, egui::TextureOptions::LINEAR));
                 }
-                None => _ = self.thumbs.remove(&id),
+                FramePicture::Blank => _ = self.thumbs.remove(&id),
+                // none yet (the canvas not made, a stroke still laid): the one shown kept
+                FramePicture::NotYet => waiting = true,
             }
         }
-        self.thumbs_read = Some((edits, frames.len(), Instant::now()));
+        // one with none yet read again before long, as though the artwork had changed (#445)
+        let read = if waiting { u64::MAX } else { edits };
+        self.thumbs_read = Some((read, frames.len(), Instant::now()));
+        if waiting {
+            ctx.request_repaint_after(THUMBS_AGAIN);
+        }
     }
 
     /// The frames in the rounded `track`, the current (or played) one in the middle with a blue
@@ -341,25 +358,28 @@ impl AnimationBar {
         let pitch = frame_width + 1.0;
         let t = &mut self.track;
         // played frames step; a frame chosen or added slides into the middle (a drag takes over)
-        if !t.dragging && t.focus != Some(focus) {
+        if !t.dragging && t.coast.is_none() && t.focus != Some(focus) {
             if self.playing.is_some() || t.focus.is_none() {
                 t.at = focus as f32;
                 t.slide = None;
-            } else if t.slide.is_none_or(|(_, to, _, _)| to != focus as f32) {
-                t.slide = Some((t.at, focus as f32, Instant::now(), false));
+            } else if t.slide.is_none_or(|(_, to, _)| to != focus as f32) {
+                t.slide = Some((t.at, focus as f32, Instant::now()));
             }
             t.focus = Some(focus);
         }
         let response = ui.interact(track, ui.scope_id().with("timeline"), Sense::click_and_drag());
         let scrub = |t: &mut Track, to: f32| {
-            t.at = to.clamp(0.0, last);
-            let i = t.at.round() as usize;
+            t.at = to;
+            let i = t.at.round().clamp(0.0, last) as usize;
             if t.shown != Some(i) {
                 t.shown = Some(i);
                 session.set_play_frame(slots.get(i).and_then(|f| u32::try_from(*f).ok()));
             }
         };
         let mut settled = None;
+        let now = ui.input(|input| input.time);
+        let max = last * pitch;
+        let viewport = track.width();
         if slots.len() > 1 && response.drag_started() {
             // playing stops and the frame's options close
             if self.playing.take().is_some() {
@@ -368,34 +388,38 @@ impl AnimationBar {
             self.options_open = false;
             t.dragging = true;
             t.slide = None;
+            t.coast = None;
             t.shown = Some(focus);
         }
         if t.dragging {
             if response.dragged() {
-                let to = t.at - response.drag_delta().x / pitch;
-                scrub(t, to);
+                let to = scroll_drag(t.at * pitch, -response.drag_delta().x, 0.0, max, viewport);
+                scrub(t, to / pitch);
             }
             if response.drag_stopped() {
-                // coasting as far as its speed carries it, then settling on a frame
-                let velocity = ui.input(|i| i.pointer.velocity().x);
-                let target = (t.at - velocity / pitch / 4.2).round().clamp(0.0, last);
-                t.slide = Some((t.at, target, Instant::now(), true));
+                let from = t.at * pitch;
+                let scale = ui.ctx().layer_transform_from_global(ui.layer_id()).map_or(1.0, |t| t.scaling);
+                let speed = -ui.input(|i| i.pointer.velocity().x) * scale;
+                let velocity = scroll_drag_velocity(from, speed, 0.0, max, viewport);
+                t.coast = Some((scroll_motion(from, velocity, 0.0, max, pitch), now));
                 t.dragging = false;
             }
         }
-        if let Some((from, to, since, ends_drag)) = t.slide {
-            let k = (since.elapsed().as_secs_f32() / SLIDE).min(1.0);
-            let at = from + (to - from) * cubic_bezier(0.2, 0.8, 0.5, 1.0, k);
-            if ends_drag {
-                scrub(t, at);
+        if let Some((motion, since)) = t.coast {
+            let step = scroll_motion_at(motion, (now - since) as f32);
+            scrub(t, step.position / pitch);
+            if step.done {
+                t.coast = None;
+                settled = Some(t.at.round().clamp(0.0, last) as usize);
             } else {
-                t.at = at;
+                ui.ctx().request_repaint();
             }
+        }
+        if let Some((from, to, since)) = t.slide {
+            let k = (since.elapsed().as_secs_f32() / SLIDE).min(1.0);
+            t.at = from + (to - from) * cubic_bezier(0.2, 0.8, 0.5, 1.0, k);
             if k >= 1.0 {
                 t.slide = None;
-                if ends_drag {
-                    settled = Some(to as usize);
-                }
             } else {
                 ui.ctx().request_repaint();
             }
@@ -439,6 +463,10 @@ impl AnimationBar {
             session.set_play_frame(None);
         }
         if let Some(i) = tapped {
+            if self.track.coast.take().is_some() {
+                session.set_play_frame(None);
+                self.track.shown = None;
+            }
             if self.playing.take().is_some() {
                 session.set_play_frame(None);
             }
@@ -500,12 +528,12 @@ impl AnimationBar {
                     let back = Rect::from_min_size(pos2(rect.left(), y), vec2(44.0, 34.0));
                     look.icon(ui, &icons::CHEVRON_LEFT, back.center(), 34.0, argb(SLIDE_VALUE));
                     let title = pos2(back.right(), y + 17.0);
-                    text(ui.painter(), title, Align2::LEFT_CENTER, "Colors", 23.0, Weight::Bold, argb(PANEL_TITLE));
+                    text(ui.painter(), title, Align2::LEFT_CENTER, tr("Colors"), 23.0, Weight::Bold, argb(PANEL_TITLE));
                     let reset = text(
                         ui.painter(),
                         pos2(right, y + 17.0),
                         Align2::RIGHT_CENTER,
-                        "Reset",
+                        tr("Reset"),
                         17.0,
                         Weight::Regular,
                         argb(SLIDE_VALUE),
@@ -566,7 +594,7 @@ impl AnimationBar {
                     ui.painter(),
                     pos2(left + 14.0, y + 11.0),
                     Align2::LEFT_TOP,
-                    "Settings",
+                    tr("Settings"),
                     23.0,
                     Weight::Bold,
                     argb(PANEL_TITLE),
@@ -574,9 +602,9 @@ impl AnimationBar {
                 y += 11.0 + TITLE_LINE + 21.0;
                 // the playback: Loop, Ping-Pong, One Shot, the chosen one blue
                 let modes = [
-                    (AnimationPlayback::Loop, "Loop"),
-                    (AnimationPlayback::PingPong, "Ping-Pong"),
-                    (AnimationPlayback::OneShot, "One Shot"),
+                    (AnimationPlayback::Loop, tr("Loop")),
+                    (AnimationPlayback::PingPong, tr("Ping-Pong")),
+                    (AnimationPlayback::OneShot, tr("One Shot")),
                 ];
                 let group = Rect::from_min_max(pos2(left, y), pos2(right, y + 3.0 * 40.0 + 4.0));
                 ui.painter().rect_filled(group, 18, argb(GROUP));
@@ -629,14 +657,14 @@ impl AnimationBar {
                 y += 8.0;
                 let onion = a.onion_frames;
                 let onion_shown = match onion {
-                    0 => "None".to_owned(),
-                    MAX_ONION => "Max".to_owned(),
+                    0 => tr("None").to_owned(),
+                    MAX_ONION => tr("Max").to_owned(),
                     n => n.to_string(),
                 };
                 let rows: [(&str, String, f32); 3] = [
-                    ("Frames Per Second", a.fps.to_string(), (a.fps as f32 - 1.0) / 59.0),
-                    ("Onion skin frames", onion_shown, onion as f32 / MAX_ONION as f32),
-                    ("Onion skin opacity", format!("{} %", (a.onion_opacity * 100.0).round()), a.onion_opacity),
+                    (tr("Frames Per Second"), a.fps.to_string(), (a.fps as f32 - 1.0) / 59.0),
+                    (tr("Onion skin frames"), onion_shown, onion as f32 / MAX_ONION as f32),
+                    (tr("Onion skin opacity"), format!("{} %", (a.onion_opacity * 100.0).round()), a.onion_opacity),
                 ];
                 for (i, (label, value, fraction)) in rows.into_iter().enumerate() {
                     let row = Rect::from_min_max(pos2(left, y), pos2(right, y + 55.0));
@@ -653,7 +681,7 @@ impl AnimationBar {
                 let group = Rect::from_min_max(pos2(left, y), pos2(right, y + 44.5 * 2.0 + 2.0));
                 ui.painter().rect_filled(group, 18, argb(GROUP));
                 let blend = Rect::from_min_max(pos2(left, y), pos2(right, y + 44.5));
-                if toggle_row(ui, blend, "Blend primary frame", a.blend_primary) {
+                if toggle_row(ui, blend, tr("Blend primary frame"), a.blend_primary) {
                     changed.blend_primary = !a.blend_primary;
                 }
                 y += 44.5;
@@ -665,7 +693,7 @@ impl AnimationBar {
                     ui.painter(),
                     at,
                     Align2::LEFT_CENTER,
-                    "Onion skin colors",
+                    tr("Onion skin colors"),
                     17.0,
                     Weight::Regular,
                     argb(PANEL_TITLE),
@@ -708,7 +736,11 @@ impl AnimationBar {
         let hold_rows = if a.pages { 0.0 } else { 4.0 + 55.0 + 10.0 };
         // a plugin's in-betweens: a frame drawn between this one and the next
         let inbetween = self.tweens && !a.pages && place == 0 && index + 1 < frames.len();
-        let own: &[&str] = if inbetween { &["Duplicate", "Delete", "In-between"] } else { &["Duplicate", "Delete"] };
+        let own: &[&str] = if inbetween {
+            &[tr("Duplicate"), tr("Delete"), tr("In-between")]
+        } else {
+            &[tr("Duplicate"), tr("Delete")]
+        };
         // a plugin's actions for the frame, after the app's own
         let mut actions: Vec<&str> = own.to_vec();
         actions.extend(self.frame_actions.iter().map(|a| a.label.as_str()));
@@ -722,7 +754,7 @@ impl AnimationBar {
             down_popover(ui, rect, 130.0);
             let (left, right) = (rect.left() + 8.0, rect.right() - 8.0);
             let mut y = rect.top() + 8.0;
-            let title = if a.pages { "Page options" } else { "Frame options" };
+            let title = if a.pages { tr("Page options") } else { tr("Frame options") };
             text(
                 ui.painter(),
                 pos2(left + 14.0, y + 11.0),
@@ -738,9 +770,9 @@ impl AnimationBar {
                 let group = Rect::from_min_max(pos2(left, y), pos2(right, y + 4.0 + 55.0));
                 ui.painter().rect_filled(group, 18, argb(GROUP));
                 let row = Rect::from_min_max(pos2(left, y + 4.0), pos2(right, y + 4.0 + 55.0));
-                let shown = if hold == 0 { "None".to_owned() } else { hold.to_string() };
+                let shown = if hold == 0 { tr("None").to_owned() } else { hold.to_string() };
                 if let Some(v) =
-                    value_slider(ui, row, "Hold duration", &shown, hold as f32 / MAX_HOLD as f32, ("hold", 0))
+                    value_slider(ui, row, tr("Hold duration"), &shown, hold as f32 / MAX_HOLD as f32, ("hold", 0))
                 {
                     self.holding = true;
                     session.change_frame_hold(id, ((v * MAX_HOLD as f32).round() as u32).min(MAX_HOLD), false);
@@ -769,9 +801,9 @@ impl AnimationBar {
                         }
                         (2, _) => {
                             if session.add_inbetween(id).is_none() {
-                                crate::files::say(
+                                crate::files::say(tr(
                                     "An in-between goes between two frames of one layer each, with something drawn.",
-                                );
+                                ));
                             }
                         }
                         (0, 0) => _ = session.duplicate_layer(id),
@@ -796,7 +828,7 @@ impl AnimationBar {
                 ui.painter().rect_filled(group, 18, argb(GROUP));
                 if foreground {
                     let row = Rect::from_min_max(pos2(left, y), pos2(right, y + 44.0));
-                    if toggle_row(ui, row, "Foreground", a.foreground) {
+                    if toggle_row(ui, row, tr("Foreground"), a.foreground) {
                         changed.foreground = !a.foreground;
                     }
                     y += 44.0;
@@ -811,7 +843,7 @@ impl AnimationBar {
                 }
                 if background {
                     let row = Rect::from_min_max(pos2(left, y), pos2(right, y + 44.0));
-                    if toggle_row(ui, row, "Background", a.background) {
+                    if toggle_row(ui, row, tr("Background"), a.background) {
                         changed.background = !a.background;
                     }
                 }

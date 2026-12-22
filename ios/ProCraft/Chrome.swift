@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 private let sliderLeft: CGFloat = 5
 private let sizeTrackTop: CGFloat = 6
@@ -52,7 +53,7 @@ private struct ActionButtons: View {
     let upright: Bool
 
     var body: some View {
-        Text("Gallery")
+        Text(tr("Gallery"))
             .font(.system(size: 18, weight: .medium))
             .foregroundStyle(Pc.barText)
             .lineLimit(1)
@@ -71,7 +72,8 @@ private struct ActionButtons: View {
         ActionButton(icon: PcIcons.adjustments, selected: model.panel == .adjustments || model.adjusting || model.recoloring, upright: upright) {
             model.toggle(.adjustments)
         }
-        ActionButton(icon: PcIcons.selection, selected: model.selecting, glyph: 33, upright: upright) {
+        // held, it selects again the selection last made
+        ActionButton(icon: PcIcons.selection, selected: model.selecting, glyph: 33, upright: upright, onHold: { model.reloadSelection() }) {
             model.toggleSelecting()
         }
         ActionButton(icon: PcIcons.transform, selected: model.transforming, glyph: 44, upright: upright) {
@@ -175,10 +177,11 @@ private struct ActionButton: View {
     let selected: Bool
     var glyph: CGFloat = 36
     var upright = false
+    var onHold: (() -> Void)?
     let action: () -> Void
 
     var body: some View {
-        ZStack {
+        let button = ZStack {
             Circle()
                 .fill(selected ? Pc.barGlyphSelected : Pc.actionDisc)
                 .frame(width: Pc.actionDiscSize, height: Pc.actionDiscSize)
@@ -189,6 +192,11 @@ private struct ActionButton: View {
         .frame(width: upright ? Pc.barButtonHeight : Pc.barButtonWidth, height: upright ? Pc.barButtonWidth : Pc.barButtonHeight)
         .contentShape(Rectangle())
         .onTapGesture(perform: action)
+        if let onHold {
+            button.onLongPressGesture(perform: onHold)
+        } else {
+            button
+        }
     }
 }
 
@@ -331,15 +339,24 @@ struct SideBar: View {
             )
             .offset(x: x(sliderLeft, Pc.sliderWidth), y: opacityTrackTop)
 
-            SideButton(icon: PcIcons.undo, enabled: model.canUndo) { model.undo() }
+            // held, each goes on undoing or redoing until let go
+            SideButton(icon: PcIcons.undo, enabled: model.canUndo) { model.undoByPerson() }
                 .offset(x: x(5, 40), y: 430.5)
-            SideButton(icon: PcIcons.redo, enabled: model.canRedo) { model.redo() }
+            SideButton(icon: PcIcons.redo, enabled: model.canRedo) { model.redoByPerson() }
                 .offset(x: x(5, 40), y: 472.5)
 
             // beside the slider it belongs to, a little above it, outside the bar
             if let which = model.sliderPanel {
                 let top = which == .size ? sizeTrackTop : opacityTrackTop
                 SliderPanelView(model: model, which: which)
+                    // let go after a drag, it shrinks toward the slider and fades away (#546); taken
+                    // away otherwise, it goes at once
+                    .transition(
+                        .asymmetric(
+                            insertion: .identity,
+                            removal: .scale(scale: sliderPanelGoneScale, anchor: right ? .trailing : .leading).combined(with: .opacity)
+                        )
+                    )
                     .offset(x: x(sliderLeft + Pc.sliderWidth + sliderPanelGap, sliderPanelSide), y: top - sliderPanelRise)
             }
         }
@@ -351,7 +368,8 @@ struct SideBar: View {
         SliderPanelHooks(
             show: { model.sliderPanel = which },
             hide: { model.sliderPanel = nil },
-            up: { model.sliderPanel != nil }
+            up: { model.sliderPanel != nil },
+            fade: { withAnimation(.easeOut(duration: sliderPanelFadeSeconds)) { model.sliderPanel = nil } }
         )
     }
 }
@@ -569,34 +587,77 @@ extension CanvasModel {
 /// The side bar settling into its width and place once its drag is let go.
 private let sideBarSettle = Motion.easeOut(0.15)
 
+/// A side bar button that goes on while held (Undo, Redo): a press let go soon is done once as it
+/// is let go; held, it is done again as often as the shared core times it until let go.
 private struct SideButton: View {
     let icon: PcIcon
     let enabled: Bool
     let action: () -> Void
+    @State private var press = HeldPress()
 
     var body: some View {
         // a 50 frame shown 36 across
         PcIconView(icon, size: 36, color: enabled ? Pc.sideGlyph : Pc.sideGlyphDisabled)
             .frame(width: 40, height: 41)
             .contentShape(Rectangle())
-            .onTapGesture {
-                if enabled {
-                    action()
-                }
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        guard enabled, press.since == nil else { return }
+                        let since = Date()
+                        let press = press
+                        let action = action
+                        press.since = since
+                        press.done = 0
+                        press.timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { _ in
+                            let due = buttonRepeats(held: Date().timeIntervalSince(since))
+                            while press.done < due {
+                                press.done += 1
+                                action()
+                            }
+                        }
+                    }
+                    .onEnded { value in
+                        press.timer?.invalidate()
+                        press.timer = nil
+                        guard let since = press.since else { return }
+                        press.since = nil
+                        let inside = CGRect(x: 0, y: 0, width: 40, height: 41).contains(value.location)
+                        if inside, buttonTapped(held: Date().timeIntervalSince(since)) {
+                            action()
+                        }
+                    }
+            )
+            .onDisappear {
+                press.timer?.invalidate()
+                press.timer = nil
+                press.since = nil
             }
     }
 }
 
-/// What a slider's panel does: shown while it is dragged (`held` false), kept up when it is held
-/// still.
-/// What a slider does with its panel: `show` it (dragged or held, it comes up and stays up when
-/// the slider is let go, for its + to be tapped), `hide` it, and whether a slider's panel is `up`.
+/// A side bar button's press under way: when it began, how many times it has repeated, and what
+/// times the repeats.
+private final class HeldPress {
+    var since: Date?
+    var done: UInt32 = 0
+    var timer: Timer?
+}
+
+/// What a slider does with its panel: `show` it (dragged or held, it comes up; held, it stays up
+/// when the slider is let go, for its + to be tapped), `hide` it at once, whether a slider's panel
+/// is `up`, and `fade` it away (let go after a drag).
 struct SliderPanelHooks {
     let show: () -> Void
     let hide: () -> Void
     let up: () -> Bool
+    let fade: () -> Void
 }
 
+/// A slider's panel let go after a drag shrinks to this (toward the slider) as it fades away, in
+/// this long (s), easing out.
+private let sliderPanelGoneScale: CGFloat = 0.9
+private let sliderPanelFadeSeconds: Double = 0.1
 private let sliderPanelSide: CGFloat = 190
 private let sliderPanelGap: CGFloat = 8
 private let sliderPanelRise: CGFloat = 10
@@ -645,7 +706,7 @@ private struct SliderPanelView: View {
                 }
             }
             // the size as its share of the brush's size range, the opacity as it is (the core's)
-            (Text(verbatim: size ? "Size" : "Opacity").bold() + Text(verbatim: " \(sideSliderShownPercent(size: size, value: value))%"))
+            (Text(verbatim: size ? tr("Size") : tr("Opacity")).bold() + Text(verbatim: " \(sideSliderShownPercent(size: size, value: value))%"))
                 .font(.system(size: 19))
                 .foregroundStyle(sliderPanelInk)
                 .lineLimit(1)
@@ -676,6 +737,41 @@ private struct SliderPanelView: View {
     }
 }
 
+/// Which touches down on the window are the Pencil's, seen as they land: SwiftUI's own gestures
+/// don't say, and a side slider's thumb jumps to the Pencil from closer by than to a finger.
+final class TouchKinds: NSObject, UIGestureRecognizerDelegate {
+    static let shared = TouchKinds()
+    private weak var watcher: TouchWatcher?
+
+    /// Watches the touches on `window` from now on (without taking any).
+    func watch(_ window: UIWindow) {
+        if let w = watcher, w.view === window {
+            return
+        }
+        if let old = watcher {
+            old.view?.removeGestureRecognizer(old)
+        }
+        let w = TouchWatcher()
+        w.cancelsTouchesInView = false
+        w.delaysTouchesBegan = false
+        w.delaysTouchesEnded = false
+        w.delegate = self
+        window.addGestureRecognizer(w)
+        watcher = w
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        true
+    }
+
+    /// Whether the touch down nearest `at` (the interface's points on the window) is the Pencil's;
+    /// false if none is seen down.
+    func pencil(near at: CGPoint) -> Bool {
+        guard let watcher, let window = watcher.view else { return false }
+        return watcher.nearest(to: Interface.shared.onWindow(at), in: window)?.type == .pencil
+    }
+}
+
 /// Where a slider's touch has got to.
 private final class SliderTouch {
     var began = false
@@ -685,7 +781,11 @@ private final class SliderTouch {
     var raw: Float = 0
     var from: Float = 0
     var panelWasUp = false
-    var moved = false
+    /// When it landed (seconds), whether the thumb jumped under it then, and whether it has gone
+    /// far enough along to drag the thumb.
+    var since: TimeInterval = 0
+    var jumped = false
+    var dragged = false
     var held = false
     var hold: DispatchWorkItem?
     /// The notch the thumb was last pulled onto, if it is on one.
@@ -698,13 +798,14 @@ private final class SliderTouch {
     }
 }
 
-/// An upright slider moved by dragging anywhere on it: the thumb follows the finger (relative,
-/// not jump-to-touch), finer the farther out to the side the finger goes, 1 at the top. Moved or
-/// held still, its `panel` comes up, and stays up when the finger lifts; its thumb tapped brings
-/// the panel up, or takes it away; a tap elsewhere on the track takes the thumb there (and the
-/// panel away), as the core says. Its `notches` (saved values) show as marks on the track; a value
-/// dragged near one is pulled onto it, and a tap on one goes there. On a notch, the thumb shows a
-/// blue bar.
+/// An upright slider, 1 at the top, as the core's side slider rules say: a touch landing well off
+/// the thumb takes it there at once (and a panel up away); one gone a few points along drags it
+/// from there, finer the farther out to the side the finger goes, and so does one that lands on or
+/// near the thumb, from where the thumb is. Dragged or held still, its `panel` comes up; held, it
+/// stays up when the finger lifts, and let go after a drag it fades away; its thumb tapped brings
+/// the panel up, or takes it away. Its `notches`
+/// (saved values) show as marks on the track; a value dragged near one is pulled onto it, and a
+/// touch landing on one goes there. On a notch, the thumb shows a blue bar.
 struct BrushSlider: View {
     let value: Float
     var notches: [Float] = []
@@ -723,9 +824,6 @@ struct BrushSlider: View {
     private static let thumbShadow = sideThumbShadow()
     /// A touch held this long without moving brings the panel up (seconds).
     private static let holdSeconds = 0.5
-    /// A touch let go within this far of where it went down (points) is a tap: a finger's wobble
-    /// as it lands and lifts doesn't make it a drag (what it moved the thumb is taken back).
-    static let tapSlop: CGFloat = 4
 
     private var travel: CGFloat {
         Pc.sliderHeight - Pc.thumbHeight - Pc.thumbInset * 2
@@ -733,6 +831,29 @@ struct BrushSlider: View {
 
     private func near(_ v: Float, reach: Float = CanvasModel.notchNear) -> Float? {
         notches.filter { abs($0 - v) < reach }.min { abs($0 - v) < abs($1 - v) }
+    }
+
+    /// A touch landed at `start` (the slider's own points): well off the thumb, the thumb goes
+    /// there at once (onto a notch it lands on) and a panel up goes, as the core says. The Pencil's
+    /// reach is shorter than a finger's: which it is the window's watcher tells, once the touch has
+    /// reached it as well.
+    private func land(_ start: CGPoint) {
+        let t = touch
+        let at = 1 - Float((start.y - Pc.thumbInset - Pc.thumbHeight / 2) / travel)
+        let thumbY = Pc.thumbInset + Pc.thumbHeight / 2 + travel * CGFloat(1 - value)
+        let off = Float(hypot(start.x - Pc.sliderWidth / 2, start.y - thumbY))
+        let thumb = Float(Pc.thumbHeight / 2 / travel)
+        let marks = notches
+        let onWindow = CGPoint(x: t.frame.minX + start.x, y: t.frame.minY + start.y)
+        DispatchQueue.main.async { [panel, onChange] in
+            let pen = TouchKinds.shared.pencil(near: onWindow)
+            guard let to = sideSliderLand(at: at, fromThumb: off, pen: pen, thumb: thumb, notches: marks) else { return }
+            t.jumped = true
+            t.raw = to
+            t.notch = marks.first { abs($0 - to) < 1e-4 }
+            onChange(to)
+            panel?.hide()
+        }
     }
 
     var body: some View {
@@ -804,24 +925,29 @@ struct BrushSlider: View {
                         t.raw = value
                         t.from = value
                         t.panelWasUp = panel?.up() ?? false
-                        t.moved = false
+                        t.since = CACurrentMediaTime()
+                        t.jumped = false
+                        t.dragged = false
                         t.held = false
                         t.notch = notches.first { abs($0 - value) < 1e-4 }
                         let hold = DispatchWorkItem { [panel] in
-                            if t.began, !t.moved {
+                            if t.began, !t.dragged {
                                 t.held = true
                                 panel?.show()
                             }
                         }
                         t.hold = hold
                         DispatchQueue.main.asyncAfter(deadline: .now() + Self.holdSeconds, execute: hold)
+                        land(drag.startLocation)
+                    }
+                    // gone a few points along, it drags the thumb: the whole way from where it
+                    // landed (a finger's wobble as it taps moves nothing)
+                    if !t.dragged, sideSliderDrags(along: Float(drag.location.y - drag.startLocation.y)) {
+                        t.dragged = true
+                        panel?.show()
                     }
                     let dy = drag.location.y - t.lastY
-                    if dy != 0 {
-                        if !t.moved {
-                            panel?.show()
-                        }
-                        t.moved = true
+                    if t.dragged, dy != 0 {
                         t.lastY = drag.location.y
                         // the farther out to the side the finger is, the finer the thumb follows
                         let across = Float(drag.location.x - Pc.sliderWidth / 2)
@@ -841,25 +967,26 @@ struct BrushSlider: View {
                     t.hold?.cancel()
                     t.hold = nil
                     t.began = false
-                    // let go after a drag or a hold, the panel stays up for its +
-                    let travelled = hypot(drag.location.x - drag.startLocation.x, drag.location.y - drag.startLocation.y)
-                    guard !t.held, travelled <= Self.tapSlop else { return }
-                    // a tap: what a finger's wobble moved is taken back; then on the thumb it brings
-                    // up the panel (or takes it away), elsewhere the thumb goes there (or onto a
-                    // notch's mark there) and the panel goes, as the core says
-                    if t.moved {
-                        onChange(t.from)
-                    }
-                    let at = 1 - Float((drag.startLocation.y - Pc.thumbInset - Pc.thumbHeight / 2) / travel)
+                    // let go after a hold, the panel stays up for its +; after a drag it fades
+                    // away, and a quick tap on the thumb brings it up or takes it away, as the core
+                    // says (a jump was done as the touch landed)
+                    guard !t.held else { return }
+                    let at = 1 - Float((drag.location.y - Pc.thumbInset - Pc.thumbHeight / 2) / travel)
                     let thumb = Float(Pc.thumbHeight / 2 / travel)
-                    switch sideSliderTap(at: at, value: t.from, thumb: thumb, notches: notches, panelUp: t.panelWasUp) {
-                    case .panel:
+                    let seconds = CACurrentMediaTime() - t.since
+                    switch sideSliderLift(
+                        at: at, value: t.from, thumb: thumb, jumped: t.jumped, dragged: t.dragged, seconds: seconds,
+                        panelUp: t.panelWasUp
+                    ) {
+                    case .some(.panel):
                         panel?.show()
-                    case .closePanel:
+                    case .some(.closePanel):
                         panel?.hide()
-                    case let .jump(value):
-                        onChange(value)
-                        panel?.hide()
+                    case .some(.fadePanel):
+                        // let go after a drag, its panel fades away (#546)
+                        panel?.fade()
+                    default:
+                        break
                     }
                 }
         )

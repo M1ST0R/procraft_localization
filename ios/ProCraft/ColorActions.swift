@@ -144,7 +144,7 @@ extension CanvasModel {
         let store = Self.paletteStore
         setPalettes(store.list(), defaultPalette: Int(store.defaultPalette()))
         if store.takeFailure() != nil {
-            showNotice("The palettes couldn't be kept.", warning: true)
+            showNotice(tr("The palettes couldn't be kept."), warning: true)
         }
     }
 
@@ -194,17 +194,22 @@ extension CanvasModel {
         if (try? bytes.write(to: file, options: .atomic)) != nil {
             Sharing.share([file])
         } else {
-            showNotice("The palette couldn't be exported.", warning: true)
+            showNotice(tr("The palette couldn't be exported."), warning: true)
         }
     }
 
     /// A palette file (ours, or another program's swatches) or a picture to take colours from, picked
     /// from Files.
     func paletteFromFile(_ url: URL) {
-        guard let bytes = url.readPicked() else {
-            showNotice("This file could not be read.", warning: true)
+        let bytes: Data
+        do {
+            bytes = try url.readPickedOrWhy()
+        } catch {
+            url.dropPickedCopy()
+            ImportProblem.tell(tr("{0}: this file couldn't be read.", url.lastPathComponent), reason: ImportProblem.reason(error))
             return
         }
+        url.dropPickedCopy()
         if Self.paletteStore.importFile(bytes: bytes, fileName: url.lastPathComponent) {
             refreshPalettes()
         } else {
@@ -221,7 +226,7 @@ extension CanvasModel {
                 if added {
                     self?.refreshPalettes()
                 } else {
-                    self?.showNotice("This picture can't be read.", warning: true)
+                    self?.showNotice(tr("This picture can't be read."), warning: true)
                 }
             }
         }

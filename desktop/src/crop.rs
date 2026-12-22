@@ -1,8 +1,11 @@
 //! Crop and Resize, as the Android app's (ui/CropUi.kt): the canvas fitted inside a margin, a frame
 //! over it in quarters whose corners and sides are dragged to change what is kept (inside it, to
-//! move it), the header with Cancel, Settings, Reset and Done, and the settings: the size (aspect
-//! locked or not), DPI, resampling, snapping and the turn. The crop itself is the core's
-//! (crop_edit.rs).
+//! move it: the canvas's touches do it, the view's gestures moving the canvas with the frame on
+//! it), outside the frame darkened and the frame past the canvas in the background's colour, the
+//! header with Cancel, Settings, Reset and Done, and the settings: the size (aspect locked or not),
+//! DPI, resampling, snapping and the turn. The crop itself is the core's (crop_edit.rs).
+
+use procraft_core::tr;
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use procraft_core::{CanvasSession, CropReadout, CropShown};
@@ -48,6 +51,7 @@ pub struct Crop {
 impl Crop {
     pub fn begin(&mut self, session: &CanvasSession) {
         session.crop_begin();
+        session.set_touch_cropping(true);
         self.open = true;
         self.settings_open = false;
         (self.readout, self.readout_gone) = (None, None);
@@ -59,40 +63,24 @@ impl Crop {
             return false;
         }
         let Some(shown) = session.crop_shown() else {
+            session.set_touch_cropping(false);
             self.open = false;
             return true;
         };
-        let screen = ctx.content_rect();
         let ppp = ctx.pixels_per_point();
-        egui::Area::new(Id::unique("crop")).fixed_pos(screen.min).order(Order::Middle).show(ctx, |ui| {
-            // the whole window takes the frame's drags; nothing reaches the canvas
-            let response = ui.allocate_rect(screen, Sense::click_and_drag());
-            if response.drag_started() {
-                let from = ui.input(|i| i.pointer.press_origin()).or(response.interact_pointer_pos());
-                if let Some(p) = from {
-                    session.crop_press(p.x * ppp, p.y * ppp);
-                }
-            }
-            if response.dragged()
-                && let Some(p) = response.interact_pointer_pos()
-            {
-                session.crop_drag(p.x * ppp, p.y * ppp);
-            }
-            if response.drag_stopped() {
-                session.crop_release();
-            }
-            frame(ui, &shown, ppp);
-        });
+        // (the canvas's touches work the frame: nothing here takes them)
+        frame(&ctx.layer_painter(egui::LayerId::new(Order::Middle, Id::unique("crop frame"))), &shown, ppp);
         self.size_readout(ctx, &shown, ppp);
         let buttons = [("Cancel", false), ("Settings", self.settings_open), ("Reset", false)];
         let mut ended = false;
-        match tool_header::show(ctx, look, "Crop and Resize", &buttons) {
+        match tool_header::show(ctx, look, tr("Crop and Resize"), &buttons) {
             Some(Tapped::Button(0)) => {
                 session.crop_end(false);
                 ended = true;
             }
             Some(Tapped::Button(1)) => self.settings_open = !self.settings_open,
-            Some(Tapped::Button(_)) => session.crop_begin(),
+            // Reset: as it starts, snapping kept
+            Some(Tapped::Button(_)) => session.crop_reset(),
             Some(Tapped::Done) => {
                 session.crop_end(true);
                 ended = true;
@@ -103,6 +91,7 @@ impl Crop {
             self.settings(ctx, look, session, &shown);
         }
         if ended {
+            session.set_touch_cropping(false);
             self.open = false;
             self.settings_open = false;
         }
@@ -143,7 +132,8 @@ impl Crop {
                 // each row's name from its left half, its value to the right; 8 either side of the
                 // middle
                 let field = rect.shrink2(vec2(10.0, 0.0));
-                for (name, value, y) in [("Width", r.width, rect.top() + 11.0), ("Height", r.height, rect.top() + 43.0)]
+                for (name, value, y) in
+                    [(tr("Width"), r.width, rect.top() + 11.0), (tr("Height"), r.height, rect.top() + 43.0)]
                 {
                     text(painter, pos2(field.left() + 4.0, y), Align2::LEFT_CENTER, name, 13.0, Weight::Bold, ink);
                     let at = pos2(field.right() - 4.0, y);
@@ -169,7 +159,7 @@ impl Crop {
                 ui.painter(),
                 pos2(inner.left() + 14.0, inner.top() + 20.0),
                 Align2::LEFT_CENTER,
-                "Settings",
+                tr("Settings"),
                 22.0,
                 Weight::Bold,
                 ink,
@@ -211,7 +201,7 @@ impl Crop {
                 ui.painter(),
                 pos2(dpi_row.left() + 12.0, dpi_row.center().y),
                 Align2::LEFT_CENTER,
-                "DPI",
+                tr("DPI"),
                 17.0,
                 Weight::Regular,
                 ink,
@@ -224,7 +214,7 @@ impl Crop {
                 session.crop_set_dpi(dpi);
             }
             for (k, (label, on)) in
-                [("Resample canvas", shown.resample), ("Snapping", shown.snapping)].into_iter().enumerate()
+                [(tr("Resample canvas"), shown.resample), (tr("Snapping"), shown.snapping)].into_iter().enumerate()
             {
                 let switch_row = row_at(1.0 + k as f32);
                 text(
@@ -255,7 +245,15 @@ impl Crop {
             ui.painter().rect_filled(turn, 14.0, argb(GROUP));
             let degrees = shown.angle.to_degrees();
             let top = turn.top() + 8.0;
-            text(ui.painter(), pos2(turn.left() + 10.0, top), Align2::LEFT_TOP, "Rotation", 17.0, Weight::Regular, ink);
+            text(
+                ui.painter(),
+                pos2(turn.left() + 10.0, top),
+                Align2::LEFT_TOP,
+                tr("Rotation"),
+                17.0,
+                Weight::Regular,
+                ink,
+            );
             text(
                 ui.painter(),
                 pos2(turn.right() - 10.0, top),
@@ -296,14 +294,26 @@ impl Crop {
     }
 }
 
-/// The frame: its quarters, its edge, and small marks at its corners and its sides' middles.
-fn frame(ui: &Ui, shown: &CropShown, ppp: f32) {
+/// The frame: past the canvas the background's colour, outside it darkened; its quarters, its
+/// edge, and small marks at its corners and its sides' middles.
+fn frame(painter: &egui::Painter, shown: &CropShown, ppp: f32) {
+    let fill = |parts: &[Vec<f32>], colour: u32| {
+        let [a, r, g, b] = colour.to_be_bytes();
+        let colour = Color32::from_rgba_unmultiplied(r, g, b, a);
+        for part in parts {
+            let points: Vec<Pos2> = part.as_chunks::<2>().0.iter().map(|&[x, y]| pos2(x / ppp, y / ppp)).collect();
+            if points.len() >= 3 {
+                painter.add(egui::Shape::convex_polygon(points, colour, Stroke::NONE));
+            }
+        }
+    };
+    fill(&shown.surround, shown.surround_colour);
+    fill(&shown.veil, shown.veil_colour);
     let cs: Vec<Pos2> = shown.corners.as_chunks::<2>().0.iter().map(|&[x, y]| pos2(x / ppp, y / ppp)).collect();
     let [tl, tr, br, bl] = match cs.as_slice() {
         [a, b, c, d] => [*a, *b, *c, *d],
         _ => return,
     };
-    let painter = ui.painter();
     let lerp = |a: Pos2, b: Pos2, f: f32| a + (b - a) * f;
     for i in 1..=3 {
         let f = i as f32 / 4.0;
@@ -320,6 +330,36 @@ fn frame(ui: &Ui, shown: &CropShown, ppp: f32) {
         let m = lerp(p, next, 0.5);
         painter.line_segment([m - to_next * arm, m + to_next * arm], Stroke::new(w, argb(MARK)));
     }
+    // while dragged with snapping on: the lines it lies on, across the canvas, fading out past it
+    let guide = argb(crate::transform::SNAP_GUIDE);
+    for &[x0, y0, x1, y1] in shown.snap_lines.as_chunks::<4>().0 {
+        let (a, b) = (pos2(x0 / ppp, y0 / ppp), pos2(x1 / ppp, y1 / ppp));
+        painter.line_segment([a, b], Stroke::new(1.0, guide));
+        let past = (b - a) / (b - a).length().max(1.0) * (shown.snap_fade / ppp);
+        for (end, out) in [(a, a - past), (b, b + past)] {
+            fading_line(painter, end, out, guide);
+        }
+    }
+}
+
+/// A line from `from` to `to` in `colour`, fading out along it.
+fn fading_line(painter: &egui::Painter, from: Pos2, to: Pos2, colour: Color32) {
+    const STEPS: usize = 16;
+    let mut mesh = egui::Mesh::default();
+    let along = to - from;
+    let across = along.rot90() / along.length().max(1e-3) * 0.5;
+    mesh.colored_vertex(from - across, colour);
+    mesh.colored_vertex(from + across, colour);
+    for i in 1..=STEPS {
+        let f = i as f32 / STEPS as f32;
+        let (at, c) = (from + along * f, colour.gamma_multiply(1.0 - f));
+        let n = mesh.vertices.len() as u32;
+        mesh.colored_vertex(at - across, c);
+        mesh.colored_vertex(at + across, c);
+        mesh.add_triangle(n - 2, n - 1, n);
+        mesh.add_triangle(n - 1, n, n + 1);
+    }
+    painter.add(mesh);
 }
 
 /// A number typed into a capsule `rect`, its `unit` after it; `typed` holds what is typed while it
@@ -335,8 +375,10 @@ fn number_field(
     ui.painter().rect_filled(rect, rect.height() / 2.0, argb(FIELD));
     let mut value = typed.clone().unwrap_or_else(|| shown.to_owned());
     let unit_text = unit.map(|u| format!(" {u}")).unwrap_or_default();
-    let galley = ui.painter().layout_no_wrap(format!("{value}{unit_text}"), Weight::Regular.font(17.0), argb(INK));
-    let unit_galley = ui.painter().layout_no_wrap(unit_text.clone(), Weight::Regular.font(17.0), argb(INK));
+    let galley =
+        crate::look::layout_no_wrap(ui.painter(), format!("{value}{unit_text}"), Weight::Regular.font(17.0), argb(INK));
+    let unit_galley =
+        crate::look::layout_no_wrap(ui.painter(), unit_text.clone(), Weight::Regular.font(17.0), argb(INK));
     let value_width = galley.size().x - unit_galley.size().x + 2.0;
     let left = rect.center().x - galley.size().x / 2.0;
     let field = Rect::from_min_size(pos2(left, rect.center().y - 11.0), vec2(value_width.max(8.0), 22.0));

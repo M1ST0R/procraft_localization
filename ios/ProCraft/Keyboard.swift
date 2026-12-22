@@ -26,6 +26,7 @@ enum SystemSettings {
     static var fitInside: Bool { flag("fitInside", false) }
     static var noTimeLapse: Bool { flag("noTimeLapse", false) }
     static var simplifiedUndos: Bool { flag("simplifiedUndos", true) }
+    static var keepOffCanvas: Bool { flag("keepOffCanvas", false) }
     static var singleTouchCompanion: Bool { flag("singleTouchCompanion", false) }
     static var colorNames: Bool { flag("colorNames", false) }
     static var feedbackSounds: Bool { flag("feedbackSounds", false) }
@@ -57,6 +58,7 @@ extension CanvasModel {
         }
         session.setOrientationMemory(on: SystemSettings.orientationMemory)
         session.setSimplifiedUndos(on: SystemSettings.simplifiedUndos)
+        session.setKeepOffCanvasPaint(on: SystemSettings.keepOffCanvas)
         session.setSpeedDistance(part: SystemSettings.speedDistance)
         applyFitInsets()
     }
@@ -142,14 +144,20 @@ extension CanvasModel {
         guard let shortcut = plugins.store.keyShortcut(key: name, command: command, shift: shift, alt: alt, transforming: nudges) else {
             return pluginPress(press)
         }
+        throughPlugins(.key(shortcut: shortcut)) { runKeyShortcut(shortcut) }
+        return true
+    }
+
+    /// Does what keyboard shortcut `shortcut` says: a key pressed, or a plugin running its command.
+    func runKeyShortcut(_ shortcut: KeyShortcut) {
         switch shortcut {
         case .undo: undo()
         case .redo: redo()
         case .copyLayer: copyLayer()
         case .cutLayer: cutLayer()
         case .paste: paste()
-        case .paint: select(.paint)
-        case .erase: select(.erase)
+        case .paint: toolKey(.paint)
+        case .erase: toolKey(.erase)
         case .eyedropper: pickNext.toggle()
         case .selection: toggleSelecting()
         case .transform: toggleTransform()
@@ -184,7 +192,6 @@ extension CanvasModel {
             _ = session.keyView(shortcut: shortcut)
             followView()
         }
-        return true
     }
 
     /// A press none of the app's shortcuts take, as a plugin gives it one of its switches (flipped,
@@ -275,7 +282,7 @@ func shortcutKeyCommands(action: Selector) -> [UIKeyCommand] {
                 if combo.alt {
                     flags.insert(.alternate)
                 }
-                let title = group.heading == "Brush size" ? "Brush size: \(row.does)" : row.does
+                let title = group.heading == "Brush size" ? tr("Brush size: {0}", tr(row.does)) : tr(row.does)
                 let command = UIKeyCommand(
                     title: title, action: action, input: input, modifierFlags: flags, propertyList: combo.key, discoverabilityTitle: title
                 )
@@ -394,11 +401,11 @@ struct TouchCompanion: View {
                         .onEnded { _ in from = nil }
                 )
             HStack(spacing: 4) {
-                button(PcIcons.undo, "Undo", size: 30) { model.undo() }
-                button(PcIcons.redo, "Redo", size: 30) { model.redo() }
-                button(PcIcons.zoom, "Zoom", on: model.companionMode == .zoom, size: 22) { model.toggleCompanionMode(.zoom) }
-                button(PcIcons.moveCanvas, "Move", on: model.companionMode == .move, size: 22) { model.toggleCompanionMode(.move) }
-                button(PcIcons.fitCanvas, "Fit Canvas", size: 22) { model.settleToFit() }
+                button(PcIcons.undo, tr("Undo"), size: 30) { model.undoByPerson() }
+                button(PcIcons.redo, tr("Redo"), size: 30) { model.redoByPerson() }
+                button(PcIcons.zoom, tr("Zoom"), on: model.companionMode == .zoom, size: 22) { model.toggleCompanionMode(.zoom) }
+                button(PcIcons.moveCanvas, tr("Move"), on: model.companionMode == .move, size: 22) { model.toggleCompanionMode(.move) }
+                button(PcIcons.fitCanvas, tr("Fit Canvas"), size: 22) { model.settleToFit() }
             }
             .padding(.leading, 8)
             .frame(maxWidth: .infinity, alignment: .leading)

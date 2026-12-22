@@ -20,14 +20,21 @@
 //! The backends are tried in the order [`backend_order`] gives for this machine; "the next" is the
 //! next in it, round to the first. `WGPU_BACKEND` names one by hand: then no record is kept.
 //!
+//! The record names the build that kept it, and on Windows the drivers of the system's GPUs then
+//! (see [`record_build`]). A start of another build, or after a driver was updated, or after a
+//! record an earlier version kept without one, tries the first backend in [`backend_order`] again,
+//! once, wherever the record had moved to: a backend that crashed may have done so by the app's
+//! fault or its driver's, either mended since. If it fails again, the record moves on from it as
+//! before, and stays moved for this build.
+//!
 //! A crash (or a panic on the window's thread) while a backend starts, or as a canvas first draws
 //! on it, starts the app again at once on the next backend, until each has been tried; then, or
 //! where it can't start again, it says why it stopped (see [`stopped`]).
 //!
 //! A tablet's driver can take the app down too, in its WinTab (Windows): a record of it says
 //! "trying" while the app starts it, "made" once it has, "crashed" after a crash in its file, then
-//! the app's version. A start after "trying" or "crashed" leaves WinTab off, the pen coming through
-//! Windows Ink alone, until another version tries it again (see [`wintab_trying`]).
+//! the build (see [`build_name`]). A start after "trying" or "crashed" leaves WinTab off, the pen
+//! coming through Windows Ink alone, until another build tries it again (see [`wintab_trying`]).
 //!
 //! A crash in native code is written into the log as it happens, with the frames that led to it:
 //! on Windows by the app's exception filter (`native`), on Linux and a Mac by its signal handler
@@ -35,6 +42,8 @@
 //! its process, so a start tells in its own log how the runs in the run before's ended (its "last
 //! runs", as the tablet tells what the system kept of them), and the question about an artwork
 //! whose opening closed the app can say whether that run crashed (see `procraft_core::run_ends`).
+
+use procraft_core::{tr, trf};
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -55,6 +64,9 @@ const GPU_START: &str = "gpu-start.txt";
 /// There while Direct3D 12 is being asked which GPUs there are: a driver that crashes as it is
 /// asked mustn't do so at every start.
 const GPU_ASKING: &str = "gpu-asking.txt";
+/// The GPU the backend record is kept for, "<vendor> <device>" (see [`Chosen`]): a record kept for
+/// another GPU than the one to draw with now is of no use (see [`backend_order`]).
+const GPU_CHOSEN: &str = "gpu-chosen.txt";
 /// How far the app last got with a tablet driver's WinTab, and the version that got there.
 #[cfg_attr(not(windows), allow(dead_code))]
 const WINTAB: &str = "wintab.txt";
@@ -76,22 +88,24 @@ static LAST_ANSWER: AtomicU64 = AtomicU64::new(0);
 /// How often the start is logged while it isn't over, and for how long at most.
 const START_WATCH: Duration = Duration::from_secs(5);
 const START_WATCH_MOST: Duration = Duration::from_secs(10 * 60);
+/// How long the window's thread may go without answering the start's watch, before the window's
+/// first frame has shown or while a tablet driver's WinTab starts, before the start counts as stuck
+/// (see [`stuck_start`]): far past what it takes on a slow start (the window's thread sets up a
+/// backend in under 3 s; the canvases' pipelines, which take longer, are made on a thread of their
+/// own), well short of someone giving up on a blank window.
+const STUCK_START: Duration = Duration::from_secs(30);
+/// The exit code of a run ended stuck (see [`end_stuck`]).
+const STUCK_EXIT: i32 = 3;
+/// Whether a tablet driver's WinTab is still to start, or starting (Windows): the start's watch
+/// keeps watching until it has. And whether the window's thread was told to start it (see
+/// [`tablet_due`]).
+static TABLET_AHEAD: AtomicBool = AtomicBool::new(cfg!(windows));
+static TABLET_TOLD: AtomicBool = AtomicBool::new(false);
 /// When the app was started.
 static LAUNCHED: OnceLock<Instant> = OnceLock::new();
-
-/// The log of the run before this one (the one a crash ended, after one), else this run's: what to
-/// send on when asked for it.
-pub fn last_run_log() -> PathBuf {
-    let dir = files::app_dir();
-    let before = dir.join(PREVIOUS_LOG);
-    if before.is_file() { before } else { dir.join(LOG) }
-}
-
-/// The log of run (process) `run`, if a log in the app's folder has its part, else the run
-/// before's (see [`last_run_log`]): what to send on about an artwork whose opening closed it.
-pub fn log_of_run(run: Option<u32>) -> PathBuf {
-    run.and_then(|run| procraft_core::log_of_run(&files::app_dir(), run)).unwrap_or_else(last_run_log)
-}
+/// The backend record was kept for another GPU than the one the app now draws with (see
+/// [`backend_order`]): the start goes as if there were none.
+static FOR_ANOTHER_GPU: AtomicBool = AtomicBool::new(false);
 
 /// What the question about an artwork whose opening closed the app says, by how run `run` (the
 /// one it closed) ended, as the logs in the app's folder tell: a crash, or not known.
@@ -117,10 +131,18 @@ pub fn init() {
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         log::error!("panicked: {info}\n{}", std::backtrace::Backtrace::force_capture());
+        // what led up to it: the last actions, odd strokes and the drawing's pace
+        procraft_core::log_crash_trail();
         before(info);
     }));
     let again = if tried > 0 { format!(", started again with {tried} graphics backends tried") } else { String::new() };
-    log::info!("ProCraft {} on {} {}{again}", env!("PROCRAFT_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
+    log::info!(
+        "ProCraft {} (commit {}) on {} {}{again}",
+        env!("PROCRAFT_VERSION"),
+        procraft_core::build_commit(),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
     watch_crashes();
     // (a start the app made itself has the run before it above, in the same log)
     if tried == 0 {
@@ -283,20 +305,37 @@ pub fn backend_order() -> &'static [usize] {
         if !asked {
             return listed;
         }
-        // nothing to choose where the record keeps its backend: and asking takes a Direct3D 12
-        // device for each GPU, which a machine that has already drawn needn't risk at each start
-        let saved = if recorded() {
-            std::fs::read_to_string(files::app_dir().join(GPU_START)).unwrap_or_default()
+        // nothing to choose where the record keeps its backend, for the GPU it was kept for: and
+        // asking takes a Direct3D 12 device for each GPU, which a machine that has already drawn
+        // needn't risk at each start
+        let (saved, chosen) = if recorded() {
+            let dir = files::app_dir();
+            let read = |name| std::fs::read_to_string(dir.join(name)).ok();
+            (read(GPU_START).unwrap_or_default(), Chosen::read(read(GPU_CHOSEN).as_deref()))
         } else {
-            String::new()
+            (String::new(), Chosen::Missing)
         };
-        if keeps_backend(&saved, backends.len(), ENDS_TOLD) {
+        // (another build starts again from the first in the order, which asking gives)
+        if record_build(&saved) == Some(this_record_build())
+            && keeps_backend(&saved, backends.len(), ENDS_TOLD)
+            && matches!(chosen, Chosen::Gpu(..))
+        {
             return listed;
         }
-        let Some((picked, took)) = d3d12_choice() else {
+        let Some((picked, before, took)) = d3d12_choice() else {
             log::warn!("the last start stopped as Direct3D 12 listed the GPUs: the backends in their order");
             return listed;
         };
+        // a record kept for another GPU (the one an earlier version drew with, or before the GPU
+        // was picked in the settings) says nothing of this one's backends; but never once the app
+        // has started itself again after a backend crashed (that run's GPU is this one's, and
+        // starting over would try the backend that crashed again)
+        let ids = |a: &wgpu::AdapterInfo| (a.vendor, a.device);
+        let another = chosen.another(before.as_ref().map(ids), picked.as_ref().map(ids));
+        if !saved.trim().is_empty() && gpu_tried() == 0 && another {
+            FOR_ANOTHER_GPU.store(true, Ordering::Relaxed);
+            log::info!("the backend record was kept for another GPU: the backends start over");
+        }
         let order = order_for(&backends, picked.as_ref().map(|a| (a.vendor, a.device_type)));
         match picked {
             Some(gpu) if order != listed => log::info!(
@@ -318,11 +357,13 @@ pub fn backend_order() -> &'static [usize] {
     })
 }
 
-/// The GPU Direct3D 12 would draw with (see [`drawn_with`]), as it lists them, once a run, and how
-/// long that took (ms); none where they can't be listed: the last start stopped as they were (a
-/// driver that crashes as it is asked mustn't do so at every start).
-fn d3d12_choice() -> Option<&'static (Option<wgpu::AdapterInfo>, u128)> {
-    static CHOICE: OnceLock<Option<(Option<wgpu::AdapterInfo>, u128)>> = OnceLock::new();
+/// The GPU the app draws with, of those Direct3D 12 lists (see `procraft_gpu::choose_gpu`), and the
+/// one versions before drew with (see [`drawn_with`]), once a run, and how long that took (ms);
+/// none where they can't be listed: the last start stopped as they were (a driver that crashes as
+/// it is asked mustn't do so at every start).
+#[allow(clippy::type_complexity)]
+fn d3d12_choice() -> Option<&'static (Option<wgpu::AdapterInfo>, Option<wgpu::AdapterInfo>, u128)> {
+    static CHOICE: OnceLock<Option<(Option<wgpu::AdapterInfo>, Option<wgpu::AdapterInfo>, u128)>> = OnceLock::new();
     CHOICE
         .get_or_init(|| {
             let asking = files::app_dir().join(GPU_ASKING);
@@ -344,8 +385,13 @@ fn d3d12_choice() -> Option<&'static (Option<wgpu::AdapterInfo>, u128)> {
                 let _ = std::fs::remove_file(&asking);
             }
             let gpus: Vec<(u32, wgpu::DeviceType)> = seen.iter().map(|a| (a.vendor, a.device_type)).collect();
-            let picked = drawn_with(&gpus).and_then(|i| seen.get(i)).cloned();
-            Some((picked, started.elapsed().as_millis()))
+            let before = drawn_with(&gpus).and_then(|i| seen.get(i)).cloned();
+            let at = procraft_gpu::choose_gpu(&seen);
+            let picked = at.and_then(|i| seen.get(i)).cloned();
+            if let Some(why) = at.and_then(|i| procraft_gpu::passed_over(&seen, i)) {
+                log::info!("the GPU to draw with: {why}");
+            }
+            Some((picked, before, started.elapsed().as_millis()))
         })
         .as_ref()
 }
@@ -360,11 +406,11 @@ pub fn gpu_drawing(gpu: &wgpu::AdapterInfo) {
     }
     match d3d12_choice() {
         None => log::info!("OpenGL draws on {} (Direct3D 12 isn't asked which GPU it would draw with)", gpu.name),
-        Some((None, _)) => log::info!("OpenGL draws on {} (Direct3D 12 lists no GPU)", gpu.name),
-        Some((Some(d3d12), _)) if same_gpu(gpu, d3d12) => {
+        Some((None, ..)) => log::info!("OpenGL draws on {} (Direct3D 12 lists no GPU)", gpu.name),
+        Some((Some(d3d12), ..)) if same_gpu(gpu, d3d12) => {
             log::info!("OpenGL draws on {}, the GPU Direct3D 12 would draw with", gpu.name);
         }
-        Some((Some(d3d12), _)) => log::warn!(
+        Some((Some(d3d12), ..)) => log::warn!(
             "OpenGL draws on {} (vendor {:#06x}), not on {} (vendor {:#06x}) as Direct3D 12 would: the GPU the              drivers give the app",
             gpu.name,
             gpu.vendor,
@@ -389,8 +435,10 @@ fn keeps_backend(saved: &str, count: usize, ends_told: bool) -> bool {
     Record::read(saved).is_some_and(|r| r.backend < count && !r.stage.counts(ends_told))
 }
 
-/// Which of `gpus` (vendor, type) the app would draw with: the first discrete one, else the first
-/// integrated one, as wgpu picks one for high performance; none if all are software or unknown.
+/// Which of `gpus` (vendor, type) versions before this one drew with: the first discrete one, else
+/// the first integrated one, as wgpu picks one for high performance; none if all are software or
+/// unknown. (Now an old or entry-level card gives way to a recent integrated GPU: see
+/// `procraft_gpu::choose_gpu`.)
 fn drawn_with(gpus: &[(u32, wgpu::DeviceType)]) -> Option<usize> {
     use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
     let first = |kind| gpus.iter().position(|&(_, t)| t == kind);
@@ -417,12 +465,13 @@ fn order_for(backends: &[wgpu::Backends], gpu: Option<(u32, wgpu::DeviceType)>) 
 /// The backend to start from, of those in `order`: the one the last run used, or the next if that
 /// one was at risk when the run stopped (see the module's note).
 pub fn gpu_start(order: &[usize]) -> usize {
-    let saved = if recorded() {
+    // (a record kept for another GPU is as none: see `backend_order`)
+    let saved = if recorded() && !FOR_ANOTHER_GPU.load(Ordering::Relaxed) {
         std::fs::read_to_string(files::app_dir().join(GPU_START)).unwrap_or_default()
     } else {
         String::new()
     };
-    let (mut run, start) = Run::after(&saved, order, ENDS_TOLD);
+    let (mut run, start, again) = start_after(&saved, order, ENDS_TOLD, this_record_build());
     run.tried = gpu_tried();
     *run_now() = run;
     let Some(record) = Record::read(&saved) else { return start };
@@ -445,7 +494,15 @@ pub fn gpu_start(order: &[usize]) -> usize {
         ),
         Stage::Ended => {}
     }
-    if record.drew && start == index {
+    if again {
+        log::info!(
+            "the backend record was kept by {} and this is {}: graphics backend {start} ({}) is tried first again, \
+             once (if it fails again, this build moves on from it)",
+            record_build(&saved).unwrap_or("an earlier version"),
+            this_record_build(),
+            Gpu::backend_name(start)
+        );
+    } else if record.drew && start == index {
         log::info!("a canvas has drawn on graphics backend {index} ({name}) before: it is trusted");
     }
     start
@@ -460,9 +517,14 @@ pub fn gpu_trying(index: usize) {
     keep(&mut run);
 }
 
-/// The window's device is made from backend `index`.
-pub fn gpu_made(index: usize) {
+/// The window's device is made from backend `index`, on the GPU `gpu`: the record is kept for it.
+pub fn gpu_made(index: usize, gpu: &wgpu::AdapterInfo) {
     run_now().made(index);
+    if recorded()
+        && let Err(e) = files::write_whole(&files::app_dir().join(GPU_CHOSEN), Chosen::text(gpu).as_bytes())
+    {
+        log::warn!("keeping which GPU the backend record is for: {e}");
+    }
     // the drivers are loaded now, and one may have put its own filter in place of the app's
     #[cfg(windows)]
     native::watch_again();
@@ -514,12 +576,19 @@ fn since_launch() -> u64 {
 /// itself; with nothing, the app was ended).
 pub fn watch_start(wake: winit::event_loop::EventLoopProxy<()>) {
     let watch = std::thread::Builder::new().name("procraft-start-watch".to_owned()).spawn(move || {
-        let watching = Instant::now();
+        let (watching, mut told) = (Instant::now(), false);
         while watching.elapsed() < START_WATCH_MOST {
             let asked = since_launch();
             let _ = wake.send_event(());
             std::thread::sleep(START_WATCH);
-            let Some(awaited) = run_now().awaited() else { return };
+            let tablet = TABLET_AHEAD.load(Ordering::SeqCst);
+            let (awaited, stop) = {
+                let run = run_now();
+                (run.awaited(), run.stop(Gpu::backend_count(), ENDS_TOLD))
+            };
+            if awaited.is_none() && !tablet {
+                return;
+            }
             let now = since_launch();
             let (answer, frame) = (LAST_ANSWER.load(Ordering::Relaxed), LAST_FRAME.load(Ordering::Relaxed));
             let thread = if answer >= asked {
@@ -532,12 +601,88 @@ pub fn watch_start(wake: winit::event_loop::EventLoopProxy<()>) {
             } else {
                 format!("its last frame {} ms ago", now.saturating_sub(frame))
             };
-            log::info!("{} s after the app started, still {}; {thread}, {shown}", now / 1000, awaited.words());
+            // i18n: literal (for the log)
+            let what = awaited.map_or_else(|| "starting the tablet driver's WinTab".to_owned(), Awaited::words);
+            log::info!("{} s after the app started, still {what}; {thread}, {shown}", now / 1000);
+            let silent = Duration::from_millis(now.saturating_sub(answer));
+            if let Some(stuck) = stuck_start(silent, frame != 0, WINTAB_STARTING.load(Ordering::SeqCst), stop)
+                && !std::mem::replace(&mut told, true)
+            {
+                unstick(stuck, silent);
+            }
         }
     });
     if let Err(e) = watch {
         log::warn!("the start's watch: {e}");
     }
+}
+
+/// What a start stuck in one place does (see [`stuck_start`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stuck {
+    /// In a tablet driver's WinTab: started again with WinTab off.
+    Tablet,
+    /// Before the window's first frame, on a backend: started again on the next, this many tried.
+    Backend(usize),
+    /// With no backend left to try: said in the log, and waited for.
+    Waiting,
+}
+
+/// What a start whose window's thread hasn't answered for `silent` is to do, the window's first
+/// frame shown or not (`shown`), a tablet driver's WinTab starting or not (`tablet`), the run's
+/// [`Run::stop`] being `stop`: nothing while that is under [`STUCK_START`], nor once the first frame
+/// has shown and no tablet driver is starting (the app is drawing; a long wait then is the app's
+/// own). Else what someone would do by ending it and starting it again, done for them: stuck in
+/// the tablet's driver, started again with its WinTab off; before the first frame, started again
+/// on the next backend, a backend that never shows tried no longer than one that crashes.
+fn stuck_start(silent: Duration, shown: bool, tablet: bool, stop: Stop) -> Option<Stuck> {
+    if silent < STUCK_START || (shown && !tablet) {
+        return None;
+    }
+    Some(match stop {
+        _ if tablet => Stuck::Tablet,
+        Stop::Again(tried) => Stuck::Backend(tried),
+        _ => Stuck::Waiting,
+    })
+}
+
+/// Does what `stuck` says, the window's thread having been silent for `silent`: the record kept
+/// as for a crash there (the next start leaves the tablet's WinTab off, or goes on to the next
+/// backend), the app started again and this run ended (not a test's window, see [`kept`]).
+fn unstick(stuck: Stuck, silent: Duration) {
+    let s = silent.as_secs();
+    let started = match stuck {
+        Stuck::Waiting => {
+            log::error!("the window's thread hasn't answered for {s} s, with no other graphics backend to try");
+            return;
+        }
+        Stuck::Tablet => {
+            log::error!(
+                "the tablet driver's WinTab hasn't answered for {s} s: the app starts again with WinTab off for this build (deleting {} tries it again)",
+                files::app_dir().join(WINTAB).display()
+            );
+            #[cfg(windows)]
+            keep_wintab("crashed");
+            kept() && spawn_again(None, false)
+        }
+        Stuck::Backend(tried) => {
+            log::error!(
+                "the window's first frame hasn't shown and its thread hasn't answered for {s} s: the app starts again on the next graphics backend"
+            );
+            kept() && start_on_next(tried)
+        }
+    };
+    if started {
+        end_stuck();
+    }
+}
+
+/// Ends this run at once, its window's thread stuck where it is (in a driver, which may hold what
+/// an orderly end would wait for).
+fn end_stuck() {
+    #[cfg(windows)]
+    native::end_now(STUCK_EXIT);
+    std::process::exit(STUCK_EXIT);
 }
 
 /// The window's thread has answered the start's watch (see [`watch_start`]).
@@ -595,12 +740,12 @@ pub fn gpu_ended() {
 /// the run before left.
 #[cfg(windows)]
 static WINTAB_ON: OnceLock<bool> = OnceLock::new();
-/// WinTab is being started now: a crash anywhere meanwhile is taken for its driver's.
-#[cfg(windows)]
+/// WinTab is being started now (Windows): a crash anywhere meanwhile is taken for its driver's, and
+/// a start stuck in it is ended (see [`stuck_start`]).
 static WINTAB_STARTING: AtomicBool = AtomicBool::new(false);
 
 /// A tablet driver's WinTab is about to be started: whether it is to be. Not if the run before
-/// died in it with this version (the record saying "trying" or "crashed"): it stays off then, with
+/// died in it with this build (the record saying "trying" or "crashed"): it stays off then, with
 /// a line in the log, and the record is left for the runs after. Else the record says "trying"
 /// until [`wintab_made`].
 #[cfg(windows)]
@@ -609,10 +754,11 @@ pub fn wintab_trying() -> bool {
         let path = files::app_dir().join(WINTAB);
         // (the unit tests leave the app's own record alone)
         let saved = if cfg!(test) { String::new() } else { std::fs::read_to_string(&path).unwrap_or_default() };
-        let off = wintab_off(&saved, env!("PROCRAFT_VERSION"));
+        let off = wintab_off(&saved, this_build());
         if off {
             log::warn!(
-                "WinTab off: the tablet's driver crashed as this version last started it, so the pen comes through Windows Ink alone (deleting {} tries WinTab again)",
+                "WinTab off: the tablet's driver crashed as this build ({}) last started it, so the pen comes through Windows Ink alone (another build, or deleting {} tries WinTab again)",
+                this_build(),
                 path.display()
             );
         }
@@ -621,6 +767,8 @@ pub fn wintab_trying() -> bool {
     if on {
         WINTAB_STARTING.store(true, Ordering::SeqCst);
         keep_wintab("trying");
+    } else {
+        TABLET_AHEAD.store(false, Ordering::SeqCst);
     }
     on
 }
@@ -629,7 +777,15 @@ pub fn wintab_trying() -> bool {
 #[cfg(windows)]
 pub fn wintab_made() {
     WINTAB_STARTING.store(false, Ordering::SeqCst);
+    TABLET_AHEAD.store(false, Ordering::SeqCst);
     keep_wintab("made");
+}
+
+/// True once, after the window's first frame has shown, on Windows: the time to start a tablet
+/// driver's WinTab (see `pen::start_tablet`), so a driver slow to answer, or that never does, holds
+/// up a window that shows rather than a blank one.
+pub fn tablet_due() -> bool {
+    cfg!(windows) && LAST_FRAME.load(Ordering::SeqCst) != 0 && !TABLET_TOLD.swap(true, Ordering::SeqCst)
 }
 
 /// A crash in `file`: true if it was the tablet driver's (in its file while this run uses WinTab,
@@ -644,32 +800,59 @@ fn wintab_crashed(file: &str) -> bool {
     theirs
 }
 
-/// Writes the WinTab record as at `stage` with this version, whole or not at all: not for a
-/// test's window (see [`kept`]), nor in the unit tests.
+/// Writes the WinTab record as at `stage` with this build, whole or not at all: not for a test's
+/// window (see [`kept`]), nor in the unit tests.
 #[cfg(windows)]
 fn keep_wintab(stage: &str) {
     if cfg!(test) || !kept() {
         return;
     }
-    let record = wintab_record(stage, env!("PROCRAFT_VERSION"));
+    let record = wintab_record(stage, this_build());
     if let Err(e) = files::write_whole(&files::app_dir().join(WINTAB), record.as_bytes()) {
         log::warn!("keeping how far WinTab got: {e}");
     }
 }
 
-/// The WinTab record for `stage` and `version`.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn wintab_record(stage: &str, version: &str) -> String {
-    format!("{stage} {version}")
+/// This build of the app as the WinTab record names it: its version, its .exe's size and when that
+/// file was made (see [`build_name`]).
+fn this_build() -> &'static str {
+    static BUILD: OnceLock<String> = OnceLock::new();
+    BUILD.get_or_init(|| {
+        let exe = std::env::current_exe().and_then(std::fs::metadata).ok();
+        let made = exe.as_ref().and_then(|m| m.created().or_else(|_| m.modified()).ok());
+        let made = made.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+        build_name(env!("PROCRAFT_VERSION"), &procraft_core::build_commit(), exe.map(|m| m.len()).zip(made))
+    })
 }
 
-/// Whether WinTab stays off after the record `saved`, for `version`: the run before died in it
-/// ("trying" or "crashed") with the same version. Another version tries it again; no record, or
-/// one that can't be read, leaves it on.
+/// The name of a build of `version` made from `commit` (see `procraft_core::build_commit`), its
+/// .exe `exe` (its size in bytes, and when the file was made, in seconds since 1970; none where it
+/// can't be read): `0.0.8-beta+ab8255d5a`; where the commit isn't known, by its .exe,
+/// `0.0.8-beta+31457280.1764547200`; else the version alone. Every test build of a version carries
+/// its number: named by that alone, one crash of a tablet's driver left WinTab off in every later
+/// build of the number, installed again or not, their pens without pressure where the tablet's
+/// settings have Windows Ink off.
+fn build_name(version: &str, commit: &str, exe: Option<(u64, u64)>) -> String {
+    match exe {
+        _ if !commit.is_empty() && commit != "unknown" => format!("{version}+{commit}"),
+        Some((size, made)) => format!("{version}+{size}.{made}"),
+        None => version.to_owned(),
+    }
+}
+
+/// The WinTab record for `stage` and the build named `build`.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn wintab_off(saved: &str, version: &str) -> bool {
+fn wintab_record(stage: &str, build: &str) -> String {
+    format!("{stage} {build}")
+}
+
+/// Whether WinTab stays off after the record `saved`, for the build named `build`: the run before
+/// died in it ("trying" or "crashed") with the same build. Another build tries it again; no record,
+/// or one that can't be read, leaves it on.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wintab_off(saved: &str, build: &str) -> bool {
     let mut words = saved.split_whitespace();
-    matches!(words.next(), Some("trying" | "crashed")) && words.next() == Some(version) && words.next().is_none()
+    matches!(words.next(), Some("trying" | "crashed")) && words.next() == Some(build) && words.next().is_none()
 }
 
 /// This run's part in the record, held.
@@ -686,7 +869,8 @@ fn keep(run: &mut Run) {
     }
     run.written = record;
     if let Some(record) = record
-        && let Err(e) = files::write_whole(&files::app_dir().join(GPU_START), record.text().as_bytes())
+        && let Err(e) =
+            files::write_whole(&files::app_dir().join(GPU_START), record.kept_by(this_record_build()).as_bytes())
     {
         log::warn!("keeping the graphics backend: {e}");
     }
@@ -728,6 +912,60 @@ impl Stage {
     }
 }
 
+/// Another GPU was picked in the settings: the next start asks which to draw with again, and the
+/// backend record, kept for the one before, counts for nothing then (see [`Chosen::Unknown`]).
+pub fn gpu_choice_changed() {
+    if recorded()
+        && let Err(e) = files::write_whole(&files::app_dir().join(GPU_CHOSEN), b"changed")
+    {
+        log::warn!("keeping that another GPU was picked: {e}");
+    }
+}
+
+/// Which GPU the backend record was kept for, as its file says (see [`GPU_CHOSEN`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chosen {
+    /// No file: kept by a version before this one, for the GPU it drew with (see [`drawn_with`]).
+    Missing,
+    /// Another GPU was picked in the settings since (see [`gpu_choice_changed`]), or the file can't
+    /// be read: for none known.
+    Unknown,
+    /// For the GPU of this vendor and device.
+    Gpu(u32, u32),
+}
+
+impl Chosen {
+    /// The file's text for the GPU `gpu`.
+    fn text(gpu: &wgpu::AdapterInfo) -> String {
+        format!("{:#06x} {:#06x}", gpu.vendor, gpu.device)
+    }
+
+    /// What the file `saved` says (none: no file).
+    fn read(saved: Option<&str>) -> Chosen {
+        let Some(saved) = saved else { return Chosen::Missing };
+        let number = |w: &str| u32::from_str_radix(w.trim_start_matches("0x"), 16).ok();
+        let mut words = saved.split_whitespace();
+        match (words.next().and_then(number), words.next().and_then(number)) {
+            (Some(vendor), Some(device)) => Chosen::Gpu(vendor, device),
+            _ => Chosen::Unknown,
+        }
+    }
+
+    /// Whether the record it is for was kept for another GPU than `now` (vendor, device), the one
+    /// to draw with; `before` the one versions before this drew with. A GPU OpenGL drew on is told
+    /// by its vendor alone (OpenGL gives no device, nor always a vendor: then it is taken for the
+    /// same), and none to draw with (Direct3D 12 lists none) is taken for the same.
+    fn another(self, before: Option<(u32, u32)>, now: Option<(u32, u32)>) -> bool {
+        match self {
+            Chosen::Missing => before != now,
+            Chosen::Unknown => true,
+            Chosen::Gpu(vendor, device) => {
+                now.is_some_and(|(v, d)| vendor != 0 && (v != vendor || (device != 0 && d != device)))
+            }
+        }
+    }
+}
+
 /// What the record says: a backend, how far it got, and whether a canvas has drawn on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Record {
@@ -739,6 +977,12 @@ struct Record {
 impl Record {
     fn text(self) -> String {
         format!("{} {}{}", self.backend, self.stage.word(), if self.drew { " drew" } else { "" })
+    }
+
+    /// The record's text as the build named `build` keeps it (see [`record_build`]); earlier
+    /// versions read it as before, the build after what they read.
+    fn kept_by(self, build: &str) -> String {
+        format!("{} {build}", self.text())
     }
 
     /// The record `saved` (with "drew" or not, as earlier versions wrote it); none if it can't be
@@ -765,6 +1009,42 @@ fn next_start(saved: &str, order: &[usize], ends_told: bool) -> usize {
     let Some(record) = Record::read(saved) else { return first };
     let Some(at) = order.iter().position(|&b| b == record.backend) else { return first };
     if record.stage.counts(ends_told) { order.get(at + 1).copied().unwrap_or(first) } else { record.backend }
+}
+
+/// The build, and the drivers then, that kept the record `saved` (see [`record_key`]): the word
+/// after its stage and "drew"; none in a record an earlier version kept.
+fn record_build(saved: &str) -> Option<&str> {
+    let mut words = saved.split_whitespace().skip(2).peekable();
+    words.next_if_eq(&"drew");
+    words.next()
+}
+
+/// This build, and the drivers of the system's GPUs, as the backend record names them (see
+/// [`record_key`]).
+fn this_record_build() -> &'static str {
+    static KEY: OnceLock<String> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let drivers: Vec<&str> = crate::gpus::system_gpus().iter().filter_map(|g| g.driver.as_deref()).collect();
+        record_key(this_build(), &drivers)
+    })
+}
+
+/// The name of the build `build` with the GPUs' drivers `drivers` in the backend record, one word:
+/// `0.0.9-beta+ab8255d5a`, `0.0.9-beta+ab8255d5a,driver=31.0.21921.1000+32.0.15.6094`.
+fn record_key(build: &str, drivers: &[&str]) -> String {
+    let key = if drivers.is_empty() { build.to_owned() } else { format!("{build},driver={}", drivers.join("+")) };
+    key.split_whitespace().collect::<Vec<_>>().join("_")
+}
+
+/// The run after the record `saved`, the backend it starts from, of those in `order`, and whether
+/// that is the first tried again: as [`Run::after`] for a record this build (`build`, see
+/// [`record_key`]) kept; else the first in `order`, wherever the record had moved to (see the
+/// module's note).
+fn start_after(saved: &str, order: &[usize], ends_told: bool, build: &str) -> (Run, usize, bool) {
+    let first = order.first().copied().unwrap_or(0);
+    let again = record_build(saved) != Some(build) && next_start(saved, order, ends_told) != first;
+    let (run, start) = Run::after(if again { "" } else { saved }, order, ends_told);
+    (run, start, again)
 }
 
 /// How far this run has got with its backend, and so what the record is to say.
@@ -993,7 +1273,7 @@ fn stop_with(what: &str, tablet: bool) {
         stop => stop,
     };
     let text = stopped_text(what, stop);
-    apart("procraft-stopped", move || files::tell("ProCraft stopped", &text));
+    apart("procraft-stopped", move || files::tell(tr("ProCraft stopped"), &text));
 }
 
 /// This run's part in the record as it is now, if another thread lets go of it soon: a crash may
@@ -1029,23 +1309,26 @@ fn apart<T: Send + 'static>(name: &str, work: impl FnOnce() -> T + Send + 'stati
 /// What [`stopped`] says, as it does after `stop`.
 fn stopped_text(what: &str, stop: Stop) -> String {
     let what = what.trim().trim_end_matches('.');
-    let what = if what.is_empty() { "something went wrong" } else { what };
+    let what = if what.is_empty() { tr("something went wrong") } else { what };
     let after = match stop {
-        Stop::SayAnother | Stop::Again(_) => "\n\nStart it again to try another graphics backend.",
-        Stop::SayAllTried => "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",
-        Stop::Tablet => {
-            "\n\nIt was the tablet's driver. Next time ProCraft starts without the driver's WinTab: the pen's pressure comes through Windows Ink, if the tablet's settings have it on."
-        }
+        Stop::SayAnother | Stop::Again(_) => tr("\n\nStart it again to try another graphics backend."),
+        Stop::SayAllTried => tr("\n\nEach graphics backend has been tried. Updating the graphics driver may help."),
+        Stop::Tablet => tr(
+            "\n\nIt was the tablet's driver. ProCraft now starts without the driver's WinTab until it is updated: the pen's pressure comes through Windows Ink, if the tablet's settings have it on.",
+        ),
         Stop::Say => "",
     };
-    format!("ProCraft stopped: {what}.{after}\n\nIts log is {}", files::app_dir().join(LOG).display())
+    trf(
+        "ProCraft stopped: {0}.{1}\n\nIts log is {2}",
+        &[("0", &what), ("1", &after), ("2", &files::app_dir().join(LOG).display())],
+    )
 }
 
 /// What the app says when no backend could draw the window, `why` each failed.
 pub fn no_gpu_text(why: &str) -> String {
-    format!(
-        "No graphics backend could draw the window.\n\n{why}\n\nUpdating the graphics driver may help. ProCraft's log is {}",
-        files::app_dir().join(LOG).display()
+    trf(
+        "No graphics backend could draw the window.\n\n{0}\n\nUpdating the graphics driver may help. ProCraft's log is {1}",
+        &[("0", &why), ("1", &files::app_dir().join(LOG).display())],
     )
 }
 
@@ -1067,6 +1350,14 @@ mod native {
         GetModuleHandleExW,
     };
     use windows::core::PCWSTR;
+
+    /// Ends the process at once with `code`, none of its threads let finish (see
+    /// [`super::end_stuck`]).
+    pub fn end_now(code: i32) {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: the process's own pseudo handle, always valid
+        let _ = unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+    }
 
     /// What a filter returns: the process ends (as it would have), or the crash goes on to the
     /// system.
@@ -1180,8 +1471,14 @@ mod native {
         for (index, &pc) in shown.iter().enumerate() {
             log::error!(target: CRASH_TARGET, "{}", frame_line(&mut line, first + index, pc));
         }
+        // what led up to it (never waiting on what another thread holds)
+        procraft_core::log_crash_trail();
         let tablet = super::wintab_crashed(&file);
-        super::stop_with(&format!("it crashed in {file} (exception {code:#010X})"), tablet);
+        let said = procraft_core::trf(
+            "it crashed in {0} (exception {1})",
+            &[("0", &file), ("1", &format_args!("{code:#010X}"))],
+        );
+        super::stop_with(&said, tablet);
     }
 
     /// A frame's line: its place, its address, and the file whose code that is.
@@ -1433,7 +1730,10 @@ mod crash_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{Record, Run, Stage, next_start, stopped_text, wintab_off, wintab_record};
+    use super::{
+        Record, Run, Stage, build_name, next_start, record_build, record_key, start_after, stopped_text, wintab_off,
+        wintab_record,
+    };
 
     /// The record a run leaves if it stops now with nothing more written (a crash, a log-out, the
     /// app killed): the record is written each time what it says changes.
@@ -1481,7 +1781,7 @@ mod tests {
         assert_eq!(next_start("7 ended drew", &[1, 2, 0], false), 1);
     }
 
-    use super::{INTEL, drawn_with, keeps_backend, order_for};
+    use super::{Chosen, INTEL, drawn_with, keeps_backend, order_for};
     use procraft_gpu::wgpu::Backends;
     use procraft_gpu::wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other};
 
@@ -1560,6 +1860,46 @@ mod tests {
         assert!(keeps_backend("0 running drew", 3, false));
     }
 
+    /// The record kept for another GPU counts for nothing: the report's PC, which drew on Vulkan
+    /// with its GT 710, starts on Direct3D 12 with its Intel UHD 630 (whose Vulkan driver is the
+    /// kind that crashes), not on the Vulkan the record trusted. A record of this version's is
+    /// for the GPU its file names; one from before, for the GPU wgpu took then; one from before
+    /// another GPU was picked in the settings, for none.
+    #[test]
+    fn a_record_kept_for_another_gpu_counts_for_nothing() {
+        use procraft_gpu::wgpu;
+        let gt710 = (NVIDIA, 0x128b);
+        let uhd630 = (INTEL, 0x3e92);
+        // the file as written and read again
+        let info = wgpu::AdapterInfo {
+            vendor: gt710.0,
+            device: gt710.1,
+            ..wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Vulkan)
+        };
+        assert_eq!(Chosen::read(Some(&Chosen::text(&info))), Chosen::Gpu(gt710.0, gt710.1));
+        assert_eq!(Chosen::read(None), Chosen::Missing);
+        assert_eq!(Chosen::read(Some("changed")), Chosen::Unknown);
+        assert_eq!(Chosen::read(Some("")), Chosen::Unknown);
+        // a record from before: the GT 710 drew; now the UHD 630 does
+        assert!(Chosen::Missing.another(Some(gt710), Some(uhd630)));
+        assert!(!Chosen::Missing.another(Some(gt710), Some(gt710)));
+        // this version's
+        assert!(Chosen::Gpu(gt710.0, gt710.1).another(Some(gt710), Some(uhd630)));
+        assert!(!Chosen::Gpu(uhd630.0, uhd630.1).another(Some(gt710), Some(uhd630)));
+        // since another GPU was picked
+        assert!(Chosen::Unknown.another(Some(gt710), Some(gt710)));
+        // kept by a run on OpenGL, which gives no device (nor, on some drivers, a vendor)
+        assert!(!Chosen::Gpu(INTEL, 0).another(Some(gt710), Some(uhd630)));
+        assert!(Chosen::Gpu(NVIDIA, 0).another(Some(gt710), Some(uhd630)));
+        assert!(!Chosen::Gpu(0, 0).another(Some(gt710), Some(uhd630)));
+        // Direct3D 12 listing nothing to draw with
+        assert!(!Chosen::Gpu(gt710.0, gt710.1).another(Some(gt710), None));
+        // and so the start, from the report's order on the Intel GPU
+        let intel = [1, 2, 0];
+        assert_eq!(next_start("0 ended drew", &intel, true), 0, "the record as it was kept");
+        assert_eq!(next_start("", &intel, true), 1, "no record: Direct3D 12 first");
+    }
+
     #[test]
     fn on_an_intel_integrated_gpu_the_record_follows_its_order() {
         let intel = [1, 2, 0];
@@ -1592,6 +1932,107 @@ mod tests {
         assert_eq!(Record::read("0 ended\n"), Some(Record { backend: 0, stage: Stage::Ended, drew: false }));
         assert_eq!(Record::read("0 ended sideways"), Some(Record { backend: 0, stage: Stage::Ended, drew: false }));
         assert_eq!(Record::read("drew 0"), None);
+    }
+
+    /// A run started after the record `saved` by the build `build`, of three backends, on Windows
+    /// (where a run that never ended counts against its backend): the backend it starts from, and
+    /// whether that is the first tried again for the build.
+    fn started_by(saved: &str, build: &str) -> (Run, usize, bool) {
+        let (mut run, start, again) = start_after(saved, &[0, 1, 2], true, build);
+        run.try_backend(start);
+        run.made(start);
+        run.show();
+        run.prepare(true);
+        (run, start, again)
+    }
+
+    /// The record `run` leaves, as the build `build` keeps it.
+    fn left_by(run: &Run, build: &str) -> String {
+        run.record().map(|r| r.kept_by(build)).unwrap_or_default()
+    }
+
+    #[test]
+    fn another_build_tries_the_first_backend_again_once_and_moves_on_for_good_if_it_fails() {
+        // build A: Direct3D 12 crashed while drawing, after a canvas had drawn on it: moved on
+        let (mut run, start, again) = started_by("1 running drew a", "a");
+        assert_eq!((start, again), (2, false));
+        assert!(run.open_canvas());
+        assert!(run.canvas_frame(Some(true)));
+        run.end();
+        assert_eq!(left_by(&run, "a"), "2 ended drew a");
+        // the same build keeps it, trusted
+        let (run, start, again) = started_by(&left_by(&run, "a"), "a");
+        assert_eq!((start, again, run.drew_on), (2, false, Some(2)));
+        assert_eq!(left_by(&run, "a"), "2 running drew a");
+        // build B tries the first again, untrusted, once
+        let (run, start, again) = started_by("2 ended drew a", "b");
+        assert_eq!((start, again, run.drew_on), (0, true, None));
+        assert_eq!(left_by(&run, "b"), "0 running b");
+        // it crashes as it starts: B moves on, and stays moved, a trusted backend kept
+        assert_eq!(start_after("0 trying b", &[0, 1, 2], true, "b").1, 1);
+        let (mut run, start, again) = started_by("0 trying b", "b");
+        assert_eq!((start, again), (1, false));
+        run.open_canvas();
+        run.canvas_frame(Some(true));
+        assert_eq!(left_by(&run, "b"), "1 running drew b");
+        let (mut run, start, again) = started_by(&left_by(&run, "b"), "b");
+        assert_eq!((start, again), (2, false), "a crash while drawing moves on within the build too");
+        run.end();
+        let (_, start, again) = started_by(&left_by(&run, "b"), "b");
+        assert_eq!((start, again), (2, false));
+        // where the record already starts from the first, nothing is tried again: a trusted first
+        // stays trusted
+        let (run, start, again) = started_by("0 ended drew a", "b");
+        assert_eq!((start, again, run.drew_on), (0, false, Some(0)));
+        // a driver updated: another key, the same build
+        let before = record_key("0.0.9-beta+ab8255d5a", &["31.0.21921.1000"]);
+        let after = record_key("0.0.9-beta+ab8255d5a", &["31.0.24000.1"]);
+        let (_, start, again) = started_by(&format!("2 ended drew {before}"), &after);
+        assert_eq!((start, again), (0, true));
+        let (_, start, again) = started_by(&format!("2 ended drew {after}"), &after);
+        assert_eq!((start, again), (2, false));
+    }
+
+    #[test]
+    fn a_record_an_earlier_version_kept_reads_as_another_build_s() {
+        // no build named: the first again if it had moved; nothing else changes
+        assert_eq!(started_by("2 running drew", "b").1, 0);
+        assert_eq!(start_after("2 ended drew", &[0, 1, 2], true, "b").1, 0);
+        assert!(start_after("2 ended drew", &[0, 1, 2], true, "b").2);
+        assert!(start_after("1 ended", &[0, 1, 2], false, "b").2);
+        assert!(start_after("0 trying", &[0, 1, 2], false, "b").2, "the first, crashed: tried again");
+        assert!(!start_after("0 ended drew", &[0, 1, 2], true, "b").2);
+        assert!(!start_after("", &[0, 1, 2], true, "b").2);
+        assert!(!start_after("garbled", &[0, 1, 2], true, "b").2);
+        assert_eq!(start_after("7 ended", &[1, 2, 0], true, "b").1, 1);
+        // the build is the word after the stage and "drew"
+        assert_eq!(record_build("2 ended drew"), None);
+        assert_eq!(record_build("2 ended"), None);
+        assert_eq!(record_build(""), None);
+        assert_eq!(record_build("2 ended drew b\r\n"), Some("b"));
+        assert_eq!(record_build("2 ended b"), Some("b"));
+        // and earlier versions read the record as before
+        assert_eq!(Record::read("2 running drew b"), Some(Record { backend: 2, stage: Stage::Running, drew: true }));
+        assert_eq!(Record::read("2 running b"), Some(Record { backend: 2, stage: Stage::Running, drew: false }));
+        for stage in [Stage::Trying, Stage::Drawing, Stage::Running, Stage::Ended] {
+            for drew in [false, true] {
+                let record = Record { backend: 1, stage, drew };
+                assert_eq!(Record::read(&record.kept_by("b")), Some(record));
+                assert_eq!(record_build(&record.kept_by("b")), Some("b"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_record_names_the_build_and_drivers_in_one_word() {
+        assert_eq!(record_key("0.0.9-beta+ab8255d5a", &[]), "0.0.9-beta+ab8255d5a");
+        assert_eq!(
+            record_key("0.0.9-beta+ab8255d5a", &["31.0.21921.1000", "32.0.15.6094"]),
+            "0.0.9-beta+ab8255d5a,driver=31.0.21921.1000+32.0.15.6094"
+        );
+        assert_eq!(record_key("0.0.9 beta", &["a b"]), "0.0.9_beta,driver=a_b");
+        let key = record_key("0.0.9 beta", &["a\tb"]);
+        assert_eq!(record_build(&Record { backend: 0, stage: Stage::Ended, drew: true }.kept_by(&key)), Some(&*key));
     }
 
     #[test]
@@ -1934,6 +2375,52 @@ mod tests {
         assert_eq!(run.awaited(), None);
     }
 
+    /// Test builds of one version, one after another (as testers install them), the first crashing
+    /// in the tablet's driver as WinTab starts: WinTab stays off in the later starts of that build
+    /// alone, and each later build tries it again. Named by the version alone, as they were, it
+    /// stayed off in every later build of the number, installed again or not, the pen without
+    /// pressure where Windows Ink is off.
+    #[test]
+    fn a_driver_crash_leaves_wintab_off_in_that_build_alone_not_in_later_builds_of_its_version() {
+        // (build, a start in it crashes in the driver)
+        let installed = [(0, true), (0, false), (0, false), (1, false), (2, false), (2, false), (3, false)];
+        let on_per_start = |name: &dyn Fn(usize) -> String| {
+            let mut saved = String::new();
+            installed
+                .iter()
+                .map(|&(build, crashes)| {
+                    let name = name(build);
+                    let on = !wintab_off(&saved, &name);
+                    if on {
+                        saved = wintab_record(if crashes { "crashed" } else { "made" }, &name);
+                    }
+                    on
+                })
+                .collect::<Vec<bool>>()
+        };
+        let commits = ["50ea50bfa", "c19a87913", "ab8255d5f", "544f254a1"];
+        let exe = |b: usize| Some((31_457_280 + b as u64 * 512, 1_764_547_200 + b as u64 * 3600));
+        let by_commit = on_per_start(&|b| build_name("0.0.8-beta", commits[b], exe(b)));
+        let by_exe = on_per_start(&|b| build_name("0.0.8-beta", "unknown", exe(b)));
+        let by_version = on_per_start(&|_| build_name("0.0.8-beta", "unknown", None));
+        let count = |on: &[bool]| on.iter().skip(1).filter(|&&on| on).count();
+        println!(
+            "after a driver crash in the first of 4 builds, WinTab on in {} of 6 later starts (named by commit), \
+             {} of 6 (by .exe), {} of 6 (by version alone)",
+            count(&by_commit),
+            count(&by_exe),
+            count(&by_version)
+        );
+        assert_eq!(by_commit, [true, false, false, true, true, true, true]);
+        assert_eq!(by_exe, by_commit);
+        assert_eq!(by_version, [true, false, false, false, false, false, false]);
+        assert_eq!(build_name("0.0.8-beta", "ab8255d5f", exe(0)), "0.0.8-beta+ab8255d5f");
+        assert_eq!(build_name("0.0.8-beta", "unknown", exe(0)), "0.0.8-beta+31457280.1764547200");
+        assert_eq!(build_name("0.0.8-beta", "", None), "0.0.8-beta");
+        // a record an earlier build left, named by its version alone, leaves WinTab on now
+        assert!(!wintab_off("trying 0.0.8-beta", &build_name("0.0.8-beta", "ab8255d5f", None)));
+    }
+
     #[test]
     fn a_run_that_died_in_the_tablet_drivers_wintab_leaves_it_off_until_another_version() {
         let version = "0.0.7-beta";
@@ -1958,5 +2445,79 @@ mod tests {
         assert!(text.starts_with("ProCraft stopped: it crashed in wintab32.dll (exception 0xC0000005).\n\n"), "{text}");
         assert!(text.contains("tablet's driver") && text.contains("Windows Ink"), "{text}");
         assert!(!text.contains("graphics backend"), "{text}");
+    }
+
+    /// The first start after an install, nothing kept (no backend record): its window's thread
+    /// stuck before the first frame, never answering. The start's watch, looking every
+    /// [`super::START_WATCH`], leaves it alone under [`super::STUCK_START`] and moves it on to the
+    /// next backend by the first look past it, as ending it and starting it again would; the
+    /// record it leaves starts the next run on that backend. Before, nothing ended such a start:
+    /// the window stayed blank until it was ended from the Task Manager.
+    #[test]
+    fn a_start_stuck_before_its_first_frame_moves_on_within_the_bound() {
+        use super::{START_WATCH, STUCK_START, Stuck, stuck_start};
+        use std::time::Duration;
+        let (mut run, start) = Run::after("", &[0, 1], true);
+        assert_eq!(start, 0);
+        run.try_backend(start);
+        run.made(start);
+        let mut moved = None;
+        let mut looked = Duration::ZERO;
+        while looked < Duration::from_secs(600) {
+            looked += START_WATCH;
+            match stuck_start(looked, false, false, run.stop(2, true)) {
+                None => assert!(looked < STUCK_START, "not moved on at {looked:?}"),
+                Some(stuck) => {
+                    assert!(looked >= STUCK_START, "moved on too soon, at {looked:?}");
+                    moved = Some((looked, stuck));
+                    break;
+                }
+            }
+        }
+        let (at, stuck) = moved.expect("a start stuck before its first frame is never moved on");
+        assert_eq!(stuck, Stuck::Backend(1));
+        assert!(at <= STUCK_START + START_WATCH, "moved on only at {at:?}");
+        assert!(STUCK_START <= Duration::from_secs(30), "a blank window for {STUCK_START:?} is too long");
+        // the next start (the same build) begins on the other backend
+        assert_eq!(next_start(&left(&run), &[0, 1], true), 1);
+    }
+
+    /// A slow start whose window answers (the canvases' pipelines take long on their own thread),
+    /// and a window that has shown, are never ended, however long they take; the last backend is
+    /// only waited for.
+    #[test]
+    fn a_slow_start_whose_window_answers_is_left_to_finish() {
+        use super::{STUCK_START, Stuck, stuck_start};
+        use std::time::Duration;
+        let ten_minutes = Duration::from_secs(600);
+        assert_eq!(stuck_start(Duration::from_secs(4), false, false, Stop::Again(1)), None);
+        assert_eq!(stuck_start(ten_minutes, true, false, Stop::Again(1)), None);
+        assert_eq!(stuck_start(STUCK_START, false, false, Stop::SayAllTried), Some(Stuck::Waiting));
+    }
+
+    /// A tablet's driver that never answers as its WinTab starts (after the window's first frame)
+    /// starts the app again with WinTab off for the build, past the bound; under it, it is waited
+    /// for.
+    #[test]
+    fn a_tablet_driver_stuck_in_wintab_is_left_off_after_the_bound() {
+        use super::{STUCK_START, Stuck, stuck_start};
+        use std::time::Duration;
+        let under = STUCK_START - Duration::from_secs(1);
+        assert_eq!(stuck_start(under, true, true, Stop::Say), None);
+        assert_eq!(stuck_start(STUCK_START, true, true, Stop::Say), Some(Stuck::Tablet));
+        let build = "0.0.9-beta+ab8255d5a";
+        assert!(wintab_off(&wintab_record("crashed", build), build));
+    }
+
+    /// WinTab isn't started before the window's first frame has shown, and then once (Windows
+    /// only): the first start after an install once stood blank in a tablet driver's WinTab.
+    #[test]
+    fn wintab_waits_for_the_first_frame() {
+        use super::{LAST_FRAME, tablet_due};
+        use std::sync::atomic::Ordering;
+        assert!(!tablet_due());
+        LAST_FRAME.store(1, Ordering::SeqCst);
+        assert_eq!(tablet_due(), cfg!(windows));
+        assert!(!tablet_due());
     }
 }

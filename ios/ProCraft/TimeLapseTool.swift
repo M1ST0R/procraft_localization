@@ -11,7 +11,7 @@ private let firstTries = 120
 
 /// What the replay and the export say when a frame isn't kept at all (not one this device can't
 /// decode).
-let timeLapseMissing = "Part of the time-lapse is missing from the artwork."
+let timeLapseMissing = tr("Part of the time-lapse is missing from the artwork.")
 
 // the canvas's surround and grid, light with the light interface
 private var replayFill: Color { Look.shared.light ? Color(argb: 0xFFCE_D1D2) : Color(argb: 0xFF25_2525) }
@@ -61,8 +61,13 @@ enum VideoWriter {
         let layout = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         var whole = true
         for n in 0 ..< count {
-            while !input.isReadyForMoreMediaData, writer.status == .writing {
+            // an encoder that stops taking frames is given up on, not waited for for good
+            let waitFrom = Date()
+            while !input.isReadyForMoreMediaData, writer.status == .writing, Date().timeIntervalSince(waitFrom) < encoderPatience {
                 Thread.sleep(forTimeInterval: 0.002)
+            }
+            if !input.isReadyForMoreMediaData {
+                AppLog.warn("ProCraft", "a \(width)x\(height) video's encoder took no frame for \(Int(encoderPatience)) s at frame \(n) of \(count): given up on")
             }
             var made: CVPixelBuffer?
             guard writer.status == .writing, let pool = adaptor.pixelBufferPool,
@@ -92,9 +97,20 @@ enum VideoWriter {
         }
         let finished = DispatchSemaphore(value: 0)
         writer.finishWriting { finished.signal() }
-        finished.wait()
-        return writer.status == .completed
+        if finished.wait(timeout: .now() + encoderPatience) == .timedOut {
+            AppLog.warn("ProCraft", "a \(width)x\(height) video didn't finish in \(Int(encoderPatience)) s: given up on")
+            writer.cancelWriting()
+        }
+        // (one not made whole leaves nothing)
+        guard writer.status == .completed else {
+            try? FileManager.default.removeItem(at: url)
+            return false
+        }
+        return true
     }
+
+    /// How long an encoder may go without taking a frame, or finishing, before it is given up on (s).
+    static let encoderPatience: TimeInterval = 30
 
     /// `parts` one after another as one video at `out`, nothing made again. False if they can't be.
     static func join(_ parts: [URL], to out: URL) -> Bool {
@@ -114,8 +130,17 @@ enum VideoWriter {
         export.outputFileType = .mp4
         let finished = DispatchSemaphore(value: 0)
         export.exportAsynchronously { finished.signal() }
-        finished.wait()
-        return export.status == .completed
+        // its copy goes at the disk's pace: a minute with nothing to show for it is given up on
+        if finished.wait(timeout: .now() + 120) == .timedOut {
+            AppLog.warn("ProCraft", "joining \(parts.count) time-lapse videos didn't finish in 120 s: given up on")
+            export.cancelExport()
+            finished.wait()
+        }
+        guard export.status == .completed else {
+            try? FileManager.default.removeItem(at: out)
+            return false
+        }
+        return true
     }
 }
 
@@ -125,10 +150,21 @@ enum VideoWriter {
 ///
 /// As the artwork file keeps a time-lapse, its frames end up in videos only: a package's come in as
 /// they are (`take`), the frames recorded become one more when the artwork is left or shared
-/// (`forPackage`), their pictures then gone; `frame` reads those from the videos.
+/// (`forPackage`), and while it is open each time enough wait (`record`), their pictures then gone;
+/// `frame` reads those from the videos.
 final class ArtworkTimeLapse {
     private let core: TimeLapse
     private let lock = NSLock()
+    /// One maker of videos at a time: a share, an export, leaving the artwork or the background's.
+    private let packLock = NSLock()
+    /// Guards `closed`, `packing` and `waiting`.
+    private let packState = NSLock()
+    /// The artwork was left: nothing more is made of it in the background.
+    private var closed = false
+    /// A video is being made in the background.
+    private var packing = false
+    /// Makers waiting for `packLock` (or holding it) that the background's stops for.
+    private var waiting = 0
     /// The videos the frames are in, and the one being read.
     private var clips: [TimeLapseClip]?
     private var reading: (path: String, generator: AVAssetImageGenerator)?
@@ -160,9 +196,55 @@ final class ArtworkTimeLapse {
     }
 
     /// Keeps `session`'s canvas as the next frame, unless it is the same as the last: read back at
-    /// the size frames are kept, private layers left out, the picture never leaving the core.
+    /// the size frames are kept, private layers left out, the picture never leaving the core. Once
+    /// enough frames wait as pictures, they are made into a video in the background (`packIfDue`).
     func record(from session: CanvasSession) {
         _ = session.recordTimeLapse(lapse: core)
+        packIfDue()
+    }
+
+    /// The frames waiting as pictures made into one more video behind what is drawn, once the core
+    /// says enough wait: so a long session's pictures don't pile up on the storage until the
+    /// artwork is shared or left. Made as a share makes them, their pictures then gone once read
+    /// back. It stops for a share, an export or leaving, which make what it left.
+    private func packIfDue() {
+        packState.lock()
+        let start = !closed && !packing && core.packDue()
+        if start {
+            packing = true
+        }
+        packState.unlock()
+        guard start else { return }
+        DispatchQueue.global(qos: .background).async { [self] in
+            packLock.lock()
+            _ = intoVideos { !stopsBackground() }
+            packLock.unlock()
+            packState.lock()
+            packing = false
+            packState.unlock()
+        }
+    }
+
+    /// The artwork was left, or another maker waits: the background's video stops.
+    private func stopsBackground() -> Bool {
+        packState.lock()
+        defer { packState.unlock() }
+        return closed || waiting > 0
+    }
+
+    /// `work`, the only maker of videos meanwhile: one in the background stops for it.
+    private func asOnlyMaker<T>(_ work: () -> T) -> T {
+        packState.lock()
+        waiting += 1
+        packState.unlock()
+        packLock.lock()
+        defer {
+            packLock.unlock()
+            packState.lock()
+            waiting -= 1
+            packState.unlock()
+        }
+        return work()
     }
 
     /// What to tell, once, when the time-lapse couldn't be written (the storage full, say).
@@ -197,9 +279,9 @@ final class ArtworkTimeLapse {
     /// this device can't decode, or one that isn't all there.
     func whyNotMade() -> String {
         if frame(0) != nil {
-            return "The time-lapse video couldn't be made."
+            return tr("The time-lapse video couldn't be made.")
         }
-        return kept(0) ? "The time-lapse can't be read on this device." : timeLapseMissing
+        return kept(0) ? tr("The time-lapse can't be read on this device.") : timeLapseMissing
     }
 
     private func clipFrame(_ i: Int) -> UIImage? {
@@ -234,22 +316,29 @@ final class ArtworkTimeLapse {
         reading = nil
     }
 
-    /// What it holds while reading its videos let go (the artwork is left).
+    /// What it holds while reading its videos let go (the artwork is left), and nothing more made
+    /// in the background.
     func close() {
+        packState.lock()
+        closed = true
+        packState.unlock()
         forgetClips()
     }
 
-    /// The frames as an MP4 at `url`: all of them, or (with `seconds`) spread evenly over that long.
-    /// `going` hears how far it has come (0..1) before each frame, and stops it by saying false. False
-    /// if there are none or it wasn't made.
+    /// The frames as an MP4 at `url`, opening with the intro (the finished artwork dissolving into
+    /// the first frame): all of them, or (with `seconds`) eased over that long. `going` hears how far
+    /// it has come (0..1) before each frame, and stops it by saying false. False if there are none or
+    /// it wasn't made.
     func export(to url: URL, seconds: Int?, going: (Float) -> Bool) -> Bool {
-        let picks = timeLapsePicks(frames: core.count(), seconds: seconds.map { UInt32($0) }).map { Int($0) }
-        // all of it, as asked or too short to cut: the videos kept for packages, made where they
-        // don't reach yet, put end to end, nothing read back from them
-        if picks.count == count, let done = joined(to: url, going: going) {
-            return done
+        asOnlyMaker { () -> Bool in
+            let picks = timeLapsePicks(frames: core.count(), seconds: seconds.map { UInt32($0) }).map { Int($0) }
+            // all of it, as asked or too short to cut: the intro, then the videos kept for packages,
+            // made where they don't reach yet, put end to end, nothing read back from them
+            if picks.count == count, let done = joined(to: url, going: going) {
+                return done
+            }
+            return encode(to: url, picks: picks, size: nil, hevc: settings.hevc, going: going, intro: true) != nil
         }
-        return encode(to: url, picks: picks, size: nil, hevc: settings.hevc, going: going) != nil
     }
 
     /// Every frame at `out` as the package's videos joined: the frames in none yet made into one
@@ -283,20 +372,34 @@ final class ArtworkTimeLapse {
         // a video that couldn't be noted (or one gone): the frames out of them are made afresh
         guard core.allInVideos() else { return nil }
         dropClipFrames()
-        let parts = core.forPackage().segments.map { URL(fileURLWithPath: $0) }
-        return !parts.isEmpty && VideoWriter.join(parts, to: out) ? true : nil
+        let kept = core.forPackage()
+        let parts = kept.segments.map { URL(fileURLWithPath: $0) }
+        guard !parts.isEmpty else { return nil }
+        // the intro made as the videos were, to go before them
+        let intro = out.deletingLastPathComponent().appendingPathComponent("intro-" + out.lastPathComponent)
+        defer { try? FileManager.default.removeItem(at: intro) }
+        let size = kept.width > 0 && kept.height > 0 ? (Int(kept.width), Int(kept.height)) : nil
+        guard encode(to: intro, picks: [], size: size, hevc: kept.hevc, intro: true) != nil else { return nil }
+        return VideoWriter.join([intro] + parts, to: out) ? true : nil
     }
 
     /// The frames `picks` as a video at `url`, each fitted on white into `size` (else into the first
     /// readable one's, within the settings' side); its size, or none if none can be read or it wasn't
     /// made. A frame that can't be read shows the one before it again (counted in `unread`), so every
-    /// frame keeps its place. `going` as for `export`.
+    /// frame keeps its place. `going` as for `export`. With `intro`, the intro's frames go first: the
+    /// last frame, the finished artwork, with the first shown over it as `timeLapseIntro` says.
     private func encode(
-        to url: URL, picks: [Int], size: (Int, Int)?, hevc: Bool, going: (Float) -> Bool = { _ in true }
+        to url: URL, picks: [Int], size: (Int, Int)?, hevc: Bool, going: (Float) -> Bool = { _ in true },
+        intro: Bool = false
     ) -> (Int, Int)? {
         unread = 0
-        guard !picks.isEmpty else { return nil }
+        let mixes = intro && count > 0 ? timeLapseIntro() : []
+        let frames = mixes.count + picks.count
+        guard frames > 0 else { return nil }
         let video = settings
+        // the intro's pictures: the first frame and the last, the finished artwork
+        let first = mixes.isEmpty ? nil : frame(0)?.cgImage
+        let finished = mixes.isEmpty ? nil : frame(count - 1)?.cgImage
         // the frame shown last: white until one is read
         var shown: CGImage?
         var fitted = size
@@ -307,33 +410,49 @@ final class ArtworkTimeLapse {
                     break
                 }
             }
-            guard let picture = shown else { return nil }
+            guard let picture = shown ?? finished ?? first else { return nil }
             fitted = VideoWriter.fit(width: picture.width, height: picture.height, maxSide: Int(timeLapseSide(s: video)))
         }
         guard let (width, height) = fitted else { return nil }
+        // `source` fitted on white, at `alpha`
+        func draw(_ source: CGImage, _ context: CGContext, alpha: CGFloat = 1) {
+            let scale = min(CGFloat(width) / CGFloat(source.width), CGFloat(height) / CGFloat(source.height))
+            let shownWidth = CGFloat(source.width) * scale
+            let shownHeight = CGFloat(source.height) * scale
+            context.interpolationQuality = .high
+            context.setAlpha(alpha)
+            context.draw(source, in: CGRect(
+                x: (CGFloat(width) - shownWidth) / 2, y: (CGFloat(height) - shownHeight) / 2,
+                width: shownWidth, height: shownHeight
+            ))
+            context.setAlpha(1)
+        }
         var missed = 0
         let made = VideoWriter.write(
-            to: url, width: width, height: height, count: picks.count, hevc: hevc,
+            to: url, width: width, height: height, count: frames, hevc: hevc,
             bitsPerPixel: Int(timeLapseBitsPerPixel(s: video))
         ) { n, context in
-            guard going(Float(n) / Float(picks.count)) else { return false }
-            if let source = frame(picks[n])?.cgImage {
+            guard going(Float(n) / Float(frames)) else { return false }
+            context.setFillColor(UIColor.white.cgColor)
+            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            // the intro: the finished artwork, the first frame shown over it as it dissolves in
+            if n < mixes.count {
+                if let finished {
+                    draw(finished, context)
+                }
+                if let first, mixes[n] > 0 {
+                    draw(first, context, alpha: CGFloat(mixes[n]))
+                }
+                return true
+            }
+            if let source = frame(picks[n - mixes.count])?.cgImage {
                 shown = source
             } else {
                 missed += 1
             }
             // fitted on white
-            context.setFillColor(UIColor.white.cgColor)
-            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
             guard let source = shown else { return true }
-            let scale = min(CGFloat(width) / CGFloat(source.width), CGFloat(height) / CGFloat(source.height))
-            let shownWidth = CGFloat(source.width) * scale
-            let shownHeight = CGFloat(source.height) * scale
-            context.interpolationQuality = .high
-            context.draw(source, in: CGRect(
-                x: (CGFloat(width) - shownWidth) / 2, y: (CGFloat(height) - shownHeight) / 2,
-                width: shownWidth, height: shownHeight
-            ))
+            draw(source, context)
             return true
         }
         unread = missed
@@ -344,16 +463,37 @@ final class ArtworkTimeLapse {
     /// made before kept, so a share makes only what is new; the pictures they hold then gone, as the
     /// artwork file keeps a time-lapse: only as video). Leaving the artwork does this too.
     func forPackage() -> PackageTimeLapse {
+        asOnlyMaker { () -> PackageTimeLapse in
+            _ = intoVideos { true }
+            return core.forPackage()
+        }
+    }
+
+    /// The frames in no video yet made into videos, as `forPackage` has them made, and the pictures
+    /// they hold then gone; false if `going` stopped it (the videos made so far kept, the one under
+    /// way gone). `packLock` held.
+    private func intoVideos(going: () -> Bool) -> Bool {
         var plan = core.segmentPlan()
         while let making = plan {
+            guard going() else { return false }
             let size = making.width > 0 && making.height > 0 ? (Int(making.width), Int(making.height)) : nil
-            let made = encode(
-                to: URL(fileURLWithPath: making.path), picks: making.frames.map { Int($0) }, size: size, hevc: making.hevc
-            )
+            let url = URL(fileURLWithPath: making.path)
+            var stopped = false
+            let made = encode(to: url, picks: making.frames.map { Int($0) }, size: size, hevc: making.hevc) { _ in
+                let on = going()
+                stopped = !on
+                return on
+            }
+            if stopped {
+                // not kept: the next maker makes it again
+                try? FileManager.default.removeItem(at: url)
+                return false
+            }
             plan = core.segmentMade(plan: making, width: UInt32(made?.0 ?? 0), height: UInt32(made?.1 ?? 0), made: made != nil)
         }
+        guard going() else { return false }
         dropClipFrames()
-        return core.forPackage()
+        return true
     }
 
     /// The pictures its videos hold too gone (the core checks each video's frames first), once this
@@ -546,10 +686,10 @@ struct TimeLapseReplay: View {
 
     private var said: String? {
         if count == 0 {
-            return "Nothing recorded yet"
+            return tr("Nothing recorded yet")
         }
         guard unreadable, shown == nil else { return nil }
-        return missing ? String(timeLapseMissing.dropLast()) : "The time-lapse can't be read on this device"
+        return missing ? String(timeLapseMissing.dropLast()) : tr("The time-lapse can't be read on this device")
     }
 
     /// The surround's grid as the canvas draws it (1 1/3 pt lines every 16, none under the top bar).
@@ -590,7 +730,7 @@ struct TimeLapseReplay: View {
                         .foregroundStyle(Color(argb: 0xFF8E_8E93))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                ToolHeader(title: "Time-lapse Replay", buttons: [ToolHeaderButton(label: time) {}]) {
+                ToolHeader(title: tr("Time-lapse Replay"), buttons: [ToolHeaderButton(label: time) {}]) {
                     withAnimation(Motion.replayFade) { model.timeLapse.replaying = false }
                 }
                 // how far it has played

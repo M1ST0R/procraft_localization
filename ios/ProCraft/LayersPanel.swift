@@ -69,8 +69,8 @@ private let newRowFade = 0.1
 private let rowAside = Animation.spring(duration: 0.3, bounce: 0.25)
 
 /// Calls its tick once a frame with the seconds since the frame before, until the tick says to
-/// stop or it is stopped.
-private final class FrameLoop: NSObject {
+/// stop or it is stopped. The blend wheel and the animation timeline move by it.
+final class FrameLoop: NSObject {
     private var link: CADisplayLink?
     private var last: CFTimeInterval = 0
     private var tick: ((CFTimeInterval) -> Bool)?
@@ -102,37 +102,6 @@ private final class FrameLoop: NSObject {
             stop()
         }
     }
-}
-
-/// How far row `id` stands aside while the rows of `unit` are dragged: the rows between where they
-/// were and where they land (`place`) take the room they left, so the gap shows where they will
-/// land; held onto a row, or over their own place, none moves.
-private func makingWay(_ id: UInt64, unit: Set<UInt64>, place: RowDrop?, rows: [UInt64: CGRect], gap: CGFloat) -> CGFloat {
-    guard !unit.contains(id), let row = rows[id] else { return 0 }
-    let moved = unit.compactMap { rows[$0] }
-    guard let top = moved.map(\.minY).min(), let bottom = moved.map(\.maxY).max() else { return 0 }
-    let room = bottom - top + gap
-    // the line between the rows they land between
-    let slot: CGFloat
-    switch place {
-    case let .above(target)?:
-        guard let r = rows[target] else { return 0 }
-        slot = r.minY
-    case let .below(target)?:
-        guard let r = rows[target] else { return 0 }
-        slot = r.maxY
-    case .bottom?:
-        slot = .infinity
-    default:
-        return 0
-    }
-    if row.maxY <= top, row.minY >= slot {
-        return room
-    }
-    if row.minY >= bottom, row.maxY <= slot {
-        return -room
-    }
-    return 0
 }
 
 /// Two rows being pinched: each moved a share of its finger's way, the upper on top.
@@ -182,12 +151,9 @@ private final class LayersUi {
     /// The finger's way since the row was picked up, and how far the list has scrolled under it.
     @ObservationIgnored private var fingerWay: CGFloat = 0
     @ObservationIgnored private var scrolled: CGFloat = 0
-    /// The row under the dragged one's middle and since when (held there a moment, what is let go
-    /// goes onto it), and the row held over long enough.
-    @ObservationIgnored private var over: (id: UInt64, since: CFTimeInterval)?
-    @ObservationIgnored private var heldOver: UInt64?
-    /// Where it was last placed: placed again only when it moves or a hold comes due.
-    @ObservationIgnored private var placedFor: (y: CGFloat, held: UInt64?)?
+    /// The drag as the shared core follows it: where it lands (by the rows where they show, the
+    /// gap open; kept still over a row a moment, onto it), and how far the other rows stand aside.
+    @ObservationIgnored private var following: RowDragging?
     @ObservationIgnored private let dragLoop = FrameLoop()
     @ObservationIgnored private var blendJob: DispatchWorkItem?
     /// The dragged row was lifted out of the panel: the finger holds its layers now.
@@ -233,9 +199,7 @@ private final class LayersUi {
         swiped = nil
         fingerWay = 0
         scrolled = 0
-        over = nil
-        heldOver = nil
-        placedFor = nil
+        following = model.dragRows(l)
         lifted = false
         dragLoop.start { [weak self, weak model] seconds in
             guard let self, let model else { return false }
@@ -269,27 +233,17 @@ private final class LayersUi {
         guard dragId == l.id else { return false }
         guard let frame = rows[l.id] else { return true }
         let y = frame.midY + dragOffset
-        let now = CACurrentMediaTime()
-        let under = rows.first { !dragUnit.contains($0.key) && y >= $0.value.minY && y < $0.value.maxY }?.key
-        if under != over?.id {
-            over = under.map { ($0, now) }
-        }
-        heldOver = over.flatMap { now - $0.since >= Double(rowHoldSeconds()) ? $0.id : nil }
-        if placedFor?.y != y || placedFor?.held != heldOver {
-            placedFor = (y, heldOver)
-            let place = model.rowDrop(l, rows: rows, y: y, held: heldOver)
+        let gap = Float(rowGap * Interface.shared.scale)
+        if let step = following?.moved(rows: model.shownRows(rows), gap: gap, y: Float(y), now: CACurrentMediaTime()) {
             var way: [UInt64: CGFloat] = [:]
-            for id in rows.keys {
-                let by = makingWay(id, unit: dragUnit, place: place, rows: rows, gap: rowGap * Interface.shared.scale)
-                if by != 0 {
-                    way[id] = by
-                }
+            for a in step.aside {
+                way[a.id] = CGFloat(a.by)
             }
             if way != aside {
                 withAnimation(rowAside) { aside = way }
             }
             var onto: UInt64?
-            if case let .onto(target) = place {
+            if case let .onto(target) = step.place {
                 onto = target
             }
             if onto != heldTarget {
@@ -334,7 +288,11 @@ private final class LayersUi {
             lifted = false
             return
         }
-        let place = rows[l.id].map { model.rowDrop(l, rows: rows, y: $0.midY + dragOffset, held: heldOver) }
+        let gap = Float(rowGap * Interface.shared.scale)
+        let place = rows[l.id].flatMap { frame in
+            following?.moved(rows: model.shownRows(rows), gap: gap, y: Float(frame.midY + dragOffset), now: CACurrentMediaTime()).place
+        }
+        following = nil
         withAnimation(Motion.rowMove) {
             dragId = nil
             dragOffset = 0
@@ -342,9 +300,6 @@ private final class LayersUi {
             aside = [:]
             heldTarget = nil
         }
-        over = nil
-        heldOver = nil
-        placedFor = nil
         if let place {
             model.dropRow(l, place)
         }
@@ -353,6 +308,7 @@ private final class LayersUi {
     /// The panel gone mid-drag: nothing moves.
     func stopDrag() {
         dragLoop.stop()
+        following = nil
         dragId = nil
         dragOffset = 0
         dragUnit = []
@@ -427,7 +383,7 @@ struct LayersPanel: View {
                 FloatingTopStrip(frame: floating)
             }
             PanelHeader(
-                title: "Layers",
+                title: tr("Layers"),
                 chevronOn: model.anyPicked,
                 onTitle: { withAnimation(Motion.menuOpen) { ui.titleMenu.toggle() } }
             ) {
@@ -760,17 +716,22 @@ private struct LayerSwipe<Content: View>: View {
         ZStack(alignment: .trailing) {
             if offset < 0 {
                 HStack(spacing: swipeGap) {
-                    button(l.locked ? "Unlock" : "Lock", fill: swipeFill, ink: swipeInk) { model.toggleLocked(l) }
+                    button(l.locked ? tr("Unlock") : tr("Lock"), fill: swipeFill, ink: swipeInk) { model.toggleLocked(l) }
                     if l.kind != .mask {
-                        button("Duplicate", fill: swipeFill, ink: swipeInk) { model.duplicate(l) }
+                        button(tr("Duplicate"), fill: swipeFill, ink: swipeInk) { model.duplicate(l) }
                     }
-                    button(alone ? "Clear" : "Delete", fill: swipeDelete, ink: .white) {
+                    button(alone ? tr("Clear") : tr("Delete"), fill: swipeDelete, ink: .white) {
                         if alone {
                             model.clear(l)
                         } else {
                             model.deleteAsking(l)
                         }
                     }
+                }
+                // only the part the row has slid off shows, sliding in from the right (they showed
+                // whole through its clear row, Delete first, as soon as it moved)
+                .mask(alignment: .trailing) {
+                    Rectangle().frame(width: max(0, -offset))
                 }
             }
             content()
@@ -787,7 +748,7 @@ private struct LayerSwipe<Content: View>: View {
                                 offset = min(max((open ? -reach : 0) + drag.translation.width, -reach), open ? 0 : pickReach)
                             }
                         }
-                        .onEnded { _ in
+                        .onEnded { drag in
                             guard sliding else { return }
                             sliding = false
                             if offset > pickReach / 2 {
@@ -795,7 +756,9 @@ private struct LayerSwipe<Content: View>: View {
                                 withAnimation(Motion.swipeSettle) { offset = 0 }
                                 return
                             }
-                            let opened = offset < -reach / 2
+                            // a slight swipe left opens it all, any swipe back shuts it (the core's rule,
+                            // by the finger's whole way)
+                            let opened = layerRowOpens(moved: Float(drag.translation.width), open: open)
                             if opened == open {
                                 withAnimation(Motion.swipeSettle) { offset = open ? -reach : 0 }
                             } else {
@@ -857,14 +820,22 @@ private struct RowFingers: UIViewRepresentable {
             true
         }
 
-        /// Only on the rows: elsewhere two fingers are the canvas's.
+        /// Only with every finger on the rows as they show: elsewhere (rows scrolled out of the
+        /// list lie over the canvas) two fingers are the canvas's.
         override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
-            ui?.row(at: g.location(in: nil).y) != nil && insidePanel(g.location(in: nil).x)
-        }
-
-        private func insidePanel(_ x: CGFloat) -> Bool {
-            guard let rows = ui?.rows.values, let any = rows.first else { return false }
-            return x >= any.minX && x <= any.maxX
+            guard let ui else { return false }
+            var points = (0..<g.numberOfTouches).map { g.location(ofTouch: $0, in: nil) }
+            if points.isEmpty {
+                points = [g.location(in: nil)]
+            }
+            let box = { (r: CGRect) in [Float(r.minX), Float(r.minY), Float(r.maxX), Float(r.maxY)] }
+            let rows = Array(ui.rows)
+            return layerRowUnderFingers(
+                fingers: points.flatMap { [Float($0.x), Float($0.y)] },
+                list: box(ui.listBox),
+                rows: rows.flatMap { box($0.value) },
+                ids: rows.map(\.key)
+            ) != nil
         }
 
         /// The paint layer under a two-finger touch.
@@ -963,7 +934,7 @@ private struct LayersMenus: View {
         // header's first 12 (the header starting under the arrow)
         let plus = CGPoint(x: layersWidth - 18, y: Pc.arrowHeight + 12 + 41)
         return GlassMenu(overPanel: true) {
-            MenuRow(icon: PcIcons.menuNewLayer, label: "Layer") {
+            MenuRow(icon: PcIcons.menuNewLayer, label: tr("Layer")) {
                 closeAll()
                 model.addLayer()
             }
@@ -979,7 +950,7 @@ private struct LayersMenus: View {
             // the filter layers the plugins offer, in a list of their own
             let filters = model.layerFilters()
             if !filters.isEmpty {
-                GlyphMenuRow(label: "Filter Layer", action: {
+                GlyphMenuRow(label: tr("Filter Layer"), action: {
                     closeAll()
                     ui.filterList = filters
                 }) {
@@ -1014,34 +985,34 @@ private struct LayersMenus: View {
     /// its lines 11 clear of the rows.
     private var titleMenu: some View {
         GlassMenu(system: true) {
-            MenuRow(icon: PcIcons.menuSelectAll, label: "Select All") {
+            MenuRow(icon: PcIcons.menuSelectAll, label: tr("Select All")) {
                 closeAll()
                 model.pickAllLayers()
             }
             MenuLine(gap: 11)
             if model.anyPicked {
-                MenuRow(icon: PcIcons.menuGroup, label: "Group") {
+                MenuRow(icon: PcIcons.menuGroup, label: tr("Group")) {
                     closeAll()
                     model.groupPicked()
                 }
-                MenuRow(icon: PcIcons.menuMerge, label: "Merge") {
+                MenuRow(icon: PcIcons.menuMerge, label: tr("Merge")) {
                     closeAll()
                     model.mergePicked()
                 }
                 MenuLine(gap: 11)
             }
-            MenuRow(icon: PcIcons.menuShare, label: "Share") {
+            MenuRow(icon: PcIcons.menuShare, label: tr("Share")) {
                 closeAll()
                 model.shareChosenLayers()
             }
-            MenuRow(icon: PcIcons.menuDuplicate, label: "Duplicate") {
+            MenuRow(icon: PcIcons.menuDuplicate, label: tr("Duplicate")) {
                 closeAll()
                 model.duplicatePicked()
             }
             MenuLine(gap: 11)
-            MenuRow(icon: PcIcons.menuTrash, label: "Delete", ink: Pc.menuDanger) {
+            MenuRow(icon: PcIcons.menuTrash, label: tr("Delete"), ink: Pc.menuDanger) {
                 closeAll()
-                model.question = Question(title: "Delete these layers?", message: "Undo brings them back.") {
+                model.question = Question(title: tr("Delete these layers?"), message: tr("Undo brings them back.")) {
                     // as measured, a locked one among them stops it, said why
                     if model.chosenLocked() {
                         model.lockedDeleteTold = true
@@ -1135,6 +1106,7 @@ private struct LayerOptionsMenu: View {
                         .font(.system(size: 15))
                         .foregroundStyle(ink)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                     Spacer(minLength: 0)
                     if r.switchOn == true {
                         PcIconView(PcIcons.tick, size: 18, color: ink)
@@ -1196,7 +1168,7 @@ private enum BlendMotion {
     /// dragging, it only stops).
     case held(start: CGFloat, caught: Bool, from: CGFloat)
     /// Let go at `since`, moving on as `coast` says.
-    case coasting(BlendCoast, since: CFTimeInterval)
+    case coasting(ScrollMotion, since: CFTimeInterval)
     /// A tapped mode on its way to the band since `since`: the list takes no touches and the
     /// modes it passes don't show on the layer.
     case tapped(from: Float, to: Float, since: CFTimeInterval)
@@ -1301,7 +1273,10 @@ private final class BlendWheel {
                 // down the list: the finger going up
                 speed = -(last.y - first.y) / CGFloat(last.at - first.at)
             }
-            motion = .coasting(blendCoast(from: Float(position), speed: Float(speed), row: Float(blendRowHeight), rows: rows), since: now)
+            let end = rows > 0 ? Float(rows - 1) * Float(blendRowHeight) : 0
+            let velocity = scrollDragVelocity(position: Float(position), velocity: Float(speed),
+                                              min: 0, max: end, viewport: Float(blendListHeight))
+            motion = .coasting(blendCoast(from: Float(position), speed: velocity, row: Float(blendRowHeight), rows: rows), since: now)
         }
         trail = []
         loop.start { [weak self] _ in self?.advance() ?? false }
@@ -1443,11 +1418,11 @@ private struct BlendEditor: View {
         let modes = model.blendModeList
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                Text(verbatim: "Opacity")
+                Text(verbatim: tr("Opacity"))
                     .foregroundStyle(Pc.panelTitle)
                 Spacer(minLength: 0)
                 // the value lighter than its label, as measured
-                Text(verbatim: opacity >= 0.995 ? "Max" : "\(wholeNumber(opacity * 100))%")
+                Text(verbatim: opacity >= 0.995 ? tr("Max") : "\(wholeNumber(opacity * 100))%")
                     .foregroundStyle(Look.shared.light ? Pc.panelTitle : opacityValueInk)
             }
             .font(.system(size: 17))
@@ -1505,7 +1480,7 @@ private struct BlendEditor: View {
         VStack(spacing: 0) {
             ForEach(modes, id: \.id) { m in
                 HStack(spacing: 0) {
-                    Text(verbatim: m.name)
+                    Text(verbatim: m.label)
                         .font(.system(size: 15))
                         .foregroundStyle(ink)
                         .lineLimit(1)
@@ -1613,19 +1588,19 @@ private struct LayerRow: View {
     /// private one, a model's layer shared by its texture set's meshes.
     private func tag(_ l: LayerInfo) -> String? {
         if l.reference && l.assisted {
-            return "Assisted Reference"
+            return tr("Assisted Reference")
         }
         if l.reference {
-            return subtitle.map { "\($0) Reference" } ?? "Reference"
+            return subtitle == nil ? tr("Reference layer") : tr("Shared Reference")
         }
         if let subtitle {
             return subtitle
         }
         if l.assisted {
-            return "Assisted"
+            return tr("Assisted")
         }
         if l.private {
-            return "Private"
+            return tr("Private")
         }
         return nil
     }
@@ -1942,7 +1917,7 @@ private struct BackgroundRow: View {
                     .fill(swatch)
                     .frame(width: 92, height: 42)
                     .padding(.leading, 4)
-                Text(verbatim: "Background color")
+                Text(verbatim: tr("Background color"))
                     .font(.system(size: 17))
                     .foregroundStyle(Pc.panelTitle)
                     .lineLimit(1)
@@ -2040,7 +2015,7 @@ private struct ModelRows: View {
                             LayerItem(
                                 model: model, ui: ui, layer: l, index: index, shown: shown, indent: groupIndent,
                                 corners: (false, lastMesh && index == shown.count - 1),
-                                subtitle: meshes.count > 1 ? "Shared" : nil
+                                subtitle: meshes.count > 1 ? tr("Shared") : nil
                             )
                             .id(l.id)
                         }
@@ -2098,7 +2073,7 @@ private struct SubmeshRow: View {
         )
         ZStack(alignment: .trailing) {
             if offset < 0 {
-                Text(verbatim: locked ? "Unlock" : "Lock")
+                Text(verbatim: locked ? tr("Unlock") : tr("Lock"))
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(swipeInk)
                     .lineLimit(1)
@@ -2193,7 +2168,7 @@ private struct ChannelTray: View {
     var body: some View {
         let scene = model.scene
         HStack(spacing: 6) {
-            ForEach(Array(["Color", "Roughness", "Metallic"].enumerated()), id: \.offset) { c, label in
+            ForEach(Array([tr("Color"), tr("Roughness"), tr("Metallic")].enumerated()), id: \.offset) { c, label in
                 let chosen = layer.current && scene.tileChosen && scene.channel == c
                 VStack(alignment: .leading, spacing: 0) {
                     ZStack {

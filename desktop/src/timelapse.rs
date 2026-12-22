@@ -2,16 +2,18 @@
 //! a frame recorded after each change (the core keeps them), the replay over everything, and the
 //! video made of it (full length or 30 seconds) with the system's encoder.
 
+use procraft_core::tr;
+
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Id, Order, Rect, Sense, TextureHandle, pos2, vec2};
 use procraft_core::{
-    CanvasSession, TIME_LAPSE_FPS, ThumbnailImage, TimeLapse, time_lapse_bits_per_pixel, time_lapse_picks,
-    time_lapse_side,
+    CanvasSession, TIME_LAPSE_FPS, ThumbnailImage, TimeLapse, time_lapse_bits_per_pixel, time_lapse_intro,
+    time_lapse_picks, time_lapse_side,
 };
 
 use crate::alert::{Alert, Answer, Asking};
@@ -94,15 +96,15 @@ impl TimeLapseUi {
         t.set_recording(on);
         if !on && t.count() > 0 {
             self.purge.ask(Asking {
-                title: "Purge Video?".into(),
-                message: "The video recorded so far will be deleted.
-It can't be brought back."
-                    .into(),
-                action: "Purge".into(),
+                title: tr("Purge Video?").into(),
+                message: tr("The video recorded so far will be deleted.
+It can't be brought back.")
+                .into(),
+                action: tr("Purge").into(),
                 icon: Some(&icons::ALERT_QUESTION),
                 destructive: true,
                 extra: None,
-                first: Some("Don't Purge".into()),
+                first: Some(tr("Don't Purge").into()),
                 alone: false,
             });
         }
@@ -136,9 +138,14 @@ It can't be brought back."
         std::thread::spawn(move || {
             // read back at the size frames are kept, private layers left out
             session.record_time_lapse(Arc::clone(&lapse));
+            pack_if_due(&lapse);
             // one that couldn't be kept is told once, from the window's thread
             if let Some(text) = lapse.take_problem() {
-                let title = if text == procraft_core::NO_ROOM { "Storage full" } else { "Can't keep the time-lapse" };
+                let title = if text == tr(procraft_core::NO_ROOM) {
+                    tr("Storage full")
+                } else {
+                    tr("Can't keep the time-lapse")
+                };
                 crate::files::tell_later(title, &text);
             }
             let _ = tx.send(());
@@ -160,13 +167,13 @@ It can't be brought back."
     /// Export time-lapse video: how long, asked first.
     pub fn ask_length(&mut self) {
         self.length.ask(Asking {
-            title: "Video length".into(),
+            title: tr("Video length").into(),
             message: String::new(),
-            action: "30 Seconds".into(),
+            action: tr("30 Seconds").into(),
             icon: Some(&icons::CLOCK),
             destructive: false,
             extra: None,
-            first: Some("Full length".into()),
+            first: Some(tr("Full length").into()),
             alone: false,
         });
     }
@@ -214,9 +221,9 @@ It can't be brought back."
                         Err(e) if !cancelled => {
                             log::warn!("exporting the time-lapse: {e}");
                             said = Some(if e == crate::video::NO_FFMPEG {
-                                crate::video::NO_FFMPEG
+                                tr(crate::video::NO_FFMPEG)
                             } else {
-                                "The time-lapse video couldn't be made."
+                                tr("The time-lapse video couldn't be made.")
                             });
                         }
                         Err(_) => {}
@@ -234,12 +241,13 @@ It can't be brought back."
         said
     }
 
-    /// The video made off the window's thread: all the frames, or `seconds` of them spread
-    /// evenly; each fitted on white into the first one's size, within the settings' side.
+    /// The video made off the window's thread, opening with the intro (the finished artwork
+    /// dissolving into the first frame): all the frames, or `seconds` of them eased over the
+    /// recording; each fitted on white into the first one's size, within the settings' side.
     fn export(&mut self, seconds: Option<u32>, name: &str) -> Option<&'static str> {
-        let Some((_, lapse)) = &self.lapse else { return Some("There is no time-lapse to export yet.") };
+        let Some((_, lapse)) = &self.lapse else { return Some(tr("There is no time-lapse to export yet.")) };
         if lapse.count() == 0 {
-            return Some("There is no time-lapse to export yet.");
+            return Some(tr("There is no time-lapse to export yet."));
         }
         if self.card.busy() {
             return None;
@@ -251,20 +259,33 @@ It can't be brought back."
         let exporting = self.card.start(move || f32::from_bits(following.load(std::sync::atomic::Ordering::Relaxed)));
         let told = exporting.clone();
         let name: String = name.chars().filter(|c| c.is_alphanumeric() || " _-".contains(*c)).collect();
-        let name = if name.trim().is_empty() { "Untitled Artwork".to_owned() } else { name.trim().to_owned() };
+        let name = if name.trim().is_empty() { tr("Untitled Artwork").to_owned() } else { name.trim().to_owned() };
         std::thread::spawn(move || {
             let made = (|| {
-                let picks = time_lapse_picks(lapse.count(), seconds);
+                let count = lapse.count();
+                let picks = time_lapse_picks(count, seconds);
+                let intro = time_lapse_intro();
                 let stop = Arc::new(AtomicBool::new(false));
                 let _stops = Stops(Arc::clone(&stop));
-                let frames = read_in_order(Arc::clone(&lapse), picks.clone(), Arc::clone(&stop));
+                // the intro's pictures: the first frame and the last, the finished artwork
+                let ends: Vec<u32> = if count > 1 { vec![0, count - 1] } else { vec![0] };
+                let ends: Vec<(u32, ThumbnailImage)> =
+                    read_in_order(Arc::clone(&lapse), ends, Arc::clone(&stop)).iter().collect();
+                // (a frame may show again: each read once)
+                let mut reads = picks.clone();
+                reads.dedup();
+                let frames = read_in_order(Arc::clone(&lapse), reads, Arc::clone(&stop));
                 let first = frames.recv().map_err(|_| "no frame can be read")?;
                 let (width, height) = (first.1.width, first.1.height);
-                // the frame shown last, and the next read (ahead of the one wanted when those
-                // between couldn't be read)
+                // the frame shown last (and its number), and the next read (ahead of the one
+                // wanted when those between couldn't be read)
                 let last = std::cell::RefCell::new(Some(first.1.clone()));
+                let last_at = std::cell::Cell::new(None::<u32>);
                 let ahead = std::cell::RefCell::new(Some(first));
                 let missed = std::cell::Cell::new(0u32);
+                // the intro's pictures fitted, once the video's size is known
+                let fitted_ends = std::cell::RefCell::new(None::<(Vec<u8>, Vec<u8>)>);
+                let total = intro.len() + picks.len();
                 let settings = lapse.settings();
                 let out = std::env::temp_dir().join("procraft-exports").join(format!("{name}.mp4"));
                 std::fs::create_dir_all(out.parent().unwrap_or(&out)).map_err(|e| e.to_string())?;
@@ -276,17 +297,30 @@ It can't be brought back."
                     TIME_LAPSE_FPS as f32,
                     settings.hevc,
                     time_lapse_bits_per_pixel(settings),
-                    picks.len(),
+                    total,
                     |n, w, h| {
                         // cancelled, the frames stop (and the video is not made)
                         if told.cancelled() {
                             return None;
                         }
-                        let progress = n as f32 / picks.len().max(1) as f32;
+                        let progress = n as f32 / total.max(1) as f32;
                         done.store(progress.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                        // the intro: the finished artwork with the first frame shown over it
+                        if let Some(&mix) = intro.get(n) {
+                            let mut fitted = fitted_ends.borrow_mut();
+                            let (first, finished) = fitted.get_or_insert_with(|| {
+                                let white = || vec![255; (w * h * 4) as usize];
+                                let fit = |at: usize| ends.get(at).map_or_else(white, |(_, f)| on_white(f, w, h));
+                                (fit(0), fit(ends.len().saturating_sub(1)))
+                            });
+                            return Some(dissolved(finished, first, mix));
+                        }
                         // read on to the frame wanted; one that can't be read (the reader leaves
-                        // it out), the one before again in its place
-                        let want = *picks.get(n)?;
+                        // it out), the one before again in its place; one shown again, again
+                        let want = *picks.get(n - intro.len())?;
+                        if last_at.get() == Some(want) {
+                            return Some(on_white(last.borrow().as_ref()?, w, h));
+                        }
                         let mut next = ahead.borrow_mut();
                         while next.as_ref().is_none_or(|(i, _)| *i < want) {
                             match frames.recv() {
@@ -299,6 +333,7 @@ It can't be brought back."
                         }
                         if next.as_ref().is_some_and(|(i, _)| *i == want) {
                             *last.borrow_mut() = next.take().map(|(_, frame)| frame);
+                            last_at.set(Some(want));
                         } else {
                             missed.set(missed.get() + 1);
                         }
@@ -306,11 +341,11 @@ It can't be brought back."
                     },
                 )?;
                 if missed.get() > 0 {
-                    let text = format!(
-                        "{} frames of the time-lapse can't be read on this computer: the one before each shows in its place.",
-                        missed.get()
+                    let text = procraft_core::trf(
+                        "{0} frames of the time-lapse can't be read on this computer: the one before each shows in its place.",
+                        &[("0", &missed.get())],
                     );
-                    crate::files::tell_later("Time-lapse", &text);
+                    crate::files::tell_later(tr("Time-lapse"), &text);
                 }
                 Ok(out)
             })();
@@ -326,19 +361,80 @@ It can't be brought back."
 /// videos first (only those since the last share, when the videos made then still hold).
 pub fn for_package(dir: &str) -> procraft_core::PackageTimeLapse {
     let lapse = TimeLapse::new(dir.to_owned());
+    // the only maker meanwhile: one in the background stops for it, and this makes what it left
+    WAITING.fetch_add(1, Ordering::Relaxed);
+    let _waited = Waited;
+    let _one = MAKER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    into_videos(&lapse, &|| true);
+    lapse.for_package()
+}
+
+/// One maker of time-lapse videos at a time: a package's, leaving an artwork, or the background's.
+static MAKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Makers waiting for [`MAKER`] (or holding it), that the background's stops for.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+/// A video is being made in the background.
+static PACKING: AtomicBool = AtomicBool::new(false);
+
+/// Counts its maker out of [`WAITING`] however it ends.
+struct Waited;
+
+impl Drop for Waited {
+    fn drop(&mut self) {
+        WAITING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The frames waiting as pictures made into one more video off the window's thread, behind what is
+/// drawn, once the core says enough wait: so a long session's pictures don't pile up on the disk
+/// until the artwork is shared or left. Made as a share makes them, their pictures then gone once
+/// read back. One at a time; it stops for a package or leaving, which make what it left.
+fn pack_if_due(lapse: &Arc<TimeLapse>) {
+    if PACKING.load(Ordering::Relaxed) || !lapse.pack_due() || PACKING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let lapse = Arc::clone(lapse);
+    std::thread::spawn(move || {
+        in_background();
+        {
+            let _one = MAKER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let started = Instant::now();
+            if into_videos(&lapse, &|| WAITING.load(Ordering::Relaxed) == 0) {
+                log::info!("the time-lapse's frames made into a video in the background in {:?}", started.elapsed());
+            }
+        }
+        PACKING.store(false, Ordering::Relaxed);
+    });
+}
+
+/// The frames in no video yet made into videos (only those since the last, when the videos made
+/// before still hold), and the pictures they hold then gone, as the artwork file keeps a
+/// time-lapse: only as video. False if `going` stopped it (the videos made so far kept, the one
+/// under way gone). [`MAKER`] held.
+fn into_videos(lapse: &TimeLapse, going: &dyn Fn() -> bool) -> bool {
     let mut plan = lapse.segment_plan();
     while let Some(p) = plan {
-        plan = match make_segment(&lapse, &p) {
+        if !going() {
+            return false;
+        }
+        plan = match make_segment(lapse, &p, going) {
             Ok((w, h)) => lapse.segment_made(p, w, h, true),
+            Err(_) if !going() => {
+                // not kept: the next maker makes it again
+                let _ = std::fs::remove_file(&p.path);
+                return false;
+            }
             Err(e) => {
                 log::warn!("a time-lapse video for a package: {e}");
                 lapse.segment_made(p, 0, 0, false)
             }
         };
     }
-    // the pictures now in a video go, as the artwork file keeps a time-lapse: only as video
-    drop_pictures(&lapse);
-    lapse.for_package()
+    if !going() {
+        return false;
+    }
+    drop_pictures(lapse);
+    true
 }
 
 /// The thread this is called on yields to the app's others (Windows's background mode: lower
@@ -394,17 +490,28 @@ impl Drop for Stops {
 fn read_in_order(lapse: Arc<TimeLapse>, wanted: Vec<u32>, stop: Arc<AtomicBool>) -> Receiver<(u32, ThumbnailImage)> {
     let (tx, rx) = sync_channel(4);
     std::thread::spawn(move || {
-        let clips = lapse.clips();
+        let mut clips = lapse.clips();
         let mut next = 0usize;
         while let Some(&i) = wanted.get(next) {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let Some(clip) = clips.iter().find(|c| i >= c.first && i - c.first < c.frames) else {
-                if let Some(frame) = lapse.frame(i)
-                    && tx.send((i, frame)).is_err()
-                {
-                    return;
+            let Some(clip) = clips.iter().find(|c| i >= c.first && i - c.first < c.frames).cloned() else {
+                match lapse.frame(i) {
+                    Some(frame) => {
+                        if tx.send((i, frame)).is_err() {
+                            return;
+                        }
+                    }
+                    None => {
+                        // its picture gone meanwhile, into a video made in the background: read
+                        // from that
+                        let again = lapse.clips();
+                        if again.len() != clips.len() {
+                            clips = again;
+                            continue;
+                        }
+                    }
                 }
                 next += 1;
                 continue;
@@ -445,7 +552,11 @@ fn read_in_order(lapse: Arc<TimeLapse>, wanted: Vec<u32>, stop: Arc<AtomicBool>)
 }
 
 /// `plan`'s frames as a video, fitted on white; one added to those before comes out their size.
-fn make_segment(lapse: &TimeLapse, plan: &procraft_core::SegmentPlan) -> Result<(u32, u32), String> {
+fn make_segment(
+    lapse: &TimeLapse,
+    plan: &procraft_core::SegmentPlan,
+    going: &dyn Fn() -> bool,
+) -> Result<(u32, u32), String> {
     let settings = procraft_core::TimeLapseSettings { hevc: plan.hevc, ..lapse.settings() };
     // the first frame that can be read (one that can't, the next)
     let first = plan.frames.iter().find_map(|&i| lapse.frame(i).map(|f| (i, f))).ok_or("no frame can be read")?;
@@ -467,6 +578,10 @@ fn make_segment(lapse: &TimeLapse, plan: &procraft_core::SegmentPlan) -> Result<
         time_lapse_bits_per_pixel(settings),
         plan.frames.len(),
         |n, w, h| {
+            // stopped: the frames stop (and the video is not made)
+            if !going() {
+                return None;
+            }
             let i = *plan.frames.get(n)?;
             let frame = match lapse.frame(i) {
                 Some(frame) => {
@@ -532,6 +647,16 @@ pub fn take_package(package: &std::path::Path, dir: &str) {
 }
 
 /// `frame` fitted into `w` × `h` on white, as RGBA rows.
+/// The intro's frame: `finished` (RGBA) with `first` shown over it by `mix` (0..1).
+fn dissolved(finished: &[u8], first: &[u8], mix: f32) -> Vec<u8> {
+    let mix = mix.clamp(0.0, 1.0);
+    finished
+        .iter()
+        .zip(first)
+        .map(|(&a, &b)| (f32::from(a) + (f32::from(b) - f32::from(a)) * mix).round() as u8)
+        .collect()
+}
+
 fn on_white(frame: &procraft_core::ThumbnailImage, w: u32, h: u32) -> Vec<u8> {
     let mut out = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 255, 255, 255]));
     if let Some(picture) = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone()) {
@@ -547,15 +672,15 @@ fn on_white(frame: &procraft_core::ThumbnailImage, w: u32, h: u32) -> Vec<u8> {
 fn save_as(made: &std::path::Path) {
     let name = made.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let Some(to) = crate::files::dialog()
-        .set_title("Export time-lapse video")
+        .set_title(tr("Export time-lapse video"))
         .set_file_name(name)
-        .add_filter("MP4 video", &["mp4"])
+        .add_filter(tr("MP4 video"), &["mp4"])
         .save_file()
     else {
         return;
     };
-    if let Err(e) = std::fs::copy(made, &to) {
-        crate::files::tell("Can't export", &e.to_string());
+    if let Err(e) = crate::files::copy_whole(made, &to) {
+        crate::files::tell(tr("Can't export"), &e.to_string());
     }
 }
 
@@ -678,11 +803,11 @@ impl Replay {
             // video this computer decodes) or is gone
             let unread = self.shown.is_none() && self.ahead.as_ref().is_some_and(|a| a.ended);
             let empty = match lapse {
-                _ if self.count == 0 => Some("Nothing recorded yet"),
+                _ if self.count == 0 => Some(tr("Nothing recorded yet")),
                 Some(t) if unread && !t.frame_kept(self.index) => {
-                    Some("Part of the time-lapse is missing from the artwork")
+                    Some(tr("Part of the time-lapse is missing from the artwork"))
                 }
-                _ if unread => Some("The time-lapse can't be read on this device"),
+                _ if unread => Some(tr("The time-lapse can't be read on this device")),
                 _ => None,
             };
             if let Some(empty) = empty {
@@ -722,7 +847,8 @@ impl Replay {
             seconds % 60,
             self.index % TIME_LAPSE_FPS
         );
-        let tapped = tool_header::show_in(ctx, look, "Time-lapse Replay", &[(&time, false)], tool_header::OVER_PICTURE);
+        let tapped =
+            tool_header::show_in(ctx, look, tr("Time-lapse Replay"), &[(&time, false)], tool_header::OVER_PICTURE);
         crate::ui::escape(ctx) || tapped == Some(tool_header::Tapped::Done)
     }
 }
@@ -751,6 +877,20 @@ fn surround_grid(ui: &egui::Ui, screen: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The intro's frames: the finished artwork with the first frame shown over it by the share
+    /// its dissolve has reached.
+    #[test]
+    fn the_intro_dissolves_from_the_finished_artwork_to_the_first_frame() {
+        let finished = [200u8, 100, 0, 255];
+        let first = [0u8, 100, 200, 255];
+        assert_eq!(dissolved(&finished, &first, 0.0), finished);
+        assert_eq!(dissolved(&finished, &first, 1.0), first);
+        assert_eq!(dissolved(&finished, &first, 0.25), [150, 100, 50, 255]);
+        let mixes = time_lapse_intro();
+        assert_eq!(dissolved(&finished, &first, mixes[30]), finished, "the finished artwork alone");
+        assert_eq!(dissolved(&finished, &first, mixes[49]), first, "the first frame by the end");
+    }
 
     /// A real package's time-lapse (its path in PROCRAFT_PACKAGE) taken in as its videos, then
     /// frames read back from them in order.

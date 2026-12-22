@@ -2,6 +2,14 @@
 //! view. No GPU and no platform code: `procraft-gpu` draws what this crate describes, and the app
 //! feeds it input.
 
+/// Marks fallback text kept in a table or passed to the app for display.
+#[macro_export]
+macro_rules! message {
+    ($source:literal) => {
+        $source
+    };
+}
+
 pub mod abr;
 pub mod animation;
 pub mod applz4;
@@ -9,6 +17,7 @@ pub mod base64;
 pub mod brush;
 pub mod brushfile;
 pub mod brushlibrary;
+pub mod canvas_history;
 pub mod cms;
 pub mod cmyk;
 pub mod crop;
@@ -25,6 +34,7 @@ pub mod geom;
 pub mod gif;
 pub mod gltf;
 pub mod guide;
+pub mod ibis;
 pub mod icc;
 pub mod input;
 pub mod jpeg;
@@ -36,6 +46,7 @@ pub mod mesh;
 pub mod motion;
 pub mod native;
 pub mod outline;
+pub mod outside;
 pub mod palette;
 pub mod par;
 pub mod plist;
@@ -45,7 +56,9 @@ pub mod psd;
 pub mod quickshape;
 pub mod reference_window;
 pub mod selection;
+mod shared_list;
 pub mod sqlite;
+mod stock_spectra;
 mod stock_tones;
 pub mod stroke;
 pub mod studio;

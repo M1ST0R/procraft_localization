@@ -43,6 +43,41 @@ pub enum Trigger {
     Scrub,
 }
 
+/// What tapping the modify button does, by the page Tap □ is switched on in (none: nothing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ModifyTap {
+    Nothing,
+    /// The eyedropper opens, or closes if it is open.
+    Eyedropper,
+    /// The current layer's drawing assist turns on, or off if it is on.
+    Assist,
+    /// The last stroke turns into a shape.
+    QuickShape,
+    /// The quick menu opens, or closes if it is open.
+    QuickMenu,
+    /// The copy and paste menu opens.
+    CopyPaste,
+}
+
+/// What a tap on the modify button does with Tap □ switched on in page `purpose`.
+fn modify_tap_does(purpose: Option<GesturePurpose>) -> ModifyTap {
+    match purpose {
+        Some(GesturePurpose::Eyedropper) => ModifyTap::Eyedropper,
+        Some(GesturePurpose::Assisted) => ModifyTap::Assist,
+        Some(GesturePurpose::Quickshape) => ModifyTap::QuickShape,
+        Some(GesturePurpose::Quickmenu) => ModifyTap::QuickMenu,
+        Some(GesturePurpose::CopyPaste) => ModifyTap::CopyPaste,
+        _ => ModifyTap::Nothing,
+    }
+}
+
+/// Whether the modify button shows lit (the accent): while the eyedropper its tap opened waits for
+/// a touch (`picking`), and, Tap □ set to drawing assist, while the current layer is assisted.
+#[uniffi::export]
+pub fn modify_lit(tap: ModifyTap, picking: bool, layer_assisted: bool) -> bool {
+    picking || (tap == ModifyTap::Assist && layer_assisted)
+}
+
 /// One switch on a page: its name (a trigger's, or a setting of its own), what it says and does,
 /// whether it starts on, whether it has a delay slider under it, whether it needs a pen's button
 /// held down (an app whose pen only taps, as a double-tap does, leaves that switch out), and whether
@@ -62,33 +97,58 @@ pub struct GestureOption {
 
 /// The pages in order, with their names as kept, titles and headings.
 const PURPOSES: [(GesturePurpose, &str, &str, &str); 12] = [
-    (GesturePurpose::Smudge, "SMUDGE", "Smudge", "Customize smudge"),
-    (GesturePurpose::Erase, "ERASE", "Erase", "Customize erase"),
-    (GesturePurpose::Assisted, "ASSISTED", "Assisted Drawing", "Customize assisted drawing"),
-    (GesturePurpose::Eyedropper, "EYEDROPPER", "Eyedropper", "Customize eyedropper"),
-    (GesturePurpose::Quickshape, "QUICKSHAPE", "QuickShape", "Customize QuickShape"),
-    (GesturePurpose::Quickmenu, "QUICKMENU", "QuickMenu", "Customize QuickMenu"),
-    (GesturePurpose::FullScreen, "FULL_SCREEN", "Full Screen", "Customize full screen"),
-    (GesturePurpose::ClearLayer, "CLEAR_LAYER", "Clear Layer", "Customize clear layer"),
-    (GesturePurpose::CopyPaste, "COPY_PASTE", "Copy & Paste", "Customize copy & paste"),
-    (GesturePurpose::LayerSelect, "LAYER_SELECT", "Layer Select", "Customize layer select"),
-    (GesturePurpose::Hover, "HOVER", "Hover", "Customize hover"),
-    (GesturePurpose::General, "GENERAL", "General", "General"),
+    (GesturePurpose::Smudge, "SMUDGE", crate::message!("Smudge"), crate::message!("Customize smudge")),
+    (GesturePurpose::Erase, "ERASE", crate::message!("Erase"), crate::message!("Customize erase")),
+    (
+        GesturePurpose::Assisted,
+        "ASSISTED",
+        crate::message!("Assisted Drawing"),
+        crate::message!("Customize assisted drawing"),
+    ),
+    (GesturePurpose::Eyedropper, "EYEDROPPER", crate::message!("Eyedropper"), crate::message!("Customize eyedropper")),
+    (GesturePurpose::Quickshape, "QUICKSHAPE", crate::message!("QuickShape"), crate::message!("Customize QuickShape")),
+    (GesturePurpose::Quickmenu, "QUICKMENU", crate::message!("QuickMenu"), crate::message!("Customize QuickMenu")),
+    (
+        GesturePurpose::FullScreen,
+        "FULL_SCREEN",
+        crate::message!("Full Screen"),
+        crate::message!("Customize full screen"),
+    ),
+    (
+        GesturePurpose::ClearLayer,
+        "CLEAR_LAYER",
+        crate::message!("Clear Layer"),
+        crate::message!("Customize clear layer"),
+    ),
+    (
+        GesturePurpose::CopyPaste,
+        "COPY_PASTE",
+        crate::message!("Copy & Paste"),
+        crate::message!("Customize copy & paste"),
+    ),
+    (
+        GesturePurpose::LayerSelect,
+        "LAYER_SELECT",
+        crate::message!("Layer Select"),
+        crate::message!("Customize layer select"),
+    ),
+    (GesturePurpose::Hover, "HOVER", crate::message!("Hover"), crate::message!("Customize hover")),
+    (GesturePurpose::General, "GENERAL", crate::message!("General"), crate::message!("General")),
 ];
 
 /// Each trigger's name as kept and its label.
 const TRIGGERS: [(Trigger, &str, &str); 11] = [
-    (Trigger::TapModify, "TAP_MODIFY", "Tap □"),
-    (Trigger::Touch, "TOUCH", "Touch"),
-    (Trigger::Pen, "PEN", "Pen"),
-    (Trigger::ModifyTouch, "MODIFY_TOUCH", "□ + Touch"),
-    (Trigger::ModifyPen, "MODIFY_PEN", "□ + Pen"),
-    (Trigger::ThreeSwipe, "THREE_SWIPE", "Three-finger swipe"),
-    (Trigger::FourTap, "FOUR_TAP", "Four-finger tap"),
-    (Trigger::PenDoubleTap, "PEN_DOUBLE_TAP", "Pen button"),
-    (Trigger::PenSqueeze, "PEN_SQUEEZE", "Pen second button"),
-    (Trigger::Hold, "HOLD", "Touch and hold"),
-    (Trigger::Scrub, "SCRUB", "Scrub"),
+    (Trigger::TapModify, "TAP_MODIFY", crate::message!("Tap □")),
+    (Trigger::Touch, "TOUCH", crate::message!("Touch")),
+    (Trigger::Pen, "PEN", crate::message!("Pen")),
+    (Trigger::ModifyTouch, "MODIFY_TOUCH", crate::message!("□ + Touch")),
+    (Trigger::ModifyPen, "MODIFY_PEN", crate::message!("□ + Pen")),
+    (Trigger::ThreeSwipe, "THREE_SWIPE", crate::message!("Three-finger swipe")),
+    (Trigger::FourTap, "FOUR_TAP", crate::message!("Four-finger tap")),
+    (Trigger::PenDoubleTap, "PEN_DOUBLE_TAP", crate::message!("Pen button")),
+    (Trigger::PenSqueeze, "PEN_SQUEEZE", crate::message!("Pen second button")),
+    (Trigger::Hold, "HOLD", crate::message!("Touch and hold")),
+    (Trigger::Scrub, "SCRUB", crate::message!("Scrub")),
 ];
 
 /// The shortest and longest delay, seconds.
@@ -108,8 +168,8 @@ fn opt(t: Trigger, detail: &str, default: bool) -> GestureOption {
     let (_, key, label) = trigger_entry(t);
     GestureOption {
         key: key.to_owned(),
-        label: label.to_owned(),
-        detail: detail.to_owned(),
+        label: crate::tr(label).to_owned(),
+        detail: crate::tr(detail).to_owned(),
         default,
         trigger: Some(t),
         delayed: t == Trigger::Hold,
@@ -133,8 +193,8 @@ fn second(o: GestureOption) -> GestureOption {
 fn own(key: &str, label: &str, detail: &str, default: bool, delayed: bool) -> GestureOption {
     GestureOption {
         key: key.to_owned(),
-        label: label.to_owned(),
-        detail: detail.to_owned(),
+        label: crate::tr(label).to_owned(),
+        detail: crate::tr(detail).to_owned(),
         default,
         trigger: None,
         delayed,
@@ -146,12 +206,12 @@ fn own(key: &str, label: &str, detail: &str, default: bool, delayed: bool) -> Ge
 /// A page's title (its row in the list) and heading.
 #[uniffi::export]
 pub fn gesture_purpose_title(purpose: GesturePurpose) -> String {
-    purpose_entry(purpose).2.to_owned()
+    crate::tr(purpose_entry(purpose).2).to_owned()
 }
 
 #[uniffi::export]
 pub fn gesture_purpose_heading(purpose: GesturePurpose) -> String {
-    purpose_entry(purpose).3.to_owned()
+    crate::tr(purpose_entry(purpose).3).to_owned()
 }
 
 /// The pages in order.
@@ -166,127 +226,151 @@ pub fn gesture_options(purpose: GesturePurpose) -> Vec<GestureOption> {
     use Trigger as T;
     match purpose {
         GesturePurpose::Smudge => vec![
-            opt(T::Touch, "Finger strokes smudge", false),
-            opt(T::Pen, "Pen strokes smudge", false),
-            opt(T::ModifyTouch, "Finger strokes smudge while □ is held down", false),
-            opt(T::ModifyPen, "Pen strokes smudge while □ is held down", false),
+            opt(T::Touch, crate::message!("Finger strokes smudge"), false),
+            opt(T::Pen, crate::message!("Pen strokes smudge"), false),
+            opt(T::ModifyTouch, crate::message!("Finger strokes smudge while □ is held down"), false),
+            opt(T::ModifyPen, crate::message!("Pen strokes smudge while □ is held down"), false),
         ],
         GesturePurpose::Erase => vec![
-            opt(T::Touch, "Finger strokes erase", false),
-            opt(T::Pen, "Pen strokes erase", false),
-            opt(T::ModifyTouch, "Finger strokes erase while □ is held down", false),
-            opt(T::ModifyPen, "Pen strokes erase while □ is held down", false),
+            opt(T::Touch, crate::message!("Finger strokes erase"), false),
+            opt(T::Pen, crate::message!("Pen strokes erase"), false),
+            opt(T::ModifyTouch, crate::message!("Finger strokes erase while □ is held down"), false),
+            opt(T::ModifyPen, crate::message!("Pen strokes erase while □ is held down"), false),
             // off, the button switches to the eraser and back (as a pen's double-tap does)
-            held(T::PenDoubleTap, "Pen strokes erase while the pen button is held down"),
-            second(held(T::PenSqueeze, "Pen strokes erase while the second pen button is held down")),
+            held(T::PenDoubleTap, crate::message!("Pen strokes erase while the pen button is held down")),
+            second(held(T::PenSqueeze, crate::message!("Pen strokes erase while the second pen button is held down"))),
         ],
         GesturePurpose::Assisted => vec![
-            opt(T::TapModify, "Turns drawing assist on or off for this layer", false),
-            opt(T::Touch, "Finger strokes follow the drawing guide", false),
-            opt(T::Pen, "Pen strokes follow the drawing guide", false),
-            opt(T::ModifyTouch, "Finger strokes follow the guide while □ is held down", false),
-            opt(T::ModifyPen, "Pen strokes follow the guide while □ is held down", false),
-            opt(T::PenDoubleTap, "Turns drawing assist on or off for this layer", false),
-            second(opt(T::PenSqueeze, "Turns drawing assist on or off for this layer", false)),
+            opt(T::TapModify, crate::message!("Turns drawing assist on or off for this layer"), false),
+            opt(T::Touch, crate::message!("Finger strokes follow the drawing guide"), false),
+            opt(T::Pen, crate::message!("Pen strokes follow the drawing guide"), false),
+            opt(T::ModifyTouch, crate::message!("Finger strokes follow the guide while □ is held down"), false),
+            opt(T::ModifyPen, crate::message!("Pen strokes follow the guide while □ is held down"), false),
+            opt(T::PenDoubleTap, crate::message!("Turns drawing assist on or off for this layer"), false),
+            second(opt(T::PenSqueeze, crate::message!("Turns drawing assist on or off for this layer"), false)),
         ],
         GesturePurpose::Eyedropper => vec![
-            opt(T::TapModify, "Opens or closes the eyedropper", true),
-            opt(T::Touch, "A finger on the canvas picks a colour", false),
-            opt(T::ModifyTouch, "A finger picks a colour while □ is held down", true),
-            opt(T::ModifyPen, "The pen picks a colour while □ is held down", true),
-            opt(T::PenDoubleTap, "Opens the eyedropper", false),
-            opt(T::PenSqueeze, "Opens the eyedropper", false),
-            opt(T::Hold, "A finger kept still on the canvas picks a colour", true),
+            opt(T::TapModify, crate::message!("Opens or closes the eyedropper"), true),
+            opt(T::Touch, crate::message!("A finger on the canvas picks a colour"), false),
+            opt(T::ModifyTouch, crate::message!("A finger picks a colour while □ is held down"), true),
+            opt(T::ModifyPen, crate::message!("The pen picks a colour while □ is held down"), true),
+            opt(T::PenDoubleTap, crate::message!("Opens the eyedropper"), false),
+            opt(T::PenSqueeze, crate::message!("Opens the eyedropper"), false),
+            opt(T::Hold, crate::message!("A finger kept still on the canvas picks a colour"), true),
         ],
         GesturePurpose::Quickshape => vec![
-            opt(T::TapModify, "Turns the last stroke into a shape", false),
-            opt(T::Touch, "A finger touch turns the last stroke into a shape", false),
-            opt(T::ThreeSwipe, "Three fingers swiped down turn the last stroke into a shape", false),
-            opt(T::FourTap, "Four fingers tapped turn the last stroke into a shape", false),
-            opt(T::PenDoubleTap, "Turns the last stroke into a shape", false),
-            opt(T::PenSqueeze, "Turns the last stroke into a shape", false),
-            own("DRAW_HOLD", "Draw and hold", "Pausing at the end of a stroke turns it into a shape", true, true),
+            opt(T::TapModify, crate::message!("Turns the last stroke into a shape"), false),
+            opt(T::Touch, crate::message!("A finger touch turns the last stroke into a shape"), false),
+            opt(T::ThreeSwipe, crate::message!("Three fingers swiped down turn the last stroke into a shape"), false),
+            opt(T::FourTap, crate::message!("Four fingers tapped turn the last stroke into a shape"), false),
+            opt(T::PenDoubleTap, crate::message!("Turns the last stroke into a shape"), false),
+            opt(T::PenSqueeze, crate::message!("Turns the last stroke into a shape"), false),
+            own(
+                "DRAW_HOLD",
+                crate::message!("Draw and hold"),
+                crate::message!("Pausing at the end of a stroke turns it into a shape"),
+                true,
+                true,
+            ),
         ],
         GesturePurpose::Quickmenu => vec![
-            opt(T::TapModify, "Opens or closes the quick menu", false),
-            opt(T::Touch, "A finger touch opens the quick menu", false),
-            opt(T::ModifyTouch, "A finger opens the quick menu while □ is held down", false),
-            opt(T::ModifyPen, "The pen opens the quick menu while □ is held down", false),
-            opt(T::ThreeSwipe, "Three fingers swiped down open the quick menu", false),
-            opt(T::FourTap, "Four fingers tapped open or close the quick menu", false),
-            opt(T::PenDoubleTap, "Opens the quick menu", false),
-            opt(T::PenSqueeze, "Opens the quick menu", false),
-            opt(T::Hold, "A finger kept still on the canvas opens the quick menu", false),
+            opt(T::TapModify, crate::message!("Opens or closes the quick menu"), false),
+            opt(T::Touch, crate::message!("A finger touch opens the quick menu"), false),
+            opt(T::ModifyTouch, crate::message!("A finger opens the quick menu while □ is held down"), false),
+            opt(T::ModifyPen, crate::message!("The pen opens the quick menu while □ is held down"), false),
+            opt(T::ThreeSwipe, crate::message!("Three fingers swiped down open the quick menu"), false),
+            opt(T::FourTap, crate::message!("Four fingers tapped open or close the quick menu"), false),
+            opt(T::PenDoubleTap, crate::message!("Opens the quick menu"), false),
+            opt(T::PenSqueeze, crate::message!("Opens the quick menu"), false),
+            opt(T::Hold, crate::message!("A finger kept still on the canvas opens the quick menu"), false),
         ],
         GesturePurpose::FullScreen => vec![
-            opt(T::Touch, "A finger touch shows or hides the interface", false),
-            opt(T::ThreeSwipe, "Three fingers swiped down show or hide the interface", false),
-            opt(T::FourTap, "Four fingers tapped show or hide the interface", true),
-            opt(T::PenDoubleTap, "Shows or hides the interface", false),
-            second(opt(T::PenSqueeze, "Shows or hides the interface", false)),
-            own("AUTO", "Automatic Full Screen", "The interface steps aside while you paint", false, true),
+            opt(T::Touch, crate::message!("A finger touch shows or hides the interface"), false),
+            opt(T::ThreeSwipe, crate::message!("Three fingers swiped down show or hide the interface"), false),
+            opt(T::FourTap, crate::message!("Four fingers tapped show or hide the interface"), true),
+            opt(T::PenDoubleTap, crate::message!("Shows or hides the interface"), false),
+            second(opt(T::PenSqueeze, crate::message!("Shows or hides the interface"), false)),
+            own(
+                "AUTO",
+                crate::message!("Automatic Full Screen"),
+                crate::message!("The interface steps aside while you paint"),
+                false,
+                true,
+            ),
         ],
         GesturePurpose::ClearLayer => vec![
-            opt(T::Scrub, "Rubbing three fingers back and forth clears the layer", true),
-            opt(T::ThreeSwipe, "Three fingers swiped down clear the layer", false),
-            opt(T::FourTap, "Four fingers tapped clear the layer", false),
-            opt(T::PenDoubleTap, "Clears the layer", false),
-            second(opt(T::PenSqueeze, "Clears the layer", false)),
-            opt(T::Hold, "A finger kept still on the canvas clears the layer", false),
+            opt(T::Scrub, crate::message!("Rubbing three fingers back and forth clears the layer"), true),
+            opt(T::ThreeSwipe, crate::message!("Three fingers swiped down clear the layer"), false),
+            opt(T::FourTap, crate::message!("Four fingers tapped clear the layer"), false),
+            opt(T::PenDoubleTap, crate::message!("Clears the layer"), false),
+            second(opt(T::PenSqueeze, crate::message!("Clears the layer"), false)),
+            opt(T::Hold, crate::message!("A finger kept still on the canvas clears the layer"), false),
         ],
         GesturePurpose::CopyPaste => vec![
-            opt(T::TapModify, "Opens the copy and paste menu", false),
-            opt(T::Touch, "A finger touch opens the copy and paste menu", false),
-            opt(T::ModifyTouch, "A finger opens the copy and paste menu while □ is held down", false),
-            opt(T::ModifyPen, "The pen opens the copy and paste menu while □ is held down", false),
-            opt(T::ThreeSwipe, "Three fingers swiped down open the copy and paste menu", true),
-            opt(T::FourTap, "Four fingers tapped open the copy and paste menu", false),
-            opt(T::PenDoubleTap, "Opens the copy and paste menu", false),
-            second(opt(T::PenSqueeze, "Opens the copy and paste menu", false)),
-            opt(T::Hold, "A finger kept still on the canvas opens the copy and paste menu", false),
+            opt(T::TapModify, crate::message!("Opens the copy and paste menu"), false),
+            opt(T::Touch, crate::message!("A finger touch opens the copy and paste menu"), false),
+            opt(T::ModifyTouch, crate::message!("A finger opens the copy and paste menu while □ is held down"), false),
+            opt(T::ModifyPen, crate::message!("The pen opens the copy and paste menu while □ is held down"), false),
+            opt(T::ThreeSwipe, crate::message!("Three fingers swiped down open the copy and paste menu"), true),
+            opt(T::FourTap, crate::message!("Four fingers tapped open the copy and paste menu"), false),
+            opt(T::PenDoubleTap, crate::message!("Opens the copy and paste menu"), false),
+            second(opt(T::PenSqueeze, crate::message!("Opens the copy and paste menu"), false)),
+            opt(T::Hold, crate::message!("A finger kept still on the canvas opens the copy and paste menu"), false),
         ],
         GesturePurpose::LayerSelect => vec![
-            opt(T::Touch, "A finger touch picks the layer drawn there", false),
-            opt(T::ModifyTouch, "A finger picks the layer drawn there while □ is held down", false),
-            opt(T::ModifyPen, "The pen picks the layer drawn there while □ is held down", false),
-            opt(T::PenSqueeze, "Picks the layer drawn under the pen", false),
-            opt(T::Hold, "A finger kept still picks the layer drawn there", false),
+            opt(T::Touch, crate::message!("A finger touch picks the layer drawn there"), false),
+            opt(T::ModifyTouch, crate::message!("A finger picks the layer drawn there while □ is held down"), false),
+            opt(T::ModifyPen, crate::message!("The pen picks the layer drawn there while □ is held down"), false),
+            opt(T::PenSqueeze, crate::message!("Picks the layer drawn under the pen"), false),
+            opt(T::Hold, crate::message!("A finger kept still picks the layer drawn there"), false),
         ],
         GesturePurpose::Hover => vec![own(
             "HOVER_TOUCH",
-            "Touch",
-            "While the pen hovers, drag a finger for opacity and pinch for size",
+            crate::message!("Touch"),
+            crate::message!("While the pen hovers, drag a finger for opacity and pinch for size"),
             false,
             false,
         )],
         GesturePurpose::General => vec![
-            own("FINGER_PAINT", "Painting with a finger", "One finger paints as the pen does", true, false),
+            own(
+                "FINGER_PAINT",
+                crate::message!("Painting with a finger"),
+                crate::message!("One finger paints as the pen does"),
+                true,
+                false,
+            ),
             own(
                 "ONE_FINGER_PAN",
-                "Move the canvas with one finger",
-                "One finger drags the canvas instead of painting; the pen still paints",
+                crate::message!("Move the canvas with one finger"),
+                crate::message!("One finger drags the canvas instead of painting; the pen still paints"),
                 false,
                 false,
             ),
             own(
                 "NO_UNDO",
-                "Disable undo and redo gestures",
-                "Two- and three-finger taps leave the history alone",
+                crate::message!("Disable undo and redo gestures"),
+                crate::message!("Two- and three-finger taps leave the history alone"),
                 false,
                 false,
             ),
-            own("ROTATE", "Rotate with pinch zoom", "Two fingers turn the canvas as they zoom it", true, false),
+            own(
+                "ROTATE",
+                crate::message!("Rotate with pinch zoom"),
+                crate::message!("Two fingers turn the canvas as they zoom it"),
+                true,
+                false,
+            ),
             own(
                 "LIQUIFY_ROLL",
-                "Turn Liquify with the pen",
-                "Rolling the pen's barrel turns Liquify's twirl",
+                crate::message!("Turn Liquify with the pen"),
+                crate::message!("Rolling the pen's barrel turns Liquify's twirl"),
                 true,
                 false,
             ),
             own(
                 "MODEL_FINGER",
-                "3D painting with a finger",
-                "A finger paints a model; with □ held it turns it",
+                crate::message!("3D painting with a finger"),
+                crate::message!("A finger paints a model; with □ held it turns it"),
                 false,
                 false,
             ),
@@ -297,7 +381,7 @@ pub fn gesture_options(purpose: GesturePurpose) -> Vec<GestureOption> {
 /// A trigger's label.
 #[uniffi::export]
 pub fn gesture_trigger_label(trigger: Trigger) -> String {
-    trigger_entry(trigger).2.to_owned()
+    crate::tr(trigger_entry(trigger).2).to_owned()
 }
 
 /// A page's delay at first, seconds: holds 0.40 s, QuickShape 0.65 s, automatic full screen 0.66 s.
@@ -401,6 +485,11 @@ impl GestureSettings {
         st.on.insert(n.clone(), value);
         changed.insert(n, value);
         changed
+    }
+
+    /// What a tap on the modify button does, as Tap □ is set.
+    pub fn modify_tap(&self) -> ModifyTap {
+        modify_tap_does(self.purpose_of(Trigger::TapModify))
     }
 
     /// The page a trigger is set to, if any.
@@ -509,6 +598,43 @@ fn name(p: GesturePurpose, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tap □ does what each page that offers it says: switched on in Assisted Drawing it turns the
+    /// layer's drawing assist over (it did nothing: the apps' taps knew no such page).
+    #[test]
+    fn tap_modify_does_what_its_page_says() {
+        let g = GestureSettings::new(KeptGestures::default());
+        assert_eq!(g.modify_tap(), ModifyTap::Eyedropper, "as shipped");
+        let mut offered = Vec::new();
+        for p in gesture_purposes() {
+            if !gesture_options(p).iter().any(|o| o.trigger == Some(Trigger::TapModify)) {
+                continue;
+            }
+            g.set(p, "TAP_MODIFY".to_owned(), true);
+            let does = g.modify_tap();
+            println!("Tap □ on {p:?}: {does:?}");
+            assert_ne!(does, ModifyTap::Nothing, "{p:?} offers Tap □ but its tap does nothing");
+            offered.push((p, does));
+        }
+        assert!(offered.contains(&(GesturePurpose::Assisted, ModifyTap::Assist)), "{offered:?}");
+        assert_eq!(offered.len(), 5, "{offered:?}");
+        // switched off everywhere, it does nothing
+        g.set(GesturePurpose::CopyPaste, "TAP_MODIFY".to_owned(), false);
+        assert_eq!(g.modify_tap(), ModifyTap::Nothing);
+    }
+
+    /// The modify button is lit while the eyedropper waits, and, Tap □ set to drawing assist,
+    /// while the current layer is assisted (the reporter: "supposed to be blue"); never for an
+    /// assisted layer when Tap □ does something else.
+    #[test]
+    fn the_modify_button_is_lit_while_what_its_tap_turned_on_is_on() {
+        use ModifyTap as M;
+        for tap in [M::Nothing, M::Eyedropper, M::Assist, M::QuickShape, M::QuickMenu, M::CopyPaste] {
+            assert!(modify_lit(tap, true, false), "{tap:?} picking");
+            assert!(!modify_lit(tap, false, false), "{tap:?} idle");
+            assert_eq!(modify_lit(tap, false, true), tap == M::Assist, "{tap:?} on an assisted layer");
+        }
+    }
 
     #[test]
     fn as_shipped_the_touches_get_their_defaults() {

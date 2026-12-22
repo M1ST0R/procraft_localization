@@ -11,7 +11,8 @@
 //! files is left out of every line (see [`redact`]).
 //!
 //! Help's Share log hands both logs on as one text file, with the GPU start record the device
-//! module keeps (see [`write_log_to_share`]); so does the gallery's question about an artwork whose
+//! module keeps (see [`write_log_to_share`]), the last actions taken written in first (see
+//! `trail.rs`); so does the gallery's question about an artwork whose
 //! opening closed the app. Each log begins with its run's process, so that the log of a run that
 //! closed while it opened an artwork is kept apart as well (see [`keep_log_of_ended_runs`]): the
 //! starts after it would otherwise push it out before it is shared.
@@ -102,6 +103,14 @@ pub fn start_log_file(dir: String, header: String) {
     }
 }
 
+/// The commit the app was built from (nine hex digits, "+" after them for changes not committed;
+/// "unknown" where it isn't known), for the log's first line: every test build of a version says
+/// that version alone.
+#[uniffi::export]
+pub fn build_commit() -> String {
+    env!("PROCRAFT_COMMIT").to_owned()
+}
+
 /// A line of the interface's log (`tag`: the part of the app it comes from), into the file only:
 /// the interface gives it to the system's log itself.
 #[uniffi::export]
@@ -129,10 +138,18 @@ fn is_text(text: &str) -> bool {
     text.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
 }
 
-/// The files the frames of the thread that crashed were in, innermost first, from the system's
-/// trace of a crash in native code (its record in binary form, or as text: the first backtrace's),
-/// as much of it as was read; none if it names none.
-pub(crate) fn crashed_frame_files(trace: &[u8]) -> Vec<String> {
+/// A frame of the thread that crashed: the file its code is in, and the function, where the system
+/// could name it (without its offset; empty where it couldn't).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CrashedFrame {
+    pub(crate) file: String,
+    pub(crate) function: String,
+}
+
+/// The frames of the thread that crashed, innermost first, from the system's trace of a crash in
+/// native code (its record in binary form, or as text: the first backtrace's), as much of it as
+/// was read; none if it names none.
+pub(crate) fn crashed_frames(trace: &[u8]) -> Vec<CrashedFrame> {
     let text = match std::str::from_utf8(trace) {
         Ok(text) => Some(text),
         // cut short inside a character
@@ -145,23 +162,67 @@ pub(crate) fn crashed_frame_files(trace: &[u8]) -> Vec<String> {
             .map(str::trim_start)
             .skip_while(|line| !line.starts_with("#00 pc "))
             .take_while(|line| line.starts_with('#') && line.split_whitespace().nth(1) == Some("pc"))
-            .filter_map(|line| line.split_whitespace().nth(3).map(str::to_owned))
+            .filter_map(text_frame)
             .collect(),
-        _ => tombstone::crashed_files(trace),
+        _ => tombstone::crashed_frames(trace),
+    }
+}
+
+/// A frame as a text backtrace tells it: "#00 pc <address>  <file> (<function>+<offset>)
+/// (BuildId: <id>)", the function and the build's id there only where known, and an
+/// "(offset 0x…)" after a file inside the app's package.
+fn text_frame(line: &str) -> Option<CrashedFrame> {
+    let file = line.split_whitespace().nth(3)?;
+    let rest = line.get(line.find(file)? + file.len()..).unwrap_or_default();
+    // the bracketed groups after the file, nested brackets (a function's parameters) and all
+    let (mut groups, mut depth, mut start) = (Vec::new(), 0usize, 0);
+    for (i, c) in rest.char_indices() {
+        match c {
+            '(' => {
+                if depth == 0 {
+                    start = i + 1;
+                }
+                depth += 1;
+            }
+            ')' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    groups.extend(rest.get(start..i));
+                }
+            }
+            _ => {}
+        }
+    }
+    let function = groups.into_iter().find(|g| !g.starts_with("BuildId:") && !g.starts_with("offset ")).unwrap_or("");
+    Some(CrashedFrame { file: file.to_owned(), function: without_offset(function).to_owned() })
+}
+
+/// A frame's function without the offset into it ("+<decimal>") the system puts after it.
+fn without_offset(function: &str) -> &str {
+    match function.rsplit_once('+') {
+        Some((name, offset)) if !offset.is_empty() && offset.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => function,
     }
 }
 
 /// Writes the log to share into the file `to`: what the GPU start record says and the GPU each run
 /// drew with, then this run's log and the run before's, all from `dir` (the app's files folder);
-/// whether it was written.
+/// whether it was written. It is written whole (beside `to`, then put in its place), so that a
+/// write cut short never leaves half a log where one was.
 #[uniffi::export]
 pub fn write_log_to_share(dir: String, to: String) -> bool {
+    // what waits to be told goes in first: the last actions, the odd strokes, the drawing's pace
+    crate::log_notes::tell_what_waits("as the log is shared");
     let text = shared_log(Path::new(&dir));
     let to = Path::new(&to);
     if let Some(folder) = to.parent() {
         let _ = fs::create_dir_all(folder);
     }
-    crate::storage::write(to, text).map_err(|e| log::warn!("the log to share: {e}")).is_ok()
+    let written = crate::project::write_atomically(to, |p| {
+        crate::storage::write(p, &text)
+            .map_err(|e| crate::project::file_error(crate::message!("writing the log to share"), e))
+    });
+    written.map_err(|e| log::warn!("the log to share: {e}")).is_ok()
 }
 
 /// The line a log begins with: the run (process) it is of. (The desktop app's log has one where
@@ -204,7 +265,8 @@ pub(crate) fn keep_ended_in(dir: &Path, ended: &[u32]) {
         && processes_of(&before).any(|run| ended.contains(&run))
     {
         let written = crate::project::write_atomically(&crashed, |p| {
-            crate::storage::write(p, &before).map_err(|e| crate::project::file_error("keeping the log", e))
+            crate::storage::write(p, &before)
+                .map_err(|e| crate::project::file_error(crate::message!("keeping the log"), e))
         });
         if let Err(e) = written {
             log::warn!("{e}");
@@ -231,14 +293,14 @@ fn shared_log(dir: &Path) -> String {
     let crashed = read(CRASHED_LOG).filter(|c| process_of(c.as_bytes()) != run_before);
     let record = read(crate::device::RECORD).map(|r| r.trim().to_owned()).filter(|r| !r.is_empty());
     let mut out = String::from("ProCraft's log\n\n");
-    // "<backend> trying|made|drew", on a second line the build it was kept for, and on a third
-    // what the GPU's drivers' crashes came to
+    // "<backend> trying|made|drew", on a second line the build it was kept for, and after it what
+    // the GPU's drivers' crashes came to and the pipeline a try is making
     let record = match record {
         Some(r) => {
             let mut lines = r.lines();
             let first = lines.next().unwrap_or_default().trim().to_owned();
             let build = lines.next().map(str::trim).filter(|b| !b.is_empty());
-            let crashes = lines.next().map(str::trim).filter(|c| !c.is_empty());
+            let rest: Vec<&str> = lines.map(str::trim).filter(|l| !l.is_empty()).collect();
             let shown = match first.split_whitespace().next().and_then(|b| b.parse::<usize>().ok()) {
                 Some(backend) => format!("{first} (backend {backend} is {})", procraft_gpu::Gpu::backend_name(backend)),
                 None => first,
@@ -247,10 +309,7 @@ fn shared_log(dir: &Path) -> String {
                 Some(build) => format!("{shown}, kept for the build {build}"),
                 None => shown,
             };
-            match crashes {
-                Some(crashes) => format!("{shown}; {crashes}"),
-                None => shown,
-            }
+            if rest.is_empty() { shown } else { format!("{shown}; {}", rest.join("; ")) }
         }
         None => "none".to_owned(),
     };
@@ -309,6 +368,11 @@ impl log::Log for Both {
     }
 
     fn flush(&self) {}
+}
+
+/// How long after the log began it is now (ms), as its lines say it.
+pub(crate) fn log_ms() -> u64 {
+    u64::try_from(BEGAN.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// A line of the log: how long after it began, how serious, where from, and what.
@@ -383,7 +447,7 @@ impl LogFile {
         let whole = fs::read(&self.path).unwrap_or_default();
         let kept = cut(&whole, HEAD, TAIL);
         let written = crate::project::write_atomically(&self.path, |tmp| {
-            fs::write(tmp, &kept).map_err(|e| crate::project::file_error("the log", e))
+            fs::write(tmp, &kept).map_err(|e| crate::project::file_error(crate::message!("the log"), e))
         });
         // not written (the device full): begun again, rather than let grow past its most
         self.length = match written {
@@ -754,9 +818,8 @@ mod tombstone {
         })
     }
 
-    /// The files the crashed thread's frames were in, innermost first (see
-    /// [`super::crashed_frame_files`]).
-    pub(super) fn crashed_files(bytes: &[u8]) -> Vec<String> {
+    /// The crashed thread's frames, innermost first (see [`super::crashed_frames`]).
+    pub(super) fn crashed_frames(bytes: &[u8]) -> Vec<super::CrashedFrame> {
         let mut crashed = None;
         let mut threads = Vec::new();
         for (n, value) in Fields(bytes) {
@@ -767,7 +830,9 @@ mod tombstone {
             }
         }
         let thread = threads.into_iter().find(|t| Some(t.id) == crashed);
-        thread.map(|t| t.frames.into_iter().map(|f| f.file).collect()).unwrap_or_default()
+        thread
+            .map(|t| t.frames.into_iter().map(|f| super::CrashedFrame { file: f.file, function: f.function }).collect())
+            .unwrap_or_default()
     }
 
     /// The record `bytes` as text: none if it isn't one (no signal and no threads in it).
@@ -1206,21 +1271,34 @@ mod tests {
         assert!(!text.contains("#04"), "{text}");
     }
 
-    /// The files the crashed thread's frames were in, innermost first, from the record in binary
-    /// form (the crashed thread's, wherever it is among the others), from one cut short after its
-    /// threads, and from text (the first backtrace's, as the log tells it).
+    /// The crashed thread's frames (their files, and their functions where named), innermost
+    /// first, from the record in binary form (the crashed thread's, wherever it is among the
+    /// others), from one cut short after its threads, and from text (the first backtrace's, as the
+    /// log tells it).
     #[test]
-    fn a_native_crash_s_frames_are_told_by_the_files_they_were_in() {
-        let files = [
-            "/vendor/lib64/hw/vulkan.mt6761.so",
-            "/system/lib64/libvulkan.so",
-            "/data/app/~~a==/io.github.artcraftandroid.procraft-b==/base.apk",
+    fn a_native_crash_s_frames_are_told_by_their_files_and_functions() {
+        let frames = [
+            ("/vendor/lib64/hw/vulkan.mt6761.so", ""),
+            (
+                "/system/lib64/libvulkan.so",
+                "vulkan::driver::QueueSubmit(VkQueue_T*, unsigned int, VkSubmitInfo const*, VkFence_T*)",
+            ),
+            ("/data/app/~~a==/io.github.artcraftandroid.procraft-b==/base.apk", ""),
         ];
+        let want: Vec<CrashedFrame> = frames
+            .iter()
+            .map(|(file, function)| CrashedFrame { file: (*file).to_owned(), function: (*function).to_owned() })
+            .collect();
         let mut t = number(1, 31694);
         t.extend(bytes(2, b"procraft-render"));
-        for (i, file) in files.iter().enumerate() {
+        for (i, (file, function)) in frames.iter().enumerate() {
             let mut f = number(1, 0x6d2f8 + i as u64);
+            if !function.is_empty() {
+                f.extend(bytes(4, function.as_bytes()));
+                f.extend(number(5, 64));
+            }
             f.extend(bytes(6, file.as_bytes()));
+            f.extend(bytes(8, b"49c34caf"));
             t.extend(bytes(4, &f));
         }
         let mut entry = number(1, 31694);
@@ -1230,25 +1308,34 @@ mod tests {
         record.extend(bytes(16, &entry));
         record.extend(thread(31305, "Signal Catcher", 2));
         record.extend(bytes(17, &[0x7f; 64]));
-        assert_eq!(crashed_frame_files(&record), files);
-        assert_eq!(crashed_frame_files(&record[..record.len() - 20]), files);
+        assert_eq!(crashed_frames(&record), want);
+        assert_eq!(crashed_frames(&record[..record.len() - 20]), want);
         let text = trace_text(record);
-        assert_eq!(crashed_frame_files(text.as_bytes()), files);
+        assert_eq!(crashed_frames(text.as_bytes()), want);
         // text cut short inside a character
         let mut cut = format!("{text}\u{e9}").into_bytes();
         cut.pop();
-        assert_eq!(crashed_frame_files(&cut), files);
-        // a system's own text tombstone: its backtrace
+        assert_eq!(crashed_frames(&cut), want);
+        // a system's own text tombstone: its backtrace, a file in the app's package with its
+        // offset, a function with an operator in its name
         let tombstone = "pid: 1, tid: 2, name: procraft-render  >>> io.github.artcraftandroid.procraft <<<\n\
                          backtrace:\n      #00 pc 0000000000001234  /vendor/lib64/egl/libGLESv2_mtk.so (BuildId: 0a)\n      \
-                         #01 pc 0000000000005678  /system/lib64/libGLESv2.so (glDrawArrays+28)\n\nmemory near x0:\n";
+                         #01 pc 0000000000005678  /system/lib64/libGLESv2.so (glDrawArrays+28)\n      \
+                         #02 pc 0000000000009abc  /data/app/x/base.apk!libprocraft_core.so (offset 0x1000) \
+                         (std::ops::Add::operator+(int)+8) (BuildId: 0c)\n\nmemory near x0:\n";
+        let told: Vec<(String, String)> =
+            crashed_frames(tombstone.as_bytes()).into_iter().map(|f| (f.file, f.function)).collect();
         assert_eq!(
-            crashed_frame_files(tombstone.as_bytes()),
-            ["/vendor/lib64/egl/libGLESv2_mtk.so", "/system/lib64/libGLESv2.so"]
+            told,
+            [
+                ("/vendor/lib64/egl/libGLESv2_mtk.so".to_owned(), String::new()),
+                ("/system/lib64/libGLESv2.so".to_owned(), "glDrawArrays".to_owned()),
+                ("/data/app/x/base.apk!libprocraft_core.so".to_owned(), "std::ops::Add::operator+(int)".to_owned()),
+            ]
         );
         // no thread that crashed, or neither form
-        assert!(crashed_frame_files(&thread(4000, "main", 3)).is_empty());
-        assert!(crashed_frame_files(&[8, 1, 0xff]).is_empty());
+        assert!(crashed_frames(&thread(4000, "main", 3)).is_empty());
+        assert!(crashed_frames(&[8, 1, 0xff]).is_empty());
     }
 
     #[test]

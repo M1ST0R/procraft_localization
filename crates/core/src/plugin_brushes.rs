@@ -77,6 +77,10 @@ mod field {
     pub const TEXTURE: u16 = 5;
     pub const TEXTURE_SCALE: u16 = 4;
     pub const TEXTURE_MODE: u16 = 5;
+    /// The texture fixed to the canvas over the whole stroke, at this strength (f32), and turned
+    /// this far (f32 radians).
+    pub const TEXTURE_FIXED: u16 = 6;
+    pub const TEXTURE_TURN: u16 = 7;
     pub const SECOND: u16 = 6;
     pub const SECOND_COMBINE: u16 = 3;
     /// What its tips are (u8, the GPU's tip kinds; masks if it doesn't say).
@@ -93,6 +97,8 @@ mod field {
     /// What its strokes keep with their layer between strokes (u8, a layer store's kind: 1 the paint
     /// they lay and a height lighting it), with field 9.
     pub const STORE: u16 = 12;
+    /// How the opacity slider sets its strokes' opacity: the least and the most (two f32).
+    pub const OPACITY_RANGE: u16 = 13;
     /// A load: the brush's id and data, and whether the app holds its look already.
     pub const LOAD_ID: u16 = 1;
     pub const LOAD_DATA: u16 = 2;
@@ -150,6 +156,9 @@ const MOST_ASKED: usize = 4096;
 const MOST_READ: i64 = 1 << 20;
 /// Into its layer's store: its tip's grey goes over the height there, as opaque as word 20 says.
 const LAYS_HEIGHT: u32 = 65536;
+/// Laid behind the paint its layer held before the stroke: its colour at each pixel is that paint
+/// laid over its own (not with 16).
+const BEHIND: u32 = 131072;
 
 /// The most tips, and the largest side of one, and of a texture.
 const MOST_TIP_SIDE: u32 = 4096;
@@ -178,6 +187,10 @@ pub(crate) enum Build {
     Over,
     /// Each towards its opacity by its flow, never past it nor back.
     Towards,
+    /// Each pixel keeping the strongest stamp laid on it.
+    Strongest,
+    /// Each adding its opacity of what is left, squared.
+    Gradual,
 }
 
 /// A texture the dabs read where they land, as a grain: a square, one tile of it `scale` canvas
@@ -189,6 +202,10 @@ pub(crate) struct LookTexture {
     pub pixels: Vec<u8>,
     pub tile: f32,
     pub mode: u32,
+    /// Fixed to the canvas over the whole stroke, at this strength (not read by each dab).
+    pub fixed: Option<f32>,
+    /// How far it is turned (radians).
+    pub turn: f32,
 }
 
 /// How a brush an engine draws looks (see the module's notes).
@@ -210,6 +227,8 @@ pub(crate) struct BrushLook {
     pub erases: bool,
     pub texture: Option<LookTexture>,
     pub second: Option<SecondLook>,
+    /// The stroke's opacity at the opacity slider's least and most.
+    pub opacity: [f32; 2],
 }
 
 /// A brush look's second stroke: its tips, how they build up, and how its coverage combines with
@@ -241,8 +260,10 @@ pub(crate) fn read_look(bytes: &[u8], id: u64) -> Option<BrushLook> {
     let mut tips = Vec::new();
     let (mut build, mut blend, mut erases, mut texture, mut second) = (Build::Over, None, false, None, None);
     let (mut airbrush, mut smudges, mut from_image, mut under_start, mut store) = (None, false, false, 0, 0);
+    let mut opacity = [0.0, 1.0];
     for (f, value) in fields(bytes) {
         match f {
+            field::OPACITY_RANGE => opacity = read_range(value).unwrap_or(opacity),
             field::STORE => store = store_kind(value),
             field::SMUDGES => smudges = value.first() == Some(&1),
             field::FROM_IMAGE => from_image = value.first() == Some(&1),
@@ -270,7 +291,15 @@ pub(crate) fn read_look(bytes: &[u8], id: u64) -> Option<BrushLook> {
         erases,
         texture,
         second,
+        opacity,
     })
+}
+
+/// An opacity range: two f32 within 0..1, the least not past the most.
+fn read_range(value: &[u8]) -> Option<[f32; 2]> {
+    let least = f32_of(value)?;
+    let most = f32_of(value.get(4..)?)?;
+    ((0.0..=1.0).contains(&least) && (least..=1.0).contains(&most)).then_some([least, most])
 }
 
 /// A look's store's kind, as its field says: 0 for none, or for one there isn't.
@@ -290,7 +319,12 @@ fn layers(set: &TipSet) -> Vec<&[u8]> {
 }
 
 fn read_build(value: &[u8]) -> Build {
-    if value.first().is_some_and(|&b| b == 1) { Build::Towards } else { Build::Over }
+    match value.first() {
+        Some(1) => Build::Towards,
+        Some(2) => Build::Strongest,
+        Some(3) => Build::Gradual,
+        _ => Build::Over,
+    }
 }
 
 /// A tip: its width, height and pixels, `channels` bytes each (a grey, 255 painting; or RGBA).
@@ -324,7 +358,7 @@ fn read_second(bytes: &[u8], id: u64) -> Option<SecondLook> {
 }
 
 fn read_texture(bytes: &[u8], id: u64) -> Option<LookTexture> {
-    let (mut scale, mut mode) = (1.0, 1);
+    let (mut scale, mut mode, mut fixed, mut turn) = (1.0, 1, None, 0.0);
     // its picture's fields are a tip's
     let mut parts = Record::default();
     for (f, value) in fields(bytes) {
@@ -334,6 +368,8 @@ fn read_texture(bytes: &[u8], id: u64) -> Option<LookTexture> {
             }
             field::TEXTURE_SCALE => scale = f32_of(value)?,
             field::TEXTURE_MODE => mode = u32_of(value)?,
+            field::TEXTURE_FIXED => fixed = f32_of(value).map(|s| s.clamp(0.0, 1.0)),
+            field::TEXTURE_TURN => turn = f32_of(value).unwrap_or(0.0).rem_euclid(std::f32::consts::TAU),
             _ => {}
         }
     }
@@ -344,7 +380,7 @@ fn read_texture(bytes: &[u8], id: u64) -> Option<LookTexture> {
     // a square a power of two a side, as a grain is read from: one tile its longer side
     let side = w.max(h).next_power_of_two().clamp(16, MOST_TEXTURE_SIDE);
     let pixels = stretched(w, h, &pixels, side);
-    Some(LookTexture { id, side, pixels, tile: w.max(h) as f32 * scale, mode })
+    Some(LookTexture { id, side, pixels, tile: w.max(h) as f32 * scale, mode, fixed, turn })
 }
 
 /// The tips as a set for the GPU: each fitted into a square, all one side (a power of two, as small
@@ -441,9 +477,9 @@ fn stretched(w: u32, h: u32, pixels: &[u8], side: u32) -> Vec<u8> {
 /// A look as it is kept on the disk: as the GPU takes it (its tips fitted, its texture a square),
 /// so that a start only reads it. Fields: 1 its version, 2 its tips (a side, then each layer), 3
 /// how they build up, 4 its blend, 5 whether it erases, 6 its texture (a side, its pixels, its
-/// tile, its mode) and 7 its second (its tips, how they build up, how it combines); 8 to 12 as a
-/// look's own.
-const KEPT_LOOK_VERSION: u32 = 7;
+/// tile, its mode, its strength fixed to the canvas, its turn) and 7 its second (its tips, how they
+/// build up, how it combines); 8 to 13 as a look's own.
+const KEPT_LOOK_VERSION: u32 = 8;
 
 /// The largest square of colours under a stroke's start an engine may ask for.
 const MOST_UNDER_START: u32 = 512;
@@ -458,7 +494,12 @@ fn kept_tips(set: &TipSet) -> Vec<u8> {
 }
 
 fn kept_build(build: Build) -> u8 {
-    u8::from(build == Build::Towards)
+    match build {
+        Build::Over => 0,
+        Build::Towards => 1,
+        Build::Strongest => 2,
+        Build::Gradual => 3,
+    }
 }
 
 /// `look` as it is kept on the disk.
@@ -481,8 +522,15 @@ pub(crate) fn kept_look(look: &BrushLook) -> Vec<u8> {
         tex.field(1, &t.side.to_le_bytes())
             .field(2, &t.pixels)
             .field(3, &t.tile.to_le_bytes())
-            .field(4, &t.mode.to_le_bytes());
+            .field(4, &t.mode.to_le_bytes())
+            .field(6, &t.turn.to_le_bytes());
+        if let Some(strength) = t.fixed {
+            tex.field(5, &strength.to_le_bytes());
+        }
         r.field(6, &tex.bytes());
+    }
+    if look.opacity != [0.0, 1.0] {
+        r.field(13, &[look.opacity[0].to_le_bytes(), look.opacity[1].to_le_bytes()].concat());
     }
     if let Some(s) = &look.second {
         let mut second = Record::default();
@@ -524,9 +572,11 @@ pub(crate) fn look_kept_as(bytes: &[u8], id: u64) -> Option<BrushLook> {
     let (mut version, mut tips, mut build, mut blend, mut erases, mut texture, mut second) =
         (None, None, Build::Over, None, false, None, None);
     let (mut airbrush, mut smudges, mut from_image, mut under_start, mut store) = (None, false, false, 0, 0);
+    let mut opacity = [0.0, 1.0];
     for (f, value) in fields(bytes) {
         match f {
             1 => version = u32_of(value),
+            13 => opacity = read_range(value).unwrap_or(opacity),
             12 => store = store_kind(value),
             9 => smudges = value.first() == Some(&1),
             10 => from_image = value.first() == Some(&1),
@@ -537,13 +587,16 @@ pub(crate) fn look_kept_as(bytes: &[u8], id: u64) -> Option<BrushLook> {
             4 => blend = u32_of(value),
             5 => erases = value.first().is_some_and(|&b| b != 0),
             6 => {
-                let (mut side, mut pixels, mut tile, mut mode) = (None, None, None, None);
+                let (mut side, mut pixels, mut tile, mut mode, mut fixed, mut turn) =
+                    (None, None, None, None, None, 0.0);
                 for (f, value) in fields(value) {
                     match f {
                         1 => side = u32_of(value),
                         2 => pixels = Some(value.to_vec()),
                         3 => tile = f32_of(value),
                         4 => mode = u32_of(value),
+                        5 => fixed = f32_of(value),
+                        6 => turn = f32_of(value).unwrap_or(0.0),
                         _ => {}
                     }
                 }
@@ -553,7 +606,8 @@ pub(crate) fn look_kept_as(bytes: &[u8], id: u64) -> Option<BrushLook> {
                 if !square {
                     return None;
                 }
-                texture = Some(LookTexture { id: id ^ 0x7e47_0001, side, pixels, tile: tile?, mode: mode? });
+                texture =
+                    Some(LookTexture { id: id ^ 0x7e47_0001, side, pixels, tile: tile?, mode: mode?, fixed, turn });
             }
             7 => {
                 let (mut tips, mut build, mut combine) = (None, Build::Towards, None);
@@ -584,6 +638,7 @@ pub(crate) fn look_kept_as(bytes: &[u8], id: u64) -> Option<BrushLook> {
         erases,
         texture,
         second,
+        opacity,
     })
 }
 
@@ -1293,7 +1348,7 @@ fn stamp_of(dab: &[u8; DAB_BYTES], colour: [f32; 3], tips: usize, build: Build, 
     let center = Vec2::new(x, y);
     let mut s = Stamp::round(center, (diameter * 0.5).min(16_384.0), 1.0);
     (s.alpha, s.transfer) = match build {
-        Build::Over => (opacity * flow, 1.0),
+        Build::Over | Build::Strongest | Build::Gradual => (opacity * flow, 1.0),
         Build::Towards => (flow, opacity),
     };
     s.angle = if angle.is_finite() { angle } else { 0.0 };
@@ -1335,6 +1390,7 @@ fn stamp_of(dab: &[u8; DAB_BYTES], colour: [f32; 3], tips: usize, build: Build, 
             },
         });
     }
+    s.behind = flags & BEHIND != 0 && flags & MOVES_PAINT == 0;
     // made sharp, if it says (a threshold of 0 says not)
     s.threshold =
         if threshold.is_finite() && threshold > 0.0 { [threshold.min(1.0), unit(softness, 0.0)] } else { [0.0; 2] };
@@ -1469,10 +1525,14 @@ fn look_styles(
         style.rendering = match build {
             Build::Over => Rendering::BuildUp,
             Build::Towards => Rendering::Capped,
+            Build::Strongest => Rendering::Strongest,
+            Build::Gradual => Rendering::Gradual,
         };
         style
     };
-    let mut style = paint(look.build, starting.opacity);
+    // the opacity slider within the look's range
+    let [least, most] = look.opacity;
+    let mut style = paint(look.build, least + (most - least) * starting.opacity);
     if tool == StrokeTool::Smudge && look.smudges {
         // what each stamp picks up behind it, laid as it says: nothing kept, nothing blurred; from
         // the image as shown if it says
@@ -1495,10 +1555,16 @@ fn look_styles(
     style.full_shape?;
     if let Some(t) = &look.texture {
         canvas.use_full_grain(gpu, &mut style, t.id, t.side, &t.pixels);
-        style.grain_mode = procraft_engine::brush::GrainMode::Moving;
+        // read by each dab where it lands, as deep as each says; or fixed to the canvas over the
+        // whole stroke, as deep as the look says
+        style.grain_mode = match t.fixed {
+            Some(_) => procraft_engine::brush::GrainMode::Texturized,
+            None => procraft_engine::brush::GrainMode::Moving,
+        };
         style.grain_scale = t.tile.max(1.0);
-        style.grain_depth = 1.0;
+        style.grain_depth = t.fixed.unwrap_or(1.0);
         style.grain_blend = t.mode;
+        style.grain_rotation = t.turn;
     }
     if let (Some(s), Some(look)) = (second.as_mut(), look.second.as_ref()) {
         canvas.use_tip_set(gpu, &mut s.style, look.tips.id, look.tips.side, &layers(&look.tips), TipKind::Mask);
@@ -1710,7 +1776,7 @@ impl CanvasSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::time::Duration;
 
@@ -1842,6 +1908,8 @@ mod tests {
         assert_eq!(plugins.install(packed), None);
         let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
         assert!(plugins.set_on(id.clone(), true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&plugins);
         s.use_plugins(Arc::clone(&plugins));
         // read off the interface's thread, the engine making its brushes there too, then added
         let read = crate::read_brushes(square_preset(), Some("Squares.kpp".to_owned())).unwrap();
@@ -1892,9 +1960,17 @@ mod tests {
         let shape = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
         assert!(alpha(&shape, 20, 60) > 240 && alpha(&shape, 60, 60) > 240, "squares along the shape");
         assert_eq!(alpha(&shape, 40, 60), 0, "spaced as the engine spaces them");
-        // its preview drawn by the engine: squares too, not the preset's picture
         let preview = s.brush_preview(set, 0, 400, 120).expect("a preview");
         assert!(preview.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        let missed = s.shared.lock().drawn_previews.missed;
+        assert_eq!(s.brush_preview(set, 0, 400, 120).unwrap().rgba, preview.rgba);
+        assert_eq!(s.shared.lock().drawn_previews.missed, missed);
+
+        let marker = [136, 21, 44, 255].repeat(16 * 16);
+        s.shared.lock().library[set as usize].brushes[0].thumbnail =
+            Some(crate::project::rgba_png(16, 16, &marker).into());
+        assert_eq!(s.brush_preview(set, 0, 16, 16).unwrap().rgba, marker);
+        assert_eq!(s.shared.lock().drawn_previews.missed, missed);
         // an eraser's preview shows what it takes away
         let read = crate::read_brushes(
             preset_of(r#"<param name="EraserMode"><![CDATA[true]]></param>"#),
@@ -1914,6 +1990,8 @@ mod tests {
         // its studio, the plugin's own: the tip made 40 across on its first page
         let studio = s.brush_studio_action().expect("its plugin's studio");
         assert!(plugins.run_action(studio, Arc::clone(&s)));
+        // (a version 2 plugin takes its action in turn, on its own thread)
+        crate::plugin_migrate_tests::settled(&plugins);
         let panel = plugins.panel().expect("the studio's panel");
         assert_eq!(panel.title, "Squares");
         let row = panel
@@ -1922,6 +2000,7 @@ mod tests {
             .position(|r| matches!(r, crate::PanelRow::Slider { label, .. } if label == "Diameter"))
             .unwrap();
         assert!(plugins.panel_touched(row as u32, 40.0, Arc::clone(&s)));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(s.take_brushes_changed(), "the brush changed");
         assert!(!s.take_brushes_changed());
         s.wait_for_look();
@@ -2038,6 +2117,326 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Discord (Krita brushes on, the eraser lagging with the stabiliser on): a pen's straight
+    /// stroke given a frame at a time (4 samples a frame at 240 a second), each frame drawn, with
+    /// the app's own brush and with a Krita brush, each as the brush, as the eraser and by the pen's
+    /// eraser end, at no stabilisation and the most: how long each frame takes, and how far behind
+    /// the pen the stroke shows (the composite read along its line). A Krita brush's stroke, as
+    /// brush or eraser, shows on to the pen as the app's own does: it showed only what the
+    /// stabiliser had settled, the length of stroke it averages behind the pen.
+    #[test]
+    fn a_krita_eraser_keeps_up_with_its_brush_under_the_stabiliser() {
+        use std::time::Instant;
+        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let (w, h) = (1200_u32, 400_u32);
+        let s = crate::CanvasSession::new(w, h);
+        {
+            let mut st = s.shared.lock();
+            st.window_size = (w, h);
+            st.view = Some(procraft_engine::view::View::fit((w, h), (w, h)));
+            st.gpu = Some(gpu.clone());
+            st.ensure_canvas();
+        }
+        // the app's own brush in use, found again once the Krita set has come in before it
+        let own = s.current_brush().name;
+        let dir = std::env::temp_dir().join(format!("procraft-krita-eraser-{}", std::process::id()));
+        let (plugins, ..) = krita_on(&dir);
+        s.use_plugins(Arc::clone(&plugins));
+        let round = r#"<Brush type="auto_brush" spacing="0.05" useAutoSpacing="0" angle="0" density="1" randomness="0"><MaskGenerator type="circle" id="default" diameter="40" ratio="1" hfade="0.5" vfade="0.5" spikes="2" antialiasEdges="1"/></Brush>"#;
+        let brush = preset_png(&format!(
+            r#"<Preset name="Round" paintopid="paintbrush"><param name="brush_definition" type="string"><![CDATA[{round}]]></param></Preset>"#
+        ));
+        let read = crate::read_brushes(brush, Some("Round.kpp".to_owned())).unwrap();
+        s.make_engine_brushes(Arc::clone(&read), None);
+        let set = s.add_brushes_read(read, 0).unwrap();
+        let own = {
+            let st = s.shared.lock();
+            st.library
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != set as usize)
+                .find_map(|(i, e)| e.brushes.iter().position(|b| b.name == own).map(|at| (i as u32, at as u32)))
+                .unwrap()
+        };
+        // a blue layer to erase, a clear one above to paint black on, over the white paper
+        let filled = s.add_layer();
+        s.set_color(0.1, 0.2, 0.8);
+        assert!(s.fill_layer(filled));
+        let top = s.add_layer();
+        s.set_color(0.0, 0.0, 0.0);
+        let at = |i: usize| crate::PenSample {
+            x: 60.0 + 4.0 * i as f32,
+            y: 200.0,
+            pressure: 0.8,
+            tilt: 0.0,
+            orientation: 0.0,
+            time_ms: 1000.0 + i as f64 * 1000.0 / 240.0,
+            roll: 0.0,
+        };
+        // (as a frame draws it: what runs ahead of the stroke, then the canvas)
+        let render = |s: &crate::CanvasSession| {
+            let mut st = s.shared.lock();
+            let st = &mut *st;
+            st.draw_ahead();
+            st.canvas.as_mut().unwrap().render(&gpu, &mut st.doc, None);
+            drop(gpu.device.poll(procraft_gpu::wgpu::PollType::wait_indefinitely()));
+        };
+        // the composite's row along the stroke
+        let row = |s: &crate::CanvasSession| {
+            let st = s.shared.lock();
+            let px = st.canvas.as_ref().unwrap().read_composite(&gpu).unwrap();
+            px[(200 * w as usize) * 4..(201 * w as usize) * 4].to_vec()
+        };
+        render(&s);
+        let before = row(&s);
+        // how far right the stroke shows along its row
+        let reach = |now: &[u8]| {
+            (0..w as usize).rev().find(|x| (0..3).any(|c| now[x * 4 + c].abs_diff(before[x * 4 + c]) > 40)).unwrap_or(0)
+                as f32
+        };
+        // each frame's time (ms) and how far behind the pen the stroke shows (a pen's eraser end
+        // erases whatever the tool)
+        let stroke = |what: &str,
+                      krita: bool,
+                      tool: crate::ToolKind,
+                      pointer: crate::PointerKind,
+                      stabilization: f32| {
+            let erasing = tool == crate::ToolKind::Erase || pointer == crate::PointerKind::StylusEraser;
+            let (brush_set, brush_index) = if krita { (set, 0) } else { own };
+            for t in [crate::ToolKind::Erase, crate::ToolKind::Paint] {
+                s.set_tool(t);
+                assert!(s.select_brush(brush_set, brush_index));
+            }
+            s.wait_for_look();
+            s.set_tool(tool);
+            assert!(s.select_layer(if erasing { filled } else { top }));
+            s.set_input_settings(stabilization, 0.0, 0.0, 0.0, true, Vec::new());
+            s.stroke_begin(pointer, vec![at(0)]);
+            render(&s);
+            let mut times = Vec::new();
+            let mut behind = Vec::new();
+            for f in 0..60 {
+                let t = Instant::now();
+                s.stroke_add((f * 4 + 1..=f * 4 + 4).map(at).collect());
+                render(&s);
+                times.push(t.elapsed().as_secs_f64() * 1e3);
+                if f >= 20 {
+                    behind.push(at(f * 4 + 4).x - reach(&row(&s)));
+                }
+            }
+            s.stroke_end(vec![]);
+            render(&s);
+            let ended = at(240).x - reach(&row(&s));
+            assert!(s.undo().is_some());
+            render(&s);
+            times.sort_by(f64::total_cmp);
+            behind.sort_by(f32::total_cmp);
+            let median = times[times.len() / 2];
+            let lag = behind[behind.len() / 2];
+            eprintln!(
+                "{what} at stabilisation {stabilization}: frames {median:.2} ms median, {:.2} worst; the stroke shows {lag:.0} \
+                 px behind the pen (at most {:.0}), {ended:.0} once lifted",
+                times[times.len() - 1],
+                behind[behind.len() - 1]
+            );
+            (median, lag)
+        };
+        let (pen, end) = (crate::PointerKind::Stylus, crate::PointerKind::StylusEraser);
+        let (paint, erase) = (crate::ToolKind::Paint, crate::ToolKind::Erase);
+        for stabilization in [0.0, 1.0] {
+            // (each warmed once)
+            stroke("warming", true, paint, pen, stabilization);
+            stroke("warming", true, erase, pen, stabilization);
+            let (_, own_lag) = stroke("the app's brush", false, paint, pen, stabilization);
+            let (_, own_erase_lag) = stroke("the app's brush as the eraser", false, erase, pen, stabilization);
+            let (paint_ms, paint_lag) = stroke("a Krita brush", true, paint, pen, stabilization);
+            let erasers = [
+                stroke("a Krita brush as the eraser", true, erase, pen, stabilization),
+                stroke("a Krita brush by the eraser end", true, paint, end, stabilization),
+            ];
+            // (the Krita brush's stroke shows on to the pen as the app's own does, give or take a
+            // dab of its 40 pixels)
+            let own = own_lag.max(own_erase_lag);
+            assert!(
+                paint_lag <= own + 40.0,
+                "stabilisation {stabilization}: the Krita brush {paint_lag} px behind, the app's {own}"
+            );
+            for (erase_ms, erase_lag) in erasers {
+                assert!(
+                    erase_ms <= paint_ms * 2.0 + 2.0,
+                    "stabilisation {stabilization}: the eraser's frames {erase_ms:.2} ms, the brush's {paint_ms:.2} ms"
+                );
+                assert!(
+                    erase_lag <= paint_lag + 12.0 && erase_lag <= own + 40.0,
+                    "stabilisation {stabilization}: the eraser shows {erase_lag} px behind, the brush {paint_lag}, the \
+                     app's {own}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The brush engine plugin for brushes shared as QR code pictures, as the app comes with it: a
+    /// picture of a Double brush's code comes in drawn by the plugin, its body in the brush's own
+    /// colour (white) over an outline in the current one (black), where the app's own reading of it
+    /// paints one plain colour.
+    #[test]
+    fn a_qr_code_brush_draws_through_the_bundled_plugin() {
+        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let s = crate::CanvasSession::new(200, 120);
+        {
+            let mut st = s.shared.lock();
+            st.window_size = (200, 120);
+            st.view = Some(procraft_engine::view::View::fit((200, 120), (200, 120)));
+            st.gpu = Some(gpu);
+            st.ensure_canvas();
+        }
+        let dir = std::env::temp_dir().join(format!("procraft-qr-brushes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
+        let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "ibis-brushes").unwrap().1;
+        assert_eq!(plugins.install(packed.to_vec()), None);
+        let id = plugins.plugins().into_iter().find(|p| p.name == "ibisPaint brushes").unwrap().id;
+        assert!(plugins.set_on(id, true));
+        crate::plugin_migrate_tests::settled(&plugins);
+        s.use_plugins(Arc::clone(&plugins));
+        // a Double brush users shared ("Tears", 11.2.0): its body white
+        let code = procraft_engine::base64::decode("SVBCWgABrnhjZGBiYmBgVGBgYgDRliDs8ICBwfEDA4P9di5bEHZgYGAAYRCwC6l6aN/AwLBCQUAWRIMAjIYBdD42sN/qoYe9OJctLj12M2fOAlICSx8qSe5Vr7c7kP5L09R+30+wmD+D48qH0az8qkeSP94u8WTgurDwwu6LEy9sv9gN0vv///9su1a5HbY+Z846LMBqPaYZaMBuStVDZP7///9uAAA=").unwrap();
+        let q = qrcode::QrCode::with_error_correction_level(&code, qrcode::EcLevel::M).unwrap();
+        let (scale, margin) = (4, 16);
+        let side = q.width() * scale + 2 * margin;
+        let mut grey = vec![255_u8; side * side];
+        for y in 0..q.width() * scale {
+            for x in 0..q.width() * scale {
+                if q[(x / scale, y / scale)] == qrcode::Color::Dark {
+                    grey[(margin + y) * side + margin + x] = 0;
+                }
+            }
+        }
+        let png = crate::brush_files::sized_gray_png(side as u32, side as u32, &grey);
+        let read = crate::read_brushes(png, Some("tears.png".to_owned())).unwrap();
+        let set = s.add_brushes_read(read, 0).unwrap();
+        assert!(s.select_brush(set, 0));
+        s.wait_for_look();
+        let layer = s.add_layer();
+        s.set_color(0.0, 0.0, 0.0);
+        let at = |x: f32| crate::PenSample {
+            x,
+            y: 60.0,
+            pressure: 1.0,
+            tilt: 0.0,
+            orientation: 0.0,
+            time_ms: f64::from(x) * 2.0,
+            roll: 0.0,
+        };
+        s.stroke_begin(crate::PointerKind::Stylus, vec![at(20.0)]);
+        s.stroke_add((21..=180).map(|x| at(x as f32)).collect());
+        s.stroke_end(vec![]);
+        let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let pixel = |x: usize, y: usize| &px[(y * 200 + x) * 4..(y * 200 + x) * 4 + 4];
+        // down the middle of the stroke: black outline, then the white body, then black again
+        let column: Vec<&[u8]> = (0..120).map(|y| pixel(100, y)).filter(|p| p[3] > 200).collect();
+        assert!(column.len() > 4, "the stroke laid ink: {} pixels", column.len());
+        let (first, middle) = (column[0], pixel(100, 60));
+        assert!(first[0] < 60, "its edge the current colour: {first:?}");
+        assert!(middle[0] > 200 && middle[3] > 200, "its body the brush's own white: {middle:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Double brush a tester shared as a picture of its code ("for design"), brought in as the app
+    /// brings a picture in and drawn through the bundled plugin, with the colour black and a salmon
+    /// second colour (#C67766), then with the salmon as the colour: its body is the brush's own pale
+    /// pink (#FFF6F6) both times, as the app it came from draws it, and its outline the colour. The
+    /// second colour plays no part. A stroke across the first then lays its outline behind the
+    /// first's body.
+    #[test]
+    fn a_double_qr_code_brush_s_body_is_its_own_colour_whatever_the_colours() {
+        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let s = crate::CanvasSession::new(200, 120);
+        {
+            let mut st = s.shared.lock();
+            st.window_size = (200, 120);
+            st.view = Some(procraft_engine::view::View::fit((200, 120), (200, 120)));
+            st.gpu = Some(gpu);
+            st.ensure_canvas();
+        }
+        let dir = std::env::temp_dir().join(format!("procraft-qr-body-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
+        let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "ibis-brushes").unwrap().1;
+        assert_eq!(plugins.install(packed.to_vec()), None);
+        let id = plugins.plugins().into_iter().find(|p| p.name == "ibisPaint brushes").unwrap().id;
+        assert!(plugins.set_on(id, true));
+        crate::plugin_migrate_tests::settled(&plugins);
+        s.use_plugins(Arc::clone(&plugins));
+        let picture = include_bytes!("../../../plugins/ibis-brushes/src/fixtures/for-design.png");
+        let read = crate::read_brushes(picture.to_vec(), Some("for_design.png".to_owned())).unwrap();
+        let set = s.add_brushes_read(read, 0).unwrap();
+        assert!(s.select_brush(set, 0));
+        s.wait_for_look();
+        let layer = s.add_layer();
+        let salmon = [198_u8, 119, 102];
+        let [r, g, b] = salmon.map(|v| f32::from(v) / 255.0);
+        s.set_secondary_color(r, g, b);
+        for (y, colour) in [(40_usize, [0_u8; 3]), (85, salmon)] {
+            let [r, g, b] = colour.map(|v| f32::from(v) / 255.0);
+            s.set_color(r, g, b);
+            let at = |x: f32| crate::PenSample {
+                x,
+                y: y as f32,
+                pressure: 1.0,
+                tilt: 0.0,
+                orientation: 0.0,
+                time_ms: f64::from(x) * 2.0,
+                roll: 0.0,
+            };
+            s.stroke_begin(crate::PointerKind::Stylus, vec![at(20.0)]);
+            s.stroke_add((21..=180).map(|x| at(x as f32)).collect());
+            s.stroke_end(vec![]);
+            let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+            let pixel =
+                |x: usize, y: usize| -> [u8; 4] { px[(y * 200 + x) * 4..(y * 200 + x) * 4 + 4].try_into().unwrap() };
+            let near = |p: [u8; 4], c: [u8; 3]| p[3] >= 252 && (0..3).all(|k| p[k].abs_diff(c[k]) <= 3);
+            // down the middle of the stroke: the outline in the colour, the body, the outline again
+            let column: Vec<(usize, [u8; 4])> =
+                (y - 20..y + 20).map(|yy| (yy, pixel(100, yy))).filter(|(_, p)| p[3] >= 252).collect();
+            assert!(column.len() > 8, "the stroke laid ink: {column:?}");
+            let (top, bottom) = (column[0].1, column[column.len() - 1].1);
+            assert!(near(top, colour) && near(bottom, colour), "its edges the colour {colour:?}: {top:?} {bottom:?}");
+            let middle = pixel(100, y);
+            assert!(near(middle, [255, 246, 246]), "its body the brush's own #FFF6F6 with {colour:?}: {middle:?}");
+            assert!(!near(middle, salmon), "not the second colour");
+        }
+        // a black stroke up across both: its outline goes behind the first stroke's body (that stays
+        // pale pink where the outline crosses it), as the plugin lays it since 1.0.5
+        s.set_color(0.0, 0.0, 0.0);
+        let up = |y: f32| crate::PenSample {
+            x: 100.0,
+            y,
+            pressure: 1.0,
+            tilt: 0.0,
+            orientation: 0.0,
+            time_ms: f64::from(110.0 - y) * 2.0,
+            roll: 0.0,
+        };
+        s.stroke_begin(crate::PointerKind::Stylus, vec![up(110.0)]);
+        s.stroke_add((2..110).rev().map(|y| up(y as f32)).collect());
+        s.stroke_end(vec![]);
+        let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let pixel =
+            |x: usize, y: usize| -> [u8; 4] { px[(y * 200 + x) * 4..(y * 200 + x) * 4 + 4].try_into().unwrap() };
+        let near = |p: [u8; 4], c: [u8; 3]| p[3] >= 252 && (0..3).all(|k| p[k].abs_diff(c[k]) <= 3);
+        // its outline, where it runs over the clear layer between the two strokes
+        let outline: Vec<usize> = (80..120).filter(|&x| near(pixel(x, 62), [0; 3])).collect();
+        assert!(outline.iter().any(|&x| x < 100) && outline.iter().any(|&x| x > 100), "its outline: {outline:?}");
+        for x in outline {
+            let p = pixel(x, 40);
+            assert!(near(p, [255, 246, 246]), "the first stroke's body at ({x}, 40) stays under its outline: {p:?}");
+        }
+        assert!(near(pixel(100, 40), [255, 246, 246]), "its own body over it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A Krita colour smudge brush moves the paint it goes over: dragged from red into the clear, it
     /// lays the red where there was nothing, whatever the colour; within a selection, only inside it.
     #[test]
@@ -2058,6 +2457,8 @@ mod tests {
         assert_eq!(plugins.install(packed.to_vec()), None);
         let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
         assert!(plugins.set_on(id, true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&plugins);
         s.use_plugins(Arc::clone(&plugins));
         let xml = r#"<Preset name="Smear" paintopid="colorsmudge"><param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1" BrushVersion="2"><MaskGenerator type="circle" id="default" diameter="20" ratio="1" hfade="1" vfade="1"/></Brush>]]></param><param name="PressureSize"><![CDATA[false]]></param><param name="PressureSmudgeRate"><![CDATA[false]]></param><param name="SmudgeRateValue"><![CDATA[1]]></param><param name="SmudgeRateMode"><![CDATA[0]]></param></Preset>"#;
         let chunk = |kind: &[u8], data: &[u8]| {
@@ -2139,6 +2540,8 @@ mod tests {
         assert_eq!(plugins.install(packed), None);
         let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
         assert!(plugins.set_on(id.clone(), true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&plugins);
         s.use_plugins(Arc::clone(&plugins));
         let brush = |smudge: f32| {
             format!(
@@ -2310,6 +2713,8 @@ mod tests {
         assert_eq!(plugins.install(packed.to_vec()), None);
         let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
         assert!(plugins.set_on(id, true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&plugins);
         s.use_plugins(Arc::clone(&plugins));
         // a tip 32 pixels a side, a disc (a picture, as it is see-through), its grey in bands 8 rows
         // each, light and dark
@@ -2394,6 +2799,8 @@ mod tests {
         assert_eq!(plugins.install(packed.to_vec()), None);
         let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
         assert!(plugins.set_on(id, true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&plugins);
         s.use_plugins(Arc::clone(&plugins));
         let xml = r#"<Preset name="Soak" paintopid="hairybrush"><param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1" BrushVersion="2"><MaskGenerator type="circle" id="default" diameter="6" ratio="1" hfade="1" vfade="1"/></Brush>]]></param><param name="HairyBristle/scale"><![CDATA[1]]></param><param name="HairyBristle/random"><![CDATA[0]]></param><param name="HairyBristle/isConnected"><![CDATA[true]]></param><param name="HairyInk/enabled"><![CDATA[true]]></param><param name="HairyInk/soak"><![CDATA[true]]></param><param name="HairyInk/useOpacity"><![CDATA[false]]></param></Preset>"#;
         let chunk = |kind: &[u8], data: &[u8]| {
@@ -2458,6 +2865,8 @@ mod tests {
         assert_eq!(plugins.install(packed.to_vec()), None);
         let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
         assert!(plugins.set_on(id, true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&plugins);
         s.use_plugins(Arc::clone(&plugins));
         // a dab every 50 ms
         let airbrush = r#"<param name="PaintOpSettings/isAirbrushing" type="string"><![CDATA[true]]></param><param name="PaintOpSettings/rate" type="string"><![CDATA[20]]></param>"#;
@@ -2497,6 +2906,8 @@ mod tests {
         assert_eq!(plugins.install(packed.to_vec()), None);
         let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
         assert!(plugins.set_on(id.clone(), true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&plugins);
         let hooks = plugins.hooks();
         let mut brushes = Vec::new();
         join_made(&mut brushes, make_brushes(&hooks, "Squares.kpp", &square_preset()));
@@ -2510,6 +2921,8 @@ mod tests {
         // the next start: what is kept there (a look of a 3 x 5 tip put in its place) is taken
         let next = store();
         assert!(next.set_on(id.clone(), true), "on again, as the app turns it on at a start");
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&next);
         let hooks = next.hooks();
         let mut other = Record::default();
         other.field(field::TIP, &tip(3, 5));
@@ -2556,6 +2969,8 @@ mod tests {
         assert_eq!(plugins.install(packed.to_vec()), None);
         let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
         assert!(plugins.set_on(id.clone(), true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&plugins);
         let hooks = plugins.hooks();
         let bytes = std::fs::read(&path).unwrap();
         let t = Instant::now();
@@ -2601,6 +3016,8 @@ mod tests {
         // the next start: each look from the disk, the engine reading each brush only to draw it
         let next = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
         assert!(next.set_on(id, true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&next);
         let hooks = next.hooks();
         let t = Instant::now();
         let (mut begun, mut looking) = (0, std::time::Duration::ZERO);
@@ -2768,6 +3185,8 @@ mod tests {
         let alpha = |rgba: &[u8], x: f32, y: f32| rgba[(y.round() as usize * 200 + x.round() as usize) * 4 + 3];
         for engine in [true, false] {
             assert!(plugins.set_on(id.clone(), engine));
+            // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+            crate::plugin_migrate_tests::settled(&plugins);
             for degrees in [0.0_f32, 30.0, 90.0, 270.0] {
                 let rgba = dab_at(degrees, engine);
                 // the dab's size against the tip's: its farthest corner (19, -15) from its middle
@@ -2864,6 +3283,7 @@ mod tests {
             name: "Pens".to_owned(),
             brushes: vec![named("N"), named("Other")],
             file: Some(("Pens.pens".to_owned(), BrushFileBytes::Memory(bytes.into()))),
+            note: None,
         }
     }
 
@@ -3033,7 +3453,9 @@ mod tests {
         }
         let made_in = t.elapsed();
         println!("the look made in {made_in:.2?}: {asks} asks meanwhile, the longest {longest:.2?}");
-        assert!(made_in > Duration::from_millis(300), "slow enough to tell: {made_in:?}");
+        // slow enough to tell an ask that waited from one that didn't, on either engine (compiled,
+        // the same loop is many times quicker than interpreted)
+        assert!(made_in > longest * 4, "slow enough to tell: {made_in:?} against asks of {longest:?}");
         assert!(longest < Duration::from_millis(50), "{longest:?}");
         assert!(hooks.look_kept(PENS_KEY, id).is_some());
         // a preview's ask waits for the one being made
@@ -3099,7 +3521,9 @@ mod tests {
         let made_in = chosen.elapsed();
         println!("the look made in {made_in:.2?}; the interface's longest wait meanwhile {longest:.2?}");
         assert!(!made_yet, "the stroke began before the look was made");
-        assert!(made_in > Duration::from_millis(500), "slow enough to tell: {made_in:?}");
+        // slow enough to tell a stroke that waited for the look from one that didn't, on either
+        // engine (compiled, the look is made several times quicker)
+        assert!(made_in > longest * 4, "slow enough to tell: {made_in:?} against waits of {longest:?}");
         assert!(longest < Duration::from_millis(250), "{longest:?}");
         assert!(hooks.look_kept(&key, id).is_some(), "made");
         let _ = std::fs::remove_dir_all(&dir);
@@ -3207,7 +3631,15 @@ mod tests {
         assert_eq!(plugins.install(packed), None);
         let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
         assert!(plugins.set_on(id, true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&plugins);
         let hooks = plugins.hooks();
+        // (a version 2 plugin: its engine is there once its start opened the door)
+        let started = std::time::Instant::now();
+        while hooks.engines_reading(Some("bundle")).is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(60), "its brush engine door never opened");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let (plugin, _, index, key) = hooks.engines_reading(Some("bundle")).into_iter().next().unwrap();
         (plugins, hooks, plugin, index, key)
     }
@@ -3344,3 +3776,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "plugins/brush_engine_tests.rs"]
+mod brush_engine_tests;

@@ -22,7 +22,10 @@ import io.github.artcraftandroid.procraft.canvas.PenKeyAction
 import io.github.artcraftandroid.procraft.canvas.PenDoubleTaps
 import io.github.artcraftandroid.procraft.canvas.keyPress
 import io.github.artcraftandroid.procraft.canvas.KeysTold
-import io.github.artcraftandroid.procraft.canvas.maybePenKeys
+import io.github.artcraftandroid.procraft.canvas.PEN_NEAR_MS
+import io.github.artcraftandroid.procraft.canvas.deviceFacts
+import io.github.artcraftandroid.procraft.canvas.keyFacts
+import io.github.artcraftandroid.procraft.canvas.keyToTell
 import io.github.artcraftandroid.procraft.canvas.penKeyButton
 import io.github.artcraftandroid.procraft.canvas.pointerKindOf
 import kotlinx.coroutines.launch
@@ -53,6 +56,30 @@ class MainActivity : ComponentActivity() {
         runCatching { brushFilePicker.launch(arrayOf("*/*")) }.onFailure { AppLog.e("ProCraft", "opening the brush file picker", it) }
     }
 
+    // a folder a plugin asked for (files.pick_folder): the system's folder picker, its answer back to the model
+    private val pluginFolderPicker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()) { tree ->
+        vm.pluginFolderPicked(tree)
+    }
+    private val pluginFolderOpener: () -> Boolean = {
+        runCatching { pluginFolderPicker.launch(null) }.onFailure { AppLog.e("ProCraft", "opening the folder picker for a plugin", it) }.isSuccess
+    }
+
+    // a file a plugin asked for (files.pick): the system's document picker for the types it takes, its answer back to the model
+    private val pluginFilePicker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+        vm.pluginFiles.picked(uri)
+    }
+    private val pluginFileOpener: (Array<String>) -> Boolean = { types ->
+        runCatching { pluginFilePicker.launch(types) }.onFailure { AppLog.e("ProCraft", "opening the file picker for a plugin", it) }.isSuccess
+    }
+
+    /** This start went on to the phone interface: nothing of the full one's was made, nor is let go. */
+    private var handedOn = false
+
+    // Prefs' Pocket / Full: to the phone interface, the artwork that was open (saved and closed) opened there
+    private val phoneSwitcher: (String?) -> Unit = { dir ->
+        InterfaceSwitch.switch(this, io.github.artcraftandroid.procraft.core.InterfaceChoice.PHONE, dir)
+    }
+
     // Project canvas: the presentation on a second display, and the displays coming and going
     private var projection: ProjectionPresentation? = null
     private val displays by lazy { getSystemService(DisplayManager::class.java) }
@@ -63,11 +90,24 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // the phone interface chosen (Prefs' Pocket / Full): it shows instead, handed what this was
+        // started with, before anything of the full interface's is made
+        if (InterfaceSwitch.chosen(this) == io.github.artcraftandroid.procraft.core.InterfaceChoice.PHONE) {
+            super.onCreate(savedInstanceState)
+            handedOn = true
+            startActivity(InterfaceSwitch.intentFor(this, io.github.artcraftandroid.procraft.core.InterfaceChoice.PHONE, intent, null))
+            finish()
+            return
+        }
         enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
         super.onCreate(savedInstanceState)
+        io.github.artcraftandroid.procraft.ui.LanguagePacks.load(this)
+        updateLanguage(resources.configuration)
         // the log's file first, so that what follows is in it
         AppLog.start(this)
-        io.github.artcraftandroid.procraft.ui.LanguagePacks.load(this)
+        // what Share and the exports left in the cache a day ago and more goes (#543)
+        val exports = java.io.File(cacheDir, "exports")
+        Thread({ io.github.artcraftandroid.procraft.canvas.pruneExports(exports, System.currentTimeMillis()) }, "exports prune").start()
         // which graphics backend the app is trying, kept before the model (made at its first use
         // below) makes the GPU device: a driver that crashes the app then sends the next start to
         // the next backend (one that drew is trusted until the app or the system is updated); and
@@ -82,8 +122,12 @@ class MainActivity : ComponentActivity() {
         // a colour dragged down from the top bar puts back the bars the drag showed
         vm.hideSystemBars = barsHider
         vm.pickBrushFile = brushPickerOpener
+        vm.openPluginFolderPicker = pluginFolderOpener
+        vm.pluginFiles.opener = pluginFileOpener
+        vm.switchToPhone = phoneSwitcher
         // made here, not inside the flow's read-only snapshot, where its setup can't write state
         val model = vm
+        model.refreshBlendLabels()
         // laid out left to right in every language, as the original is: a right-to-left one
         // (Arabic, Hebrew) would otherwise mirror the bars
         setContent {
@@ -101,6 +145,15 @@ class MainActivity : ComponentActivity() {
             }
         }
         importOpened(intent)
+        // an artwork the phone interface had open as it switched here
+        if (savedInstanceState == null) openHandedOver(intent)
+    }
+
+    /** Opens the artwork the phone interface switched here with, once. */
+    private fun openHandedOver(intent: android.content.Intent?) {
+        val dir = intent?.getStringExtra(InterfaceSwitch.OPEN_ARTWORK) ?: return
+        intent.removeExtra(InterfaceSwitch.OPEN_ARTWORK)
+        vm.openFolder(java.io.File(dir))
     }
 
     /** The app as installed and the system it runs on, as one text: it differs once either is updated. */
@@ -112,6 +165,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         importOpened(intent)
+        openHandedOver(intent)
     }
 
     /**
@@ -132,28 +186,42 @@ class MainActivity : ComponentActivity() {
                 androidx.core.content.IntentCompat.getParcelableExtra(intent, android.content.Intent.EXTRA_STREAM, android.net.Uri::class.java)
             else -> null
         } ?: return
+        // i18n: literal (where an import came from, for the log)
+        val from = if (intent.action == android.content.Intent.ACTION_SEND) "another app's Share" else "another app's Open with"
         intent.action = null
         // a plugin is asked about where the app stands: it needs no artwork closed
         if (vm.isPluginFile(uri)) {
-            vm.offerPlugin(uri)
+            vm.offerPlugin(uri, from)
             return
         }
         // the artwork open is left (saved) first; one that can't be saved stays, and the file comes in
         // only if it is left without saving
-        if (vm.screen == io.github.artcraftandroid.procraft.canvas.Screen.CANVAS) vm.closeArtwork { vm.importFile(uri) } else vm.importFile(uri)
+        if (vm.screen == io.github.artcraftandroid.procraft.canvas.Screen.CANVAS) vm.closeArtwork { vm.importFile(uri, from) } else vm.importFile(uri, from)
     }
 
     override fun onStart() {
         super.onStart()
+        MainThreadWatch.start()
         vm.readAppSettings()
         vm.resumeTracking()
         vm.appInFront(true)
         displays.registerDisplayListener(displayListener, null)
         showProjection()
+        // the device's states (thermal, battery saver, input devices, display, window, settings), told as they change
+        DeviceWatch.start(this)
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        DeviceWatch.tellWindow(this)
     }
 
     override fun onStop() {
         super.onStop()
+        // what waits to be told, with the run's worst moments so far
+        runCatching { io.github.artcraftandroid.procraft.core.logAppInBackground() }
+        MainThreadWatch.stop()
+        DeviceWatch.stop()
         vm.appInFront(false)
         vm.saveNow()
         displays.unregisterDisplayListener(displayListener)
@@ -170,11 +238,28 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        // it goes in the log with what the app holds (not the interface merely hidden): a log shared after the
+        // system closed the app says why
+        if (level != android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) AppLog.memoryWarning(trimLevelSaid(level), availableMb())
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             vm.session?.trimMemory()
             // the library's sample strokes too: the rows showing draw theirs again from the core's copy
             vm.letGoOfPreviews()
         }
+    }
+
+    /** The system all but out of memory (before Android 14 told as such): in the log, as a trim is. */
+    @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        AppLog.memoryWarning("low memory", availableMb())
+    }
+
+    /** The memory the system says is available, MB. */
+    private fun availableMb(): Long {
+        val memory = android.app.ActivityManager.MemoryInfo()
+        getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
+        return memory.availMem shr 20
     }
 
     /** Project canvas: while it is on, the canvas shows on the first second display there is. */
@@ -226,10 +311,25 @@ class MainActivity : ComponentActivity() {
     private val keysTold = KeysTold()
 
     /**
+     * A key no view took: one a pen's button may have sent goes in the log, once for each key from
+     * each device ([keyToTell]), for a pen whose button does nothing here.
+     */
+    private fun tellKey(event: android.view.KeyEvent) {
+        if (event.repeatCount > 0) return
+        val device = event.device ?: return
+        val sources = device.sources or event.source
+        val near = vm.penHeardAt > 0L && event.eventTime - vm.penHeardAt in 0L..PEN_NEAR_MS
+        if (!keyToTell(sources, device.name, device.keyboardType, device.isVirtual, near) || !keysTold.isNew(device.id, event.keyCode)) return
+        val name = android.view.KeyEvent.keyCodeToString(event.keyCode)
+        AppLog.i("keys", keyFacts(name, event.scanCode, event.metaState, deviceFacts(device), sources, near))
+    }
+
+    /**
      * A hardware keyboard's shortcuts on the canvas, a tablet's express keys' too (keys no text
      * field took). Ctrl and Meta are both the command key.
      */
     override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        tellKey(event)
         // a pen's double-tap that comes as a key of its own: as its first button, once for each
         if (keyCode == PEN_DOUBLE_TAP_KEY) {
             if (event.repeatCount == 0 && penDoubleTaps.isNew(event.eventTime)) vm.penKey(false, PenKeyAction.DOUBLE_TAPPED)
@@ -238,10 +338,6 @@ class MainActivity : ComponentActivity() {
         // a pen's side button that comes as a key
         val penButton = event.device?.let { penKeyButton(keyCode, it.sources or event.source, it.keyboardType, it.name) }
         if (penButton != null && (event.repeatCount > 0 || vm.penKey(penButton))) return true
-        // any other key a pen sends, told once: what a pen's button gives that isn't taken
-        event.device?.takeIf { penButton == null && maybePenKeys(it.sources or event.source, it.name) && keysTold.isNew(it.id, keyCode) }?.let {
-            AppLog.i("keys", "a key from a pen: ${android.view.KeyEvent.keyCodeToString(keyCode)}, meta 0x%x, from %s (source 0x%x)".format(java.util.Locale.ROOT, event.metaState, it.name, event.source))
-        }
         // typing in a text field (a name, the text tool's words): what the field leaves (Ctrl+J,
         // Alt) is still typing, not the canvas's
         if (typing()) return super.onKeyDown(keyCode, event)
@@ -276,16 +372,20 @@ class MainActivity : ComponentActivity() {
             val items = group.rows.flatMap { row ->
                 row.combos.mapNotNull { c ->
                     val (code, modifiers) = systemShortcutKeys(c.key, c.command, c.shift, c.alt) ?: return@mapNotNull null
-                    android.view.KeyboardShortcutInfo(row.does, code, modifiers)
+                    android.view.KeyboardShortcutInfo(tr(row.does), code, modifiers)
                 }
             }
-            if (items.isNotEmpty()) data.add(android.view.KeyboardShortcutGroup(group.heading, items))
+            if (items.isNotEmpty()) data.add(android.view.KeyboardShortcutGroup(tr(group.heading), items))
         }
     }
 
     override fun onDestroy() {
+        if (handedOn) return super.onDestroy()
+        if (vm.switchToPhone === phoneSwitcher) vm.switchToPhone = null
         if (vm.hideSystemBars === barsHider) vm.hideSystemBars = null
         if (vm.pickBrushFile === brushPickerOpener) vm.pickBrushFile = null
+        if (vm.openPluginFolderPicker === pluginFolderOpener) vm.openPluginFolderPicker = null
+        if (vm.pluginFiles.opener === pluginFileOpener) vm.pluginFiles.opener = null
         super.onDestroy()
     }
 

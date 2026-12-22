@@ -4,12 +4,15 @@
 // no console window behind the app on Windows (a debug build keeps it, for the log)
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use procraft_core::tr;
+
 mod actions;
 mod adjust_panels;
 mod adjustments;
 mod alert;
 mod animated_export;
 mod animation;
+mod brush_pointer;
 mod canvas_info;
 mod chrome;
 mod collapse;
@@ -21,6 +24,7 @@ mod copy_paste;
 mod crop;
 mod curve;
 mod custom_canvas;
+mod drawn;
 mod edit_layout;
 mod export_card;
 mod files;
@@ -28,8 +32,11 @@ mod filter_list;
 #[cfg(target_os = "macos")]
 mod finder;
 mod floating_panels;
+mod frame_pace;
+mod frame_parts;
 mod gallery;
 mod gesture_controls;
+mod gpus;
 mod gradient_map;
 mod guide_editor;
 mod held_layers;
@@ -43,6 +50,7 @@ mod licences;
 mod language_packs;
 mod lighting;
 mod liquify;
+mod locale;
 mod look;
 mod menu;
 mod model_picture;
@@ -50,6 +58,7 @@ mod overlays;
 mod panel;
 mod pdf;
 mod pen;
+mod plugin_platform;
 mod prefs;
 mod projection;
 mod questions;
@@ -57,6 +66,7 @@ mod quick_menu;
 mod recolor;
 mod reference;
 mod screen;
+mod scroll;
 mod selection;
 mod settings;
 mod shortcuts;
@@ -74,8 +84,10 @@ mod tool_header;
 mod touch_keyboard;
 mod transform;
 mod transform_numeric;
+mod trash;
 mod ui;
 mod video;
+mod web_view;
 mod window_watch;
 mod zoom;
 
@@ -164,16 +176,17 @@ const LAYERS_ON_GPU: u64 = 2 << 30;
 const LAYERS_ON_SHARED_GPU_LEAST: u64 = 512 << 20;
 
 /// What the layers' textures may take on the GPU (see [`LAYERS_ON_GPU`]), on a GPU that has its own
-/// memory or `shares` the computer's `memory` (bytes, none if the system doesn't say). A graphics
-/// card holds 2 GiB of them. An integrated GPU has at most half the computer's memory (as Windows
-/// gives it), which the system and every other app draw on too, and running out of it loses the
-/// device (wgpu loses it on a copy it can't make room for): its layers take an eighth of the
+/// memory (`dedicated`, bytes, where the system says) or `shares` the computer's `memory` (bytes,
+/// none if the system doesn't say). A graphics card holds half its own memory of them, up to 2 GiB
+/// (see [`gpus::layers_on_card`]). An integrated GPU has at most half the computer's memory (as
+/// Windows gives it), which the system and every other app draw on too, and running out of it loses
+/// the device (wgpu loses it on a copy it can't make room for): its layers take an eighth of the
 /// computer's memory, 512 MiB to 2 GiB. A laptop of 8 GB gives them 1 GiB, which the canvas takes
 /// for a device of little memory: its history's older steps kept compressed off the GPU, and fewer
 /// of wet paint's marks to go back to.
-fn layers_on_gpu(shares: bool, memory: Option<u64>) -> u64 {
+fn layers_on_gpu(shares: bool, memory: Option<u64>, dedicated: Option<u64>) -> u64 {
     match (shares, memory) {
-        (false, _) => LAYERS_ON_GPU,
+        (false, _) => gpus::layers_on_card(dedicated, LAYERS_ON_GPU),
         (true, Some(memory)) => (memory / 8).clamp(LAYERS_ON_SHARED_GPU_LEAST, LAYERS_ON_GPU),
         (true, None) => LAYERS_ON_GPU / 2,
     }
@@ -205,6 +218,60 @@ fn memory_total() -> Option<u64> {
     Some(kb * 1024).filter(|&b| b > 0)
 }
 
+/// How often the memory left to the system is looked at, and how little of it (a share) is
+/// warned of in the log, as a tablet's system warns of memory.
+const MEMORY_LOOK_EVERY: Duration = Duration::from_secs(10);
+const MEMORY_LOW_SHARE: u64 = 10;
+
+/// What the system has left to give (MB) and the most it could (MB), and what that is called:
+/// on Windows its commit charge (what programs may hold, the page file with the memory), elsewhere
+/// the memory available. None where the system doesn't say.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn memory_left() -> Option<(u64, u64, &'static str)> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: `status` is a MEMORYSTATUSEX with its length set, as the call asks
+    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+    Some((status.ullAvailPageFile >> 20, status.ullTotalPageFile >> 20, "the commit charge"))
+}
+
+/// What the system has left to give and the most it could (MB): Linux's memory available.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn memory_left() -> Option<(u64, u64, &'static str)> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = |key: &str| -> Option<u64> {
+        let line = meminfo.lines().find_map(|l| l.strip_prefix(key))?;
+        line.trim().strip_suffix("kB")?.trim().parse().ok()
+    };
+    Some((kb("MemAvailable:")? >> 10, kb("MemTotal:")? >> 10, "the memory available"))
+}
+
+#[cfg(target_os = "macos")]
+fn memory_left() -> Option<(u64, u64, &'static str)> {
+    None
+}
+
+/// Looks, at most once each [`MEMORY_LOOK_EVERY`], at what memory the system has left, and warns
+/// of it in the log (the core says it at most once a while) when it is within
+/// [`MEMORY_LOW_SHARE`] of its most: a log shared after the app was ended for its memory says so.
+fn watch_memory() {
+    static LOOKED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    {
+        let mut looked = LOOKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if looked.is_some_and(|at| at.elapsed() < MEMORY_LOOK_EVERY) {
+            return;
+        }
+        *looked = Some(Instant::now());
+    }
+    if let Some((left, most, what)) = memory_left()
+        && most > 0
+        && left * MEMORY_LOW_SHARE < most
+    {
+        procraft_core::log_memory_warning(format!("{what} within a tenth of its most ({} GB)", most >> 10), left);
+    }
+}
+
 /// How long an artwork opens before it says so, as the tablet's.
 const SLOW_OPENING: Duration = Duration::from_millis(500);
 
@@ -217,14 +284,33 @@ const TITLE_CHECK: Duration = Duration::from_secs(1);
 const SLOW_EVENT: Duration = Duration::from_millis(100);
 
 /// Logs, once dropped, a window event that took longer than [`SLOW_EVENT`] (a dialog it waited on
-/// counts too): what holds the window up shows in the log.
-struct Timed(&'static str, Instant);
+/// counts too), with the parts of it that took long (see [`frame_parts`]) and, for a frame of an
+/// artwork, what it drew with (the brush, the canvas, the zoom: see
+/// [`CanvasSession::slow_frame_note`]): what holds the window up shows in the log.
+struct Timed(&'static str, Instant, Option<std::sync::Weak<CanvasSession>>);
+
+impl Timed {
+    /// `what` timed; `frame_of`: the artwork it draws, for a frame (not kept alive by this).
+    fn new(what: &'static str, frame_of: Option<std::sync::Weak<CanvasSession>>) -> Timed {
+        frame_parts::begin();
+        Timed(what, Instant::now(), frame_of)
+    }
+}
 
 impl Drop for Timed {
     fn drop(&mut self) {
         let took = self.1.elapsed();
         if took > SLOW_EVENT {
-            log::warn!("{} took {} ms", self.0, took.as_millis());
+            // (read without the canvas's lock: it never waits)
+            let drew =
+                self.2.as_ref().and_then(std::sync::Weak::upgrade).map(|s| s.slow_frame_note()).unwrap_or_default();
+            log::warn!("{} took {} ms{}{drew}", self.0, took.as_millis(), frame_parts::said());
+        }
+        // the window's thread kept from the input a quarter second or more: counted with the
+        // tablets' waits, told at most once a minute with the longest
+        let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+        if ms >= 250 {
+            procraft_core::log_main_thread_wait(ms, self.0.to_owned());
         }
     }
 }
@@ -252,12 +338,12 @@ fn veil(ctx: &egui::Context, what: &str) {
 /// compiler they take a minute or more, and a canvas opened meanwhile waits for them).
 const CANVASES_SLOW: Duration = Duration::from_secs(2);
 /// What the window says meanwhile.
-const GETTING_READY: &str = "Getting the canvas ready…";
+const GETTING_READY: &str = procraft_core::message!("Getting the canvas ready…");
 
 /// What a canvas's veil says while it opens: while the pipelines it waits for are still being
 /// made (`waiting`), that.
 fn opening_words(waiting: bool) -> &'static str {
-    if waiting { GETTING_READY } else { "Opening…" }
+    if waiting { tr(GETTING_READY) } else { tr("Opening…") }
 }
 
 /// At the gallery's foot while the canvases' pipelines are still being made: a note saying so,
@@ -266,16 +352,18 @@ fn getting_ready_note(ctx: &egui::Context) {
     let screen = ctx.content_rect();
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("getting ready")));
     let ink = look::argb(look::pc::TEXT);
-    let wide = painter.layout_no_wrap(GETTING_READY.to_owned(), look::Weight::Regular.font(15.0), ink).size().x;
+    let words = tr(GETTING_READY);
+    let wide = crate::look::layout_no_wrap(&painter, words.to_owned(), look::Weight::Regular.font(15.0), ink).size().x;
     let note = egui::Rect::from_center_size(
         egui::pos2(screen.center().x, screen.bottom() - 24.0 - 18.0),
         egui::vec2(wide + 36.0, 36.0),
     );
     painter.rect_filled(note, 18.0, look::argb(look::pc::BAR));
-    look::text(&painter, note.center(), egui::Align2::CENTER_CENTER, GETTING_READY, 15.0, look::Weight::Regular, ink);
+    look::text(&painter, note.center(), egui::Align2::CENTER_CENTER, words, 15.0, look::Weight::Regular, ink);
 }
 
 fn main() {
+    locale::configure();
     // the log, to the app folder's file too, and a crash's message into it
     startup::init();
     // artworks being opened, noted until they show: one the app ended while opening is asked about
@@ -293,7 +381,7 @@ fn main() {
     let event_loop = match EventLoop::new() {
         Ok(l) => l,
         Err(e) => {
-            startup::stopped(&format!("it couldn't make its window's event loop: {e}"));
+            startup::stopped(&procraft_core::trf("it couldn't make its window's event loop: {0}", &[("0", &e)]));
             return;
         }
     };
@@ -307,12 +395,15 @@ fn main() {
     finder::watch();
     // the colour profiles imported before
     procraft_core::set_profile_folder(files::app_dir().join("profiles").to_string_lossy().into_owned());
+    // what a plugin changes from its own thread is drawn at once, the window waiting or not
+    plugin_platform::wake_window_with(event_loop.create_proxy());
     let mut app = App {
         wake: event_loop.create_proxy(),
         started: Instant::now(),
         last_frame: Instant::now(),
         input_frame: false,
         gap: Duration::from_millis(15),
+        pace: frame_pace::FramePace::default(),
         again: None,
         finishing_since: None,
         stroke_sound: stroke_sound::StrokeSound::default(),
@@ -339,6 +430,7 @@ fn main() {
         modifiers: winit::keyboard::ModifiersState::empty(),
         maximised_before_full_screen: false,
         window_watch: window_watch::WindowWatch::default(),
+        brush_pointer: brush_pointer::BrushPointer::default(),
         closed: false,
         leave_question: questions::LeaveQuestion::default(),
         left_unsaved: None,
@@ -351,7 +443,7 @@ fn main() {
     // (its message and place are in the log already)
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| event_loop.run_app(&mut app))) {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => startup::stopped(&format!("its window's event loop stopped: {e}")),
+        Ok(Err(e)) => startup::stopped(&procraft_core::trf("its window's event loop stopped: {0}", &[("0", &e)])),
         Err(panic) => {
             if let Some(screen) = &app.screen {
                 screen.window.set_visible(false);
@@ -381,6 +473,8 @@ struct App {
     /// [`frame_gap`]): drawn once it does. And that gap, as the last frame found it.
     input_frame: bool,
     gap: Duration,
+    /// When frames begin where the screen queues them (the last frame and that gap then follow it).
+    pace: frame_pace::FramePace,
     /// Since when a plugin has been finishing a fill.
     finishing_since: Option<Instant>,
     /// The strokes' sound, played while a plugin makes it.
@@ -425,6 +519,8 @@ struct App {
     maximised_before_full_screen: bool,
     /// Whether the window is full screen and counted as hidden, as last seen (for the log).
     window_watch: window_watch::WindowWatch,
+    /// The system's pointer showing the brush cursor while it hovers the canvas.
+    brush_pointer: brush_pointer::BrushPointer,
     /// The window was closed (the artwork open kept): the app's end needs nothing more.
     closed: bool,
     /// Whether to leave the artwork open without saving it, asked once it couldn't be saved; what
@@ -455,7 +551,7 @@ impl TitleWatch {
     /// at again [`TITLE_CHECK`] later while it isn't saved.
     fn follow(&mut self, name: &str, saved: bool, now: Instant) -> Option<String> {
         let unsaved = if saved { "" } else { " •" };
-        let title = format!("{name}{unsaved} — ProCraft");
+        let title = procraft_core::trf("{0}{1} \u{2014} ProCraft", &[("0", &name), ("1", &unsaved)]);
         self.check_at = (!saved).then(|| now + TITLE_CHECK);
         (title != self.shown).then(|| {
             self.shown.clone_from(&title);
@@ -521,7 +617,15 @@ fn toggle_full_screen(window: &Window, maximised_before: &mut bool) {
         window.set_maximized(false);
     }
     pen::set_full_screen(true);
-    window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+    window.set_fullscreen(Some(full_screen_mode()));
+}
+
+/// How the window fills its screen: borderless, a window over the desktop on the screen it is on,
+/// never exclusive (which changes the screen's mode, takes it from the desktop, and leaves
+/// screenshots black and dialogs unseen). On Windows its client area also stops a pixel short of
+/// the screen's bottom, so no driver makes it exclusive of its own accord (`pen::system`).
+fn full_screen_mode() -> winit::window::Fullscreen {
+    winit::window::Fullscreen::Borderless(None)
 }
 
 /// Tap Assistance holds a finger's touch where it landed this long.
@@ -535,10 +639,14 @@ impl ApplicationHandler for App {
             return;
         }
         let attributes = Window::default_attributes()
-            .with_title("ProCraft")
+            .with_title(tr("ProCraft"))
             .with_window_icon(window_icon())
             .with_inner_size(LogicalSize::new(1440.0, 900.0))
             .with_min_inner_size(LogicalSize::new(640.0, 480.0))
+            // shown once the GPU can draw into it: the first start of a new build waits on the
+            // drivers' own first run for that (10 s for Direct3D 12 here, against 1 s after), and
+            // a window shown meanwhile stands blank, then "not responding"
+            .with_visible(false)
             // opened for a test (PROCRAFT_BACKGROUND set), it leaves the keyboard where it was
             .with_active(std::env::var_os("PROCRAFT_BACKGROUND").is_none());
         // on Linux the desktop's menus match the window to the app's entry (procraft.desktop)
@@ -552,14 +660,16 @@ impl ApplicationHandler for App {
         let window = match event_loop.create_window(attributes) {
             Ok(w) => Arc::new(w),
             Err(e) => {
-                startup::stopped(&format!("it couldn't open its window: {e}"));
+                startup::stopped(&procraft_core::trf("it couldn't open its window: {0}", &[("0", &e)]));
                 event_loop.exit();
                 return;
             }
         };
         // the file dialogs open over it
         files::dialogs_over(&window);
-        // a pen's lean, which winit's touches leave out (on Wayland the whole pen)
+        web_view::attach(&window);
+        // a pen's lean, which winit's touches leave out (on Wayland the whole pen); a tablet
+        // driver's WinTab once the window's first frame shows
         pen::watch(&window, self.wake.clone());
         // an X11 window manager may hold each touch back and hand it on whole
         input::set_whole_touches(is_x11(&window));
@@ -568,6 +678,10 @@ impl ApplicationHandler for App {
         if let Err(e) = read.spawn(|| procraft_core::prepare_brushes(files::brushes_dir())) {
             log::warn!("reading the brushes ahead: {e}");
         }
+        // how much memory of its own each GPU has, and the one picked in the settings, for the
+        // choice of which to draw with (before the backends' order, which goes by it)
+        gpus::tell_gpu_memory();
+        procraft_gpu::prefer_gpu(self.ui.gpu_preference());
         // in this machine's order, from the backend the last run used, or the next if that one
         // was at risk when it stopped
         let order = startup::backend_order();
@@ -580,19 +694,19 @@ impl ApplicationHandler for App {
         let display = event_loop.owned_display_handle();
         let screen = match Screen::new(window, &display, order, from, tried, startup::gpu_trying, self.wake.clone()) {
             Ok((s, backend)) => {
-                startup::gpu_made(backend);
+                startup::gpu_made(backend, &s.gpu.adapter.get_info());
                 // on OpenGL, whether the drivers gave it the GPU Direct3D 12 would draw with
                 startup::gpu_drawing(&s.gpu.adapter.get_info());
                 // the layers' room on the GPU, by whether its memory is the computer's (before any
                 // canvas is made)
-                let layers = layers_on_gpu(s.gpu.shares_memory(), memory_total());
+                let layers = layers_on_gpu(s.gpu.shares_memory(), memory_total(), s.gpu.dedicated_memory());
                 log::info!("the layers' textures may take {} MB on the GPU", layers >> 20);
                 procraft_core::set_resident_budget(layers);
                 s
             }
             Err(e) => {
                 log::error!("no GPU for the window:\n{e}");
-                files::tell("ProCraft can't draw", &startup::no_gpu_text(&e));
+                files::tell(tr("ProCraft can't draw"), &startup::no_gpu_text(&e));
                 event_loop.exit();
                 return;
             }
@@ -604,7 +718,9 @@ impl ApplicationHandler for App {
             .map(|m| m.size())
             .filter(|s| s.width > 0 && s.height > 0)
             .map_or(FALLBACK_CANVAS, |s| (s.width, s.height));
-        // the app opens on the gallery
+        // the app opens on the gallery, its window shown with its first frame to come at once
+        screen.window.set_visible(true);
+        log::info!("the window shown, {} ms after the app started", self.started.elapsed().as_millis());
         screen.window.request_redraw();
         self.screen = Some(screen);
     }
@@ -615,8 +731,11 @@ impl ApplicationHandler for App {
         if matches!(event, WindowEvent::AxisMotion { .. }) {
             return;
         }
-        let _timed =
-            Timed(if event == WindowEvent::RedrawRequested { "a frame" } else { "a window event" }, Instant::now());
+        let frame = event == WindowEvent::RedrawRequested;
+        let _timed = Timed::new(
+            if frame { "a frame" } else { "a window event" },
+            self.session.as_ref().filter(|_| frame).map(Arc::downgrade),
+        );
         if self.projection.as_ref().is_some_and(|p| p.window.id() == id) {
             self.projection_event(event);
             return;
@@ -695,7 +814,16 @@ impl ApplicationHandler for App {
                     self.ui.place_canvas(session, interface);
                 }
             }
-            WindowEvent::RedrawRequested => self.frame(),
+            WindowEvent::RedrawRequested => {
+                self.frame();
+                self.show_pointer(event_loop);
+                // a tablet driver's WinTab once the window shows (see `pen::start_tablet`)
+                if startup::tablet_due()
+                    && let Some(screen) = &self.screen
+                {
+                    pen::start_tablet(&screen.window);
+                }
+            }
             WindowEvent::DroppedFile(path) => {
                 self.dropped.push(path);
                 screen.window.request_redraw();
@@ -736,10 +864,16 @@ impl ApplicationHandler for App {
         }
     }
 
-    /// A pen read by the app itself moved: its touches and hovering, as winit's would come.
+    /// A pen read by the app itself moved: its touches and hovering, as winit's would come. Or a
+    /// plugin changed what the window shows: it is drawn again.
     fn user_event(&mut self, event_loop: &ActiveEventLoop, (): ()) {
         // (the start's watch asks too)
         startup::answered();
+        if plugin_platform::take_woken()
+            && let Some(screen) = &self.screen
+        {
+            screen.window.request_redraw();
+        }
         let Some(window) = self.screen.as_ref().map(|s| (s.window.id(), s.window.scale_factor())) else { return };
         for event in pen::take_events(window.1) {
             self.window_event(event_loop, window.0, event);
@@ -751,6 +885,7 @@ impl ApplicationHandler for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         // the backend did its run: the next starts on it again
         startup::gpu_ended();
+        self.ui.plugins().set_foreground(false);
         // before winit closes the connection the pen is read on
         pen::stop();
         if std::mem::replace(&mut self.closed, true) {
@@ -783,11 +918,18 @@ impl ApplicationHandler for App {
             return;
         }
         // the window gone full screen or back, by its key or the system's own (a Mac's green
-        // button): logged
+        // button): logged with its screen's size, a drawing that covers all of it on Windows warned
+        // of (see `window_watch::full_screen_said`)
         if let Some(screen) = &self.screen {
             let size = screen.window.inner_size();
-            if let Some(line) = self.window_watch.full_screen(screen.window.fullscreen().is_some(), size.into()) {
-                log::info!("{line}");
+            let full_screen = screen.window.fullscreen().is_some();
+            let screen_size = || screen.window.current_monitor().map(|m| m.size().into());
+            if let Some((line, warned)) = self.window_watch.full_screen(full_screen, size.into(), screen_size) {
+                if warned {
+                    log::warn!("{line}");
+                } else {
+                    log::info!("{line}");
+                }
             }
         }
         // the window's close went on with once the artwork was left without saving
@@ -832,7 +974,9 @@ impl ApplicationHandler for App {
         let Some(session) = self.session.as_ref() else {
             // the gallery: only the interface's own wants, and input's once a refresh
             let input = self.input_frame.then(|| self.last_frame + self.gap);
-            match [self.again, input].into_iter().flatten().min() {
+            // (where the screen queues frames, none begins before it is due)
+            let paced = |due: Instant| if screen.queues_frames() { due.max(self.last_frame + self.gap) } else { due };
+            match [self.again, input].into_iter().flatten().min().map(paced) {
                 Some(due) if Instant::now() >= due => screen.window.request_redraw(),
                 Some(due) => {
                     event_loop.set_control_flow(ControlFlow::WaitUntil(due));
@@ -847,13 +991,16 @@ impl ApplicationHandler for App {
         if let Some(at) = title_at {
             deadline = Some(deadline.map_or(at, |d| d.min(at)));
         }
-        // the touches' waits (a hold, a repeat) run out
-        if self.input.tick(session) || !self.input.commands.is_empty() {
+        // the touches' waits (a hold, a repeat) run out: drawn at once, but where the screen queues
+        // frames once the next is due, as the rest
+        let asked = self.input.tick(session) || !self.input.commands.is_empty();
+        if asked && !screen.queues_frames() {
             screen.window.request_redraw();
         } else if let Some(due) = {
             // what moves by itself (the selection's bands, a fade), and input that came meanwhile,
             // draws once a refresh, not as fast as frames can be made
-            let wanted = ((session.wants_frame() || self.input_frame) && !screen.minimised()).then(Instant::now);
+            let wanted =
+                ((asked || session.wants_frame() || self.input_frame) && !screen.minimised()).then(Instant::now);
             match (self.again, wanted) {
                 (Some(again), Some(wanted)) => Some(again.min(wanted)),
                 (again, wanted) => again.or(wanted),
@@ -933,6 +1080,43 @@ impl App {
         pad.wants_frame()
     }
 
+    /// Where the screen queues the frames handed to it (see [`frame_pace`]), a frame begins no
+    /// sooner than the screen can show it, and with the screen's picture: asked for here, ahead of
+    /// the frame's input. False if the frame is not to go on now: it comes again once it is due
+    /// (see `about_to_wait`), or at the loop's next turn if its picture was waited for, with the
+    /// input that came meanwhile.
+    fn frame_paced(&mut self) -> bool {
+        let Some(screen) = self.screen.as_mut().filter(|s| s.queues_frames()) else { return true };
+        if screen.holds_picture() {
+            return true;
+        }
+        let now = Instant::now();
+        if self.pace.due().is_some_and(|due| now < due) {
+            self.input_frame = true;
+            return false;
+        }
+        let period = screen_period(&screen.window);
+        self.pace.begins(now, period);
+        self.last_frame = now;
+        self.gap = self.pace.due().map_or(self.gap, |due| due.saturating_duration_since(now));
+        if !screen.ask_picture() {
+            return true;
+        }
+        let seen = self.pace.seen();
+        let waited = self.pace.got(Instant::now());
+        if let Some(shows) = self.pace.seen().filter(|_| self.pace.seen() != seen) {
+            log::info!(
+                "the screen shows a frame every {:.2} ms, not the {:.2} ms the system says: frames follow it",
+                shows.as_secs_f64() * 1000.0,
+                period.as_secs_f64() * 1000.0
+            );
+        }
+        if waited {
+            screen.window.request_redraw();
+        }
+        !waited
+    }
+
     /// Runs the interface, draws the canvas and the interface over it, and does what was asked.
     fn frame(&mut self) {
         if self.screen.is_none() {
@@ -943,6 +1127,9 @@ impl App {
         // window answers meanwhile)
         if self.screen.as_ref().is_some_and(Screen::gl_busy) {
             self.again = Some(Instant::now() + Duration::from_millis(100));
+            return;
+        }
+        if !self.frame_paced() {
             return;
         }
         self.take_dropped();
@@ -956,9 +1143,13 @@ impl App {
             self.gallery_frame();
             return;
         };
-        self.last_frame = Instant::now();
         self.input_frame = false;
-        self.gap = frame_gap(&screen.window);
+        if screen.queues_frames() {
+            self.pace.draws(Instant::now());
+        } else {
+            self.last_frame = Instant::now();
+            self.gap = frame_gap(&screen.window);
+        }
         // the canvas made: drawn from now on; a slow one says it is opening
         if self.opening.as_ref().is_some_and(|(_, made)| made.is_finished())
             && let Some((_, made)) = self.opening.take()
@@ -993,6 +1184,7 @@ impl App {
         self.stroke_sound.follow(Some(&session), self.ui.plugins().makes_stroke_sound());
         let raw = screen.take_input();
         let mut leave_answer = None;
+        let laid_out = Instant::now();
         let output = screen.egui.egui_ctx().clone().run_ui(raw, |ui| {
             self.ui.show(ui, &session, &mut self.input);
             // opening: the gallery over it, growing from the artwork's picture
@@ -1002,16 +1194,22 @@ impl App {
             if slow {
                 veil(ui.ctx(), opening);
             } else if exporting {
-                veil(ui.ctx(), "Exporting…");
+                veil(ui.ctx(), tr("Exporting…"));
             } else if finishing_slowly {
-                veil(ui.ctx(), "Finishing the fill…");
+                veil(ui.ctx(), tr("Finishing the fill…"));
             }
             // whether to leave the artwork without saving it, over everything
             leave_answer = leave_answer.or(self.leave_question.show(ui.ctx(), &mut self.ui.look));
         });
+        frame_parts::part("the interface", laid_out);
+        let pad = Instant::now();
         let pad_soon = self.studio_pad(&session);
+        frame_parts::part("the drawing pad", pad);
         let Some(screen) = self.screen.as_mut() else { return };
         self.again = screen.draw(Some(&session), self.started, output).map(|after| Instant::now() + after);
+        if screen.queues_frames() {
+            handed_over(&mut self.pace, self.last_frame, &mut self.gap);
+        }
         if pad_soon {
             self.again = Some(Instant::now());
         }
@@ -1022,6 +1220,7 @@ impl App {
             self.again = Some(self.again.map_or(soon, |due| due.min(soon)));
         }
         self.follow_title();
+        watch_memory();
         self.zoom_on();
         // Project canvas shows the canvas as just drawn
         if let (Some(p), Some(screen)) = (self.projection.as_mut(), &self.screen) {
@@ -1039,6 +1238,14 @@ impl App {
         if let Some((then, leave)) = leave_answer {
             self.leave_answered(then, leave, &session);
         }
+    }
+
+    /// The system's pointer as the frame just drawn left it: the hovering brush cursor's picture,
+    /// or the interface's own.
+    fn show_pointer(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(screen) = &self.screen else { return };
+        let look = self.session.as_ref().and_then(|_| self.ui.hover_pointer());
+        self.brush_pointer.show(event_loop, &screen.window, screen.cursor_icon, look);
     }
 
     /// The leave question answered, asked to do `then`: leaving the artwork without saving it
@@ -1082,6 +1289,10 @@ impl App {
 
     /// The window goes and the app ends, the files still being written finished first.
     fn close_window(&mut self, event_loop: &ActiveEventLoop) {
+        // closing as it should: nothing for safe mode to ask on the next start
+        self.ui.plugins().set_foreground(false);
+        // the last actions, odd strokes and the drawing's pace into the log before it ends
+        procraft_core::log_action_trail("as the app closes".to_owned());
         files::finish_writing();
         files::tell_what_was_told();
         self.closed = true;
@@ -1091,9 +1302,13 @@ impl App {
     /// The gallery over the whole window, and what a tap in it asked for.
     fn gallery_frame(&mut self) {
         let Some(screen) = self.screen.as_mut() else { return };
-        self.last_frame = Instant::now();
         self.input_frame = false;
-        self.gap = frame_gap(&screen.window);
+        if screen.queues_frames() {
+            self.pace.draws(Instant::now());
+        } else {
+            self.last_frame = Instant::now();
+            self.gap = frame_gap(&screen.window);
+        }
         screen.size_interface(self.ui.plugins(), None);
         self.stroke_sound.follow(None, false);
         let raw = screen.take_input();
@@ -1147,9 +1362,7 @@ impl App {
             interface.export_card.show(ui.ctx(), &mut interface.look);
             interface.plugin_alert(ui.ctx());
             // an artwork whose opening ended the app last time opened only when asked to
-            let log = open_anyway.log().map(std::path::Path::to_path_buf).unwrap_or_else(startup::last_run_log);
-            let share_log = || files::reveal(&log);
-            opened_anyway = opened_anyway.take().or(open_anyway.show(ui.ctx(), &mut interface.look, share_log));
+            opened_anyway = opened_anyway.take().or(open_anyway.show(ui.ctx(), &mut interface.look, files::share_log));
             if reading == Some(true) {
                 opening_veil(ui.ctx());
             } else if getting_ready {
@@ -1157,6 +1370,9 @@ impl App {
             }
         });
         self.again = screen.draw(None, self.started, output).map(|after| Instant::now() + after);
+        if screen.queues_frames() {
+            handed_over(&mut self.pace, self.last_frame, &mut self.gap);
+        }
         // looked at again soon while an artwork is read, and once the pipelines have taken long
         // enough to say so (once made, the window is asked to draw again)
         let soon = match waited {
@@ -1211,6 +1427,18 @@ impl App {
                     self.ui.started_new();
                 }
             }
+            // the picture on the system's clipboard as an artwork its size, as a picture file makes one
+            Some(gallery::Asked::Clipboard(picture, folder)) => {
+                if !busy {
+                    let session = CanvasSession::from_image(
+                        Arc::unwrap_or_clone(picture),
+                        procraft_core::tr("Untitled Artwork").into(),
+                    );
+                    let dir = self.gallery.store.new_folder(folder);
+                    self.open_artwork(session, dir);
+                    self.ui.started_new();
+                }
+            }
             // a plugin's kind of artwork, the screen's size, its plugin keeping it
             Some(gallery::Asked::PluginKind(kind, folder)) => {
                 let (w, h) = self.gallery.screen_px;
@@ -1226,7 +1454,7 @@ impl App {
                         }
                     }
                     Some(_) => {}
-                    None => files::say("The plugin couldn't make this artwork."),
+                    None => files::say(tr("The plugin couldn't make this artwork.")),
                 }
             }
             Some(gallery::Asked::Share(list, format)) => {
@@ -1418,7 +1646,7 @@ impl App {
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
                 std::fs::read(p).is_ok_and(|bytes| store.import_file(bytes, name))
             });
-            files::say(if added.count() > 0 { "Palette added." } else { "This palette can't be read." });
+            files::say(if added.count() > 0 { tr("Palette added.") } else { tr("This palette can't be read.") });
         }
         let (brushes, paths): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| files::is_brush_file(p));
         if !brushes.is_empty() {
@@ -1448,10 +1676,9 @@ impl App {
         if procraft_core::opening_ended_app(dir.clone()) {
             log::warn!("the app ended while opening {dir} last time: asking before opening it again");
             // what is said follows how that run ended, as its log tells (a crash, or not known);
-            // Share Log shows that run's log
-            let run = procraft_core::opening_ended_run(dir.clone());
-            let (said, log) = (startup::opening_ended_said(run), startup::log_of_run(run));
-            self.open_anyway.ask((dir, shared_as), said, log);
+            // Share Log shares the logs, that run's among them, as Help's does
+            let said = startup::opening_ended_said(procraft_core::opening_ended_run(dir.clone()));
+            self.open_anyway.ask((dir, shared_as), said);
             return;
         }
         self.read_artwork_anyway(dir, shared_as);
@@ -1491,7 +1718,7 @@ impl App {
                     self.zoom = Some(zoom::Zoom::opening(&session, cell, turns, (size.width, size.height), scale));
                 }
             }
-            Err(e) => files::tell("Can't open the artwork", &e),
+            Err(e) => files::tell(tr("Can't open the artwork"), &e),
         }
     }
 
@@ -1509,7 +1736,7 @@ impl App {
                 self.open_artwork(session, dir);
                 self.ui.started_new();
             }
-            Err(e) => files::tell("Can't open the picture", &e),
+            Err(e) => files::tell(tr("Can't open the picture"), &e),
         }
     }
 
@@ -1576,7 +1803,7 @@ impl App {
         let path = match files::drag_file(artwork, format) {
             Ok(path) => path,
             Err(e) => {
-                files::tell("Can't drag it out", &e);
+                files::tell(tr("Can't drag it out"), &e);
                 return;
             }
         };
@@ -1622,6 +1849,12 @@ impl App {
     /// windows go, and the app says so and starts again.
     fn gpu_lost(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(session) = self.session.take() {
+            // what the GPU was last given: a driver that stopped it for running too long is told
+            // from one that failed otherwise by the work it had
+            let note = session.last_frame_note();
+            if !note.is_empty() {
+                log::warn!("the graphics device was lost after the last frame drawn{note}");
+            }
             session.stop_autosave();
         }
         // nothing they show can be drawn (and with the screen gone this happens once)
@@ -1631,10 +1864,13 @@ impl App {
         if let Some(tried) = startup::device_lost() {
             log::warn!("the graphics device stopped as this backend started: starting again on the next");
             if !startup::start_on_next(tried) {
-                startup::stopped("the graphics device stopped, and it couldn't start itself again");
+                startup::stopped(tr("the graphics device stopped, and it couldn't start itself again"));
             }
         } else {
-            files::tell("The graphics device stopped", "ProCraft starts again, with the artwork as it was last saved.");
+            files::tell(
+                tr("The graphics device stopped"),
+                tr("ProCraft starts again, with the artwork as it was last saved."),
+            );
             startup::start_again(None);
         }
         event_loop.exit();
@@ -1662,7 +1898,7 @@ impl App {
         self.screen = None;
         self.closed = true;
         if !startup::start_again(Some(tried)) {
-            startup::stopped("its pipelines failed on this graphics backend, and it couldn't start itself again");
+            startup::stopped(tr("its pipelines failed on this graphics backend, and it couldn't start itself again"));
         }
         event_loop.exit();
     }
@@ -1736,6 +1972,15 @@ impl App {
                 }
                 false
             }
+            // the graphics stopped: nothing more can be saved, nor would staying save it; left as
+            // last saved (its folder never written over), and said so
+            procraft_core::Leaving::Lost { message } => {
+                log::warn!("left with the GPU device lost: {message}");
+                if then.is_some() {
+                    files::tell(tr("The graphics stopped working"), &message);
+                }
+                true
+            }
         }
     }
 
@@ -1759,7 +2004,7 @@ impl App {
                 let why = e.to_string();
                 let said =
                     if procraft_core::storage_was_full(why.clone()) { procraft_core::NO_ROOM.to_owned() } else { why };
-                files::tell("Can't keep the artwork", &said);
+                files::tell(tr("Can't keep the artwork"), &said);
                 false
             }
         }
@@ -1835,12 +2080,27 @@ impl App {
     }
 }
 
-/// The least time between two frames: a tenth under the time between the screen's refreshes (a
-/// 60 Hz screen's when it can't be told), so a frame is ready for each as they drift, as the
-/// tablet's are.
-fn frame_gap(window: &Window) -> Duration {
+/// The time between the screen's refreshes, as the system says (a 60 Hz screen's when it can't be
+/// told).
+fn screen_period(window: &Window) -> Duration {
     let millihertz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).filter(|&m| m > 0);
-    Duration::from_secs_f64(0.9 * 1000.0 / f64::from(millihertz.unwrap_or(60_000)))
+    Duration::from_secs_f64(1000.0 / f64::from(millihertz.unwrap_or(60_000)))
+}
+
+/// The least time between two frames where the screen shows the newest frame at each refresh: a
+/// tenth under the time between its refreshes, so a frame is ready for each as they drift, as the
+/// tablet's are. (Where it queues frames, [`frame_pace`] says when they begin.)
+fn frame_gap(window: &Window) -> Duration {
+    screen_period(window).mul_f64(0.9)
+}
+
+/// A frame was handed to a screen that queues them: when the next may begin, as the time from
+/// the last frame's beginning (see [`frame_pace`]).
+fn handed_over(pace: &mut frame_pace::FramePace, last_frame: Instant, gap: &mut Duration) {
+    pace.handed(Instant::now());
+    if let Some(due) = pace.due() {
+        *gap = due.saturating_duration_since(last_frame);
+    }
 }
 
 /// Asks for a frame as input wants one: at once when the last was `gap` ago or more, else once it
@@ -1881,6 +2141,13 @@ mod tests {
         assert_eq!(title.gallery(), None);
     }
 
+    /// F11 (and Alt+Enter) fill the screen borderless on the screen the window is on, never in
+    /// exclusive full screen.
+    #[test]
+    fn full_screen_is_borderless_never_exclusive() {
+        assert!(matches!(super::full_screen_mode(), winit::window::Fullscreen::Borderless(None)));
+    }
+
     #[test]
     fn the_computers_memory_is_read() {
         let total = super::memory_total().expect("the system says how much memory there is");
@@ -1911,17 +2178,36 @@ mod tests {
     fn a_gpu_sharing_the_computers_memory_gives_the_layers_an_eighth_of_it() {
         use super::layers_on_gpu;
         const GB: u64 = 1 << 30;
-        // a graphics card: 2 GiB, whatever the computer has
-        assert_eq!(layers_on_gpu(false, Some(8 * GB)), 2 * GB);
-        assert_eq!(layers_on_gpu(false, None), 2 * GB);
+        // a graphics card whose memory isn't known: 2 GiB, whatever the computer has
+        assert_eq!(layers_on_gpu(false, Some(8 * GB), None), 2 * GB);
+        assert_eq!(layers_on_gpu(false, None, None), 2 * GB);
         // an integrated GPU: an eighth of the computer's memory, 512 MiB to 2 GiB (a laptop of 8 GB,
-        // as #341's, 1 GiB: a device of little memory to the canvas, at most 1280 MiB)
-        assert_eq!(layers_on_gpu(true, Some(8 * GB)), GB);
-        assert!(layers_on_gpu(true, Some(8 * GB)) <= 1280 << 20);
-        assert_eq!(layers_on_gpu(true, Some(4 * GB)), 512 << 20);
-        assert_eq!(layers_on_gpu(true, Some(2 * GB)), 512 << 20);
-        assert_eq!(layers_on_gpu(true, Some(16 * GB)), 2 * GB);
-        assert_eq!(layers_on_gpu(true, Some(64 * GB)), 2 * GB);
-        assert_eq!(layers_on_gpu(true, None), GB);
+        // as #341's, 1 GiB: a device of little memory to the canvas, at most 1280 MiB), whatever
+        // the system sets aside for it
+        assert_eq!(layers_on_gpu(true, Some(8 * GB), None), GB);
+        assert_eq!(layers_on_gpu(true, Some(8 * GB), Some(128 << 20)), GB);
+        assert!(layers_on_gpu(true, Some(8 * GB), None) <= 1280 << 20);
+        assert_eq!(layers_on_gpu(true, Some(4 * GB), None), 512 << 20);
+        assert_eq!(layers_on_gpu(true, Some(2 * GB), None), 512 << 20);
+        assert_eq!(layers_on_gpu(true, Some(16 * GB), None), 2 * GB);
+        assert_eq!(layers_on_gpu(true, Some(64 * GB), None), 2 * GB);
+        assert_eq!(layers_on_gpu(true, None, None), GB);
+    }
+
+    /// A graphics card's layers take half its own memory, as the system tells it: the report's GT
+    /// 710 (1 or 2 GB) took 2 GiB of layers, more than it had, and its frames waited on Windows
+    /// moving textures over the bus. Its 1 GB gives 512 MiB, 2 GB 1 GiB (both within the canvas's
+    /// device of little memory, 1280 MiB), and 4 GB or more 2 GiB as before.
+    #[test]
+    fn a_graphics_card_gives_the_layers_half_its_own_memory() {
+        use super::layers_on_gpu;
+        const GB: u64 = 1 << 30;
+        for memory in [Some(4 * GB), Some(128 * GB), None] {
+            assert_eq!(layers_on_gpu(false, memory, Some(GB)), 512 << 20);
+            assert_eq!(layers_on_gpu(false, memory, Some(2 * GB)), GB);
+            assert!(layers_on_gpu(false, memory, Some(2 * GB)) <= 1280 << 20);
+            assert_eq!(layers_on_gpu(false, memory, Some(4 * GB)), 2 * GB);
+            assert_eq!(layers_on_gpu(false, memory, Some(8 * GB)), 2 * GB);
+        }
     }
 }

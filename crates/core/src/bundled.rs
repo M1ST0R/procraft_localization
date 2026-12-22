@@ -10,14 +10,15 @@ pub(crate) const BUNDLED: &[(&str, &[u8])] = &[
     ("brush-extras", include_bytes!("../bundled-plugins/brush-extras.procraft-plugin")),
     ("colour-tools", include_bytes!("../bundled-plugins/colour-tools.procraft-plugin")),
     ("edit-layout", include_bytes!("../bundled-plugins/edit-layout.procraft-plugin")),
+    ("ibis-brushes", include_bytes!("../bundled-plugins/ibis-brushes.craft-plugin")),
     ("infinite-plugins", include_bytes!("../bundled-plugins/infinite-plugins.procraft-plugin")),
     ("interface-look", include_bytes!("../bundled-plugins/interface-look.procraft-plugin")),
     ("keyboard-shortcuts", include_bytes!("../bundled-plugins/keyboard-shortcuts.procraft-plugin")),
-    ("krita-brushes", include_bytes!("../bundled-plugins/krita-brushes.procraft-plugin")),
+    ("krita-brushes", include_bytes!("../bundled-plugins/krita-brushes.craft-plugin")),
     ("layer-toolbox", include_bytes!("../bundled-plugins/layer-toolbox.procraft-plugin")),
     ("pop-up-palette", include_bytes!("../bundled-plugins/pop-up-palette.procraft-plugin")),
     ("radial-segments", include_bytes!("../bundled-plugins/radial-segments.procraft-plugin")),
-    ("storage-folder", include_bytes!("../bundled-plugins/storage-folder.procraft-plugin")),
+    ("storage-folder", include_bytes!("../bundled-plugins/storage-folder.craft-plugin")),
     ("tweening", include_bytes!("../bundled-plugins/tweening.procraft-plugin")),
     ("vector-layers", include_bytes!("../bundled-plugins/vector-layers.procraft-plugin")),
     ("view-tools", include_bytes!("../bundled-plugins/view-tools.procraft-plugin")),
@@ -35,6 +36,10 @@ mod tests {
 
     /// What to do when one of these fails.
     const REPACK: &str = "re-pack them: python tools/pack_plugin.py --bundle";
+
+    /// The folders under `plugins/` the app doesn't come with: plugins for the other apps (the
+    /// brush engine reads files ProCraft reads itself).
+    const NOT_BUNDLED: &[&str] = &["brush-engine"];
 
     fn plugins_folder() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")
@@ -73,15 +78,50 @@ mod tests {
     }
 
     /// What a plugin's packed file is made from, as `tools/pack_plugin.py` digests it: its folder,
-    /// and the plugin kit too when it is built with it.
+    /// and the plugin kit too when it is built with it, or for a version 2 plugin the SDK.
     fn source_digest(folder: &Path) -> String {
         let mine = digest(folder);
+        if is_v2(folder) {
+            let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/procraft-plugin");
+            return sha256(format!("{mine}{}", digest(&sdk)).as_bytes());
+        }
         let cargo = std::fs::read_to_string(folder.join("Cargo.toml")).unwrap_or_default();
         if cargo.contains("path = \"../kit\"") {
             sha256(format!("{mine}{}", digest(&plugins_folder().join("kit"))).as_bytes())
         } else {
             mine
         }
+    }
+
+    /// Whether `folder` is a version 2 plugin's: a manifest.json and no craft-extension.json.
+    fn is_v2(folder: &Path) -> bool {
+        folder.join(crate::plugin_v2::MANIFEST).is_file() && !folder.join("craft-extension.json").is_file()
+    }
+
+    /// The most a bundled plugin's module may be: a margin under the cap on a module
+    /// ([`crate::plugin_run::MOST_MODULE`]), so one growing towards it is noticed here before the
+    /// app refuses it. Pictures and other data go in its `assets/`.
+    const MOST_BUNDLED_MODULE: usize = 900 << 10;
+
+    fn module_fits(module: &[u8]) -> bool {
+        module.len() <= MOST_BUNDLED_MODULE
+    }
+
+    #[test]
+    fn each_module_keeps_a_margin_under_the_cap_on_a_module() {
+        const { assert!(MOST_BUNDLED_MODULE < crate::plugin_run::MOST_MODULE) };
+        for (name, bytes) in BUNDLED {
+            let package = read_package(bytes).unwrap_or_else(|refusal| panic!("{name}: {refusal:?}"));
+            if let Some(module) = package.file(crate::plugin_run::MODULE) {
+                let len = module.len();
+                println!("{name}: {len} bytes of module");
+                assert!(module_fits(module), "{name}: {len} bytes of module, over {MOST_BUNDLED_MODULE}");
+            }
+        }
+        // one byte over doesn't fit, nor the QR code brushes' module with its pictures inside
+        assert!(module_fits(&vec![0; MOST_BUNDLED_MODULE]));
+        assert!(!module_fits(&vec![0; MOST_BUNDLED_MODULE + 1]));
+        assert!(!module_fits(&vec![0; 1_445_061]));
     }
 
     #[test]
@@ -93,9 +133,24 @@ mod tests {
         for (name, bytes) in BUNDLED {
             let package = read_package(bytes).unwrap_or_else(|refusal| panic!("{name}: {refusal:?}"));
             let folder = root.join(name);
+            let manifest = if is_v2(&folder) { crate::plugin_v2::MANIFEST } else { "craft-extension.json" };
+            let text = std::fs::read(folder.join(manifest)).unwrap();
+            let mut wanted: Value = serde_json::from_slice(&text).unwrap();
+            let locales = wanted.as_object_mut().unwrap().remove("locales");
+            let packed_locales = package
+                .file(crate::plugin_file::LOCALES_FILE)
+                .map(|data| serde_json::from_slice::<Value>(data).unwrap());
+            assert!(packed_locales == locales, "{name}'s locales have changed: {REPACK}");
+            if is_v2(&folder) {
+                let packed: Value = serde_json::from_slice(package.manifest_text()).unwrap();
+                assert_eq!(packed, wanted, "{name}'s manifest has changed: {REPACK}");
+                assert!(package.file(crate::plugin_run::MODULE).is_some(), "{name}");
+                let line = format!("{name} {}", source_digest(&folder));
+                assert!(sources.lines().any(|kept| kept == line), "plugins/{name} has changed: {REPACK}");
+                ids.push(package.manifest.id);
+                continue;
+            }
             // the manifest as packed is the folder's, with the files it lists added
-            let text = std::fs::read(folder.join("craft-extension.json")).unwrap();
-            let wanted: Value = serde_json::from_slice(&text).unwrap();
             let mut packed: Value = serde_json::from_slice(package.manifest_text()).unwrap();
             packed.as_object_mut().unwrap().remove("files");
             assert_eq!(packed, wanted, "{name}'s manifest has changed: {REPACK}");
@@ -121,11 +176,13 @@ mod tests {
         distinct.sort();
         distinct.dedup();
         assert_eq!(distinct.len(), ids.len(), "{ids:?}");
-        // every folder under plugins/ comes with the app, and nothing else does
+        // every folder under plugins/ comes with the app but those it says it doesn't, and nothing
+        // else does
         let mut folders: Vec<String> = std::fs::read_dir(&root)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter(|name| root.join(name).join("craft-extension.json").is_file())
+            .filter(|name| root.join(name).join("craft-extension.json").is_file() || is_v2(&root.join(name)))
+            .filter(|name| !NOT_BUNDLED.contains(&name.as_str()))
             .collect();
         folders.sort();
         let names: Vec<&str> = BUNDLED.iter().map(|(name, _)| *name).collect();

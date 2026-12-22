@@ -1,9 +1,12 @@
 //! The brush libraries in the library panel: the title's menu, every library's card and its
 //! menu, and a library with no sets yet.
 
+use procraft_core::tr;
+
+use crate::scroll::ScrollArea;
 use std::sync::Arc;
 
-use egui::{Align2, Color32, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
+use egui::{Align2, Color32, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use procraft_core::{BrushLibraryInfo, CanvasSession};
 
 use super::{Deleting, Library, SET_CELL, one_line};
@@ -103,7 +106,7 @@ impl Library {
                 ui.painter(),
                 middle,
                 Align2::CENTER_TOP,
-                "This library has no brushes yet",
+                tr("This library has no brushes yet"),
                 17.0,
                 Weight::SemiBold,
                 argb(PANEL_TITLE),
@@ -112,7 +115,7 @@ impl Library {
                 ui.painter(),
                 middle + vec2(0.0, 30.0),
                 Align2::CENTER_TOP,
-                "Make a set with +, then brushes in it.",
+                tr("Make a set with +, then brushes in it."),
                 14.0,
                 Weight::Regular,
                 argb(PANEL_GLYPH),
@@ -197,7 +200,7 @@ impl Library {
         if !self.rename_field(ui, session, i, name_at, 14.0) {
             let translated_name = crate::translation::translate(&library.name);
             let name = one_line(ui, translated_name.as_ref(), 14.0, Weight::SemiBold, argb(PANEL_TITLE), name_at.width());
-            painter.galley(name_at.min, name, argb(PANEL_TITLE));
+            crate::look::draw_layout(&painter, name_at.min, name, argb(PANEL_TITLE));
         }
         // the one in use's shown set; another's first with a brush chosen in it
         let chosen =
@@ -216,7 +219,12 @@ impl Library {
             look.icon(ui, icon, pos2(row.left() + 10.0, row.center().y), 18.0, ink);
             let translated_name = crate::translation::translate(&set.name);
             let name = one_line(ui, translated_name.as_ref(), 8.0, Weight::Regular, ink, row.width() - 22.0);
-            painter.galley(pos2(row.left() + 20.0, row.center().y - name.size().y / 2.0), name, ink);
+            crate::look::draw_layout(
+                &painter,
+                pos2(row.left() + 20.0, row.center().y - name.size().y / 2.0),
+                name,
+                ink,
+            );
             y += CARD_SET_ROW + CARD_SET_GAP;
         }
         let left = card.left() + 10.0 + sets_width + 6.0;
@@ -238,7 +246,7 @@ impl Library {
             }
             let translated_name = crate::translation::translate(&b.name);
             let name = one_line(ui, translated_name.as_ref(), 8.0, Weight::Regular, argb(PANEL_TITLE), width - 4.0);
-            painter.galley(row.min + vec2(3.0, 1.0), name, argb(PANEL_TITLE));
+            crate::look::draw_layout(&painter, row.min + vec2(3.0, 1.0), name, argb(PANEL_TITLE));
             y += CARD_BRUSH + 2.0;
         }
     }
@@ -286,13 +294,13 @@ impl Library {
     ) {
         let ink = menu::INK;
         let entries: Vec<Entry> = if self.showing_libraries {
-            vec![Entry::Item(&icons::MENU_RESTORE, "Restore default library", ink)]
+            vec![Entry::Item(&icons::MENU_RESTORE, procraft_core::message!("Restore default library"), ink)]
         } else {
             vec![
-                Entry::Item(&icons::MENU_RENAME, "Rename", ink),
-                Entry::Item(&icons::MENU_SHARE, "Share", ink),
+                Entry::Item(&icons::MENU_RENAME, procraft_core::message!("Rename"), ink),
+                Entry::Item(&icons::MENU_SHARE, procraft_core::message!("Share"), ink),
                 Entry::Rule(11.0),
-                Entry::Item(&icons::MENU_LIBRARIES, "Back to libraries", ink),
+                Entry::Item(&icons::MENU_LIBRARIES, procraft_core::message!("Back to libraries"), ink),
             ]
         };
         let size = vec2(menu::LIBRARY_WIDTH, menu::entries_height(&entries));
@@ -312,8 +320,8 @@ impl Library {
             "Share" => {
                 let name = libraries.iter().find(|l| l.current).map_or("Brushes", |l| l.name.as_str());
                 match session.brush_library_as_file() {
-                    Some(bytes) => crate::files::save_file(&bytes, name, "brushlibrary", "Brush library"),
-                    None => crate::files::say("This library has no brushes to share."),
+                    Some(bytes) => crate::files::save_file(&bytes, name, "brushlibrary", tr("Brush library")),
+                    None => crate::files::say(tr("This library has no brushes to share.")),
                 }
             }
             "Back to libraries" => self.showing_libraries = true,
@@ -336,8 +344,8 @@ impl Library {
         backdrops: &mut Vec<f32>,
     ) {
         let entries = [
-            Entry::Item(&icons::MENU_NEW_LIBRARY, "Create new library", menu::INK),
-            Entry::Item(&icons::MENU_FOLDER, "Import from Files", menu::INK),
+            Entry::Item(&icons::MENU_NEW_LIBRARY, procraft_core::message!("Create new library"), menu::INK),
+            Entry::Item(&icons::MENU_FOLDER, procraft_core::message!("Import from Files"), menu::INK),
         ];
         let size = vec2(menu::LIBRARY_WIDTH, menu::entries_height(&entries));
         let rect = Rect::from_min_size(pos2(plus.right() - size.x, plus.bottom()), size);
@@ -360,7 +368,7 @@ impl Library {
             if session.new_brush_library().is_none() {
                 log::error!("a new brush library couldn't be made");
             }
-        } else if let Some((path, name)) = crate::files::pick_path("Import a brush library") {
+        } else if let Some((path, name)) = crate::files::pick_path(tr("Import a brush library")) {
             // read on a thread of its own (with the import card, which the app shows), then added
             // as a library and brought into use
             self.picked_file = Some((path, name, true));
@@ -380,12 +388,12 @@ impl Library {
         let Some(card) = self.card_rects.iter().find(|(c, _)| *c == i).map(|(_, r)| *r) else { return };
         let ink = menu::INK;
         let mut entries = vec![
-            Entry::Item(&icons::MENU_RENAME, "Rename", ink),
-            Entry::Item(&icons::MENU_DUPLICATE, "Duplicate", ink),
+            Entry::Item(&icons::MENU_RENAME, procraft_core::message!("Rename"), ink),
+            Entry::Item(&icons::MENU_DUPLICATE, procraft_core::message!("Duplicate"), ink),
         ];
         if libraries.len() > 1 {
             entries.push(menu::DIVIDER);
-            entries.push(Entry::Item(&icons::MENU_TRASH, "Delete", menu::DANGER));
+            entries.push(Entry::Item(&icons::MENU_TRASH, procraft_core::message!("Delete"), menu::DANGER));
         }
         let size = vec2(menu::LIBRARY_WIDTH, menu::entries_height(&entries));
         let rect = Rect::from_min_size(pos2(card.center().x - size.x / 2.0, card.top() + card.height() / 4.0), size);
@@ -409,9 +417,9 @@ impl Library {
             _ => {
                 self.delete_what = Some(Deleting::Library(i as u32));
                 self.deleting.open(
-                    "Delete this library?",
-                    "Its sets and brushes go with it.",
-                    "Delete",
+                    tr("Delete this library?"),
+                    tr("Its sets and brushes go with it."),
+                    tr("Delete"),
                     Some(&icons::TRASH),
                 );
             }

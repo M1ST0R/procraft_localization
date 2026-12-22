@@ -4,6 +4,9 @@
 //! face), the design sliders and the attributes. As the Android app's (ui/TextUi.kt); the core
 //! lays the text out and draws it.
 
+use procraft_core::tr;
+
+use crate::scroll::ScrollArea;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -77,7 +80,7 @@ pub fn prepare_fonts() {
 
 /// Waits until the fonts are read: Inter, the system's (the generic families pointed at them) and
 /// those imported. Read once.
-fn fonts_ready() {
+pub(crate) fn fonts_ready() {
     static READY: OnceLock<()> = OnceLock::new();
     READY.get_or_init(|| {
         for &(_, bytes) in &crate::look::INTER_FACES {
@@ -265,6 +268,12 @@ impl TextEditor {
         self.info.is_some()
     }
 
+    /// Whether it asks now to rasterize the current text layer.
+    #[cfg(test)]
+    pub fn asks_rasterize(&self) -> bool {
+        self.rasterize.asking().is_some()
+    }
+
     /// Another artwork is shown.
     pub fn forget(&mut self) {
         self.info = None;
@@ -432,15 +441,15 @@ impl TextEditor {
         }
     }
 
-    /// A stroke landed on a text layer: asks to rasterize it.
+    /// A stroke landed on a text layer: asks to rasterize it, or to edit its text instead.
     pub fn ask_rasterize(&mut self) {
         self.rasterize.ask(Asking {
-            title: "Rasterize this text layer?".into(),
-            message: "Its text can't be edited afterwards; you can paint on it.".into(),
-            action: "Rasterize".into(),
+            title: tr("Rasterize this text layer?").into(),
+            message: tr("Its text can't be edited afterwards; you can paint on it.").into(),
+            action: procraft_core::tr("Edit Text").into(),
             icon: None,
             destructive: false,
-            extra: None,
+            extra: Some(procraft_core::tr("Rasterize").into()),
             first: None,
             alone: false,
         });
@@ -450,11 +459,18 @@ impl TextEditor {
     pub fn show(&mut self, ctx: &egui::Context, look: &mut Look, session: &CanvasSession) -> Option<Said> {
         self.ctx = Some(ctx.clone());
         let mut said = None;
-        if let Some(Answer::Action) = self.rasterize.show(ctx, look)
-            && let Some(l) = session.layers().into_iter().find(|l| l.current)
+        let answer = self.rasterize.show(ctx, look);
+        let current = || session.layers().into_iter().find(|l| l.current);
+        if let Some(Answer::Extra) = answer
+            && let Some(l) = current()
             && session.rasterize_layer(l.id)
         {
-            said = Some(Said::Notice("Text rasterized", true));
+            said = Some(Said::Notice(tr("Text rasterized"), true));
+        }
+        if let Some(Answer::Action) = answer
+            && let Some(l) = current()
+        {
+            self.edit(session, l.id);
         }
         if self.info.is_none() {
             return said;
@@ -746,7 +762,7 @@ impl TextEditor {
             ui.painter(),
             pos2(bar.right() - 24.0, bar.center().y),
             Align2::RIGHT_CENTER,
-            "Edit style",
+            tr("Edit style"),
             15.0,
             Weight::Regular,
             argb(SHEET_INK),
@@ -816,14 +832,21 @@ impl TextEditor {
             &painter,
             pos2(done.left() - 13.0 - 14.0, cy),
             Align2::RIGHT_CENTER,
-            "Cancel",
+            tr("Cancel"),
             15.0,
             Weight::Regular,
             ink,
         );
         let cancel = Rect::from_min_max(pos2(cancel.left() - 14.0, cy - 21.5), pos2(cancel.right() + 14.0, cy + 21.5));
-        let import =
-            text(&painter, pos2(cancel.left() - 14.0, cy), Align2::RIGHT_CENTER, "Import", 15.0, Weight::Regular, ink);
+        let import = text(
+            &painter,
+            pos2(cancel.left() - 14.0, cy),
+            Align2::RIGHT_CENTER,
+            tr("Import"),
+            15.0,
+            Weight::Regular,
+            ink,
+        );
         let import = Rect::from_min_max(pos2(import.left() - 14.0, cy - 21.5), pos2(import.right() + 14.0, cy + 21.5));
         painter.set(behind, Shape::rect_filled(import.union(cancel), 21.5, argb(SHEET_CAPSULE)));
         let mut said = None;
@@ -976,7 +999,7 @@ impl TextEditor {
             Rect::from_min_max(pos2(inside.left() + 10.0, inside.top()), pos2(inside.right() - 17.0, inside.bottom()));
         let mut child = ui.new_child(UiBuilder::new().max_rect(list));
         let mut tapped = None;
-        egui::ScrollArea::vertical()
+        ScrollArea::vertical()
             .id_salt(("text cells", id))
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(&mut child, |ui| {
@@ -1083,7 +1106,7 @@ impl TextEditor {
             ("Size", ((chosen.size - 1.0) / 1999.0).clamp(0.0, 1.0).sqrt(), format!("{:.1}pt", pt(chosen.size)), false),
             ("Kerning", chosen.kerning / 2.0 + 0.5, format!("{:.1}%", chosen.kerning * 100.0), true),
             ("Tracking", chosen.tracking / 2.0 + 0.5, format!("{:.1}%", chosen.tracking * 100.0), true),
-            ("Leading", info.leading / 2.0 + 0.5, format!("{}pt", pt(info.leading * info.size).round()), true),
+            (tr("Leading"), info.leading / 2.0 + 0.5, format!("{}pt", pt(info.leading * info.size).round()), true),
             ("Baseline", chosen.baseline / 2.0 + 0.5, format!("{}pt", pt(chosen.baseline * chosen.size).round()), true),
             ("Opacity", chosen.opacity, format!("{:.1}%", chosen.opacity * 100.0), false),
         ];
@@ -1114,7 +1137,8 @@ impl TextEditor {
                     argb(pc::ACCENT),
                 );
             }
-            let x = (x0 + track.width() * v).clamp(x0 + 8.0, x1 - 8.0);
+            // (never a panic for a bar narrower than the knob: it then stays at the bar's left)
+            let x = (x0 + track.width() * v).min(x1 - 8.0).max(x0 + 8.0);
             painter.rect_filled(Rect::from_center_size(pos2(x, y), vec2(16.0, 10.0)), 5.0, Color32::WHITE);
             let response = ui.interact(slider, ui.scope_id().with(("design", label)), Sense::click_and_drag());
             if response.is_pointer_button_down_on()
@@ -1267,7 +1291,8 @@ impl TextEditor {
     /// Copies the font files the user picks into the app and offers them; the text takes the first.
     fn import_font(&mut self, session: &CanvasSession) -> Option<Said> {
         let endings = ["ttf", "otf", "ttc", "otc", "TTF", "OTF", "TTC", "OTC"];
-        let picked = crate::files::dialog().set_title("Import fonts").add_filter("Fonts", &endings).pick_files()?;
+        let picked =
+            crate::files::dialog().set_title(tr("Import fonts")).add_filter(tr("Fonts"), &endings).pick_files()?;
         fonts_ready();
         // kept in the fonts folder by the core (a file that isn't a font is dropped)
         let mut kept = picked.iter().filter_map(|from| {
@@ -1277,7 +1302,7 @@ impl TextEditor {
         let first = kept.next()?;
         let more = kept.count() > 0;
         self.restyle(session, TextStyleChange::Font { family: first.family });
-        Some(Said::Notice(if more { "Fonts imported" } else { "Font imported" }, false))
+        Some(Said::Notice(if more { tr("Fonts imported") } else { tr("Font imported") }, false))
     }
 }
 

@@ -3,21 +3,24 @@ import SwiftUI
 private var modeBar: Color { Look.shared.light ? Color(argb: 0xD6EE_EEEE) : Color(argb: 0xD63B_3B3B) }
 private var modeText: Color { Look.shared.light ? Color(argb: 0xFF6A_6A6A) : Color(argb: 0xFFC5_C5C5) }
 private var modesFill: Color { Look.shared.light ? Color(argb: 0xFFFF_FFFF) : Color(argb: 0xFF7B_7B7B) }
+/// A kind's icon and words on the modes track: white on the chosen one's blue and on the dark
+/// look's grey track; the kinds' dark grey on the light look's white one.
+private func modesInk(_ chosen: Bool) -> Color { chosen || !Look.shared.light ? .white : Color(argb: 0xFF3B_3B3B) }
 
 private extension QuickShapeKind {
     var label: String {
         switch self {
-        case .line: "Line"
-        case .polyline: "Polyline"
-        case .arc: "Arc"
-        case .ellipse: "Ellipse"
-        case .circle: "Circle"
-        case .triangle: "Triangle"
-        case .equilateralTriangle: "Equilateral"
-        case .quadrilateral: "Quadrilateral"
-        case .rectangle: "Rectangle"
-        case .square: "Square"
-        case .curve: "Curve"
+        case .line: tr("Line")
+        case .polyline: tr("Polyline")
+        case .arc: tr("Arc")
+        case .ellipse: tr("Ellipse")
+        case .circle: tr("Circle")
+        case .triangle: tr("Triangle")
+        case .equilateralTriangle: tr("Equilateral")
+        case .quadrilateral: tr("Quadrilateral")
+        case .rectangle: tr("Rectangle")
+        case .square: tr("Square")
+        case .curve: tr("Curve")
         }
     }
 
@@ -52,7 +55,7 @@ struct QuickShapeBar: View {
                     // drawn in a 28 frame, shown as it is
                     PcIconView(info.kind.icon, size: 28, color: modeText)
                         .frame(width: 29, height: 28)
-                    Text(verbatim: model.quickShapeEditing ? "Editing" : info.kind.label)
+                    Text(verbatim: model.quickShapeEditing ? tr("Editing") : info.kind.label)
                         .font(.system(size: 17, weight: .bold))
                         .foregroundStyle(modeText)
                         .lineLimit(1)
@@ -78,10 +81,10 @@ struct QuickShapeBar: View {
                         ForEach(info.choices, id: \.self) { kind in
                             let chosen = kind == info.kind
                             HStack(spacing: 6) {
-                                PcIconView(kind.icon, size: 28, color: .white)
+                                PcIconView(kind.icon, size: 28, color: modesInk(chosen))
                                 Text(verbatim: kind.label)
                                     .font(.system(size: 14))
-                                    .foregroundStyle(Color.white)
+                                    .foregroundStyle(modesInk(chosen))
                                     .lineLimit(1)
                             }
                             .frame(width: each, height: 28)

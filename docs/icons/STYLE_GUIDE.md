@@ -52,7 +52,7 @@ contributor. `LucideIcons` keeps the Lucide set beside them.
 | Smudge | a hand pointing down to the left (lork's drawing) |
 | Erase | an eraser block with a band at its lower end (lork's drawing, its end drawn whole) |
 | Layers | two rounded sheets, the back one up to the right (lork's drawing, set further apart) |
-| Undo / Redo | a curved arrow turning back / forward |
+| Undo / Redo | a U-turn arrow: a line along the bottom turning up round a half circle and back to a head pointing back / forward (Josh's drawing; Redo is Undo mirrored) |
 
 ## The Actions panel's tabs
 
@@ -263,3 +263,13 @@ Hard Light a spotlight, Vivid Light a bolt, Linear Light a torch, Pin Light a th
 four squares; Subtract a minus, Divide a division sign; Hue the colour wheel, Saturation a drop
 filled halfway, Color three overlapping circles, Luminosity a disc half solid on the slant; Behind
 a solid sheet behind an outline; Height an arrow standing on a base, Linear Height a ramp.
+
+## ProCraft Pocket
+
+Pocket's own glyphs, where the phone's slot measures a shape the app's icon doesn't fill
+(`POCKET_ICONS` in `tools/icons/draw_icons.py`, masters in `pocket/assets/icons/`, drawn into
+`PocketGlyphs`):
+
+| Control | Idea |
+|---|---|
+| Erase (the canvas cluster) | a block eraser on a slope up to the right, its bare tip parted off by a knockout and worn flat where it meets the paper |

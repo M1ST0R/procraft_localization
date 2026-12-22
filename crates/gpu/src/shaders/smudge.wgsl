@@ -612,10 +612,8 @@ fn stamp_half(d: Dab) -> vec2<f32> {
 
 fn mask(d: Dab, t: vec2<f32>) -> f32 {
     if (d.shape < 0) {
-        let r = length(t) * d.radius;
-        let rim = clamp(d.radius - r + 0.5, 0.0, 1.0);
-        let soft = 1.0 - smoothstep(min(st.hardness, 0.999) * d.radius, d.radius + 0.5, r);
-        return min(rim, soft);
+        // as a brush stamp's (see blend.wgsl's `round_cover`)
+        return round_cover(d.radius, length(t) * d.radius, st.hardness, st.shape_lod_cap, st.shape_sharp > 0.5);
     }
     // the shape fills the stamp's quad, as a brush stamp's does
     let half = stamp_half(d);
@@ -627,9 +625,11 @@ fn mask(d: Dab, t: vec2<f32>) -> f32 {
         let texel = textureLoad(shapes, at, d.shape, 0);
         return select(texel.r, texel.a, st.tip_kind > 0u);
     }
+    // at the level the quad's narrower way needs, as a brush stamp's (see stamp.wgsl's
+    // `narrow_reach`)
     // (a brush file's own image is bigger than the brush images, by as many levels)
     let side = f32(textureDimensions(shapes).x);
-    let lod = clamp(log2(0.5 * side / (d.radius + QUAD_REACH)), 0.0, st.shape_lod_cap + log2(side / 256.0));
+    let lod = clamp(log2(0.5 * side / (min(half.x, half.y) + QUAD_REACH)), 0.0, st.shape_lod_cap + log2(side / 256.0));
     let texel = textureSampleLevel(shapes, shape_smp, uv, d.shape, lod);
     return select(texel.r, texel.a, st.tip_kind > 0u);
 }
@@ -788,9 +788,10 @@ fn deposit(d: Dab, p: vec2<i32>, found: Found) -> Deposit {
     let s = sin(d.angle);
     let local = vec2<f32>(off.x * c + off.y * s, -off.x * s + off.y * c);
     let t = vec2<f32>(local.x / d.radius, local.y / (d.radius * d.roundness));
-    // the stamp's quad
+    // the stamp's quad (the round tip's: its picture's square, as a brush stamp's)
     let half = stamp_half(d);
-    let reach = (half + QUAD_REACH) / half;
+    let apron = select(vec2<f32>(QUAD_REACH), round_apron(half), d.shape < 0 && st.shape_sharp <= 0.5);
+    let reach = (half + apron) / half;
     if (abs(t.x) > reach.x || abs(t.y) > reach.y) {
         return dep;
     }

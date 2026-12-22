@@ -37,11 +37,11 @@ enum ColorMode: CaseIterable {
 
     var label: String {
         switch self {
-        case .disc: "Disc"
-        case .classic: "Classic"
-        case .harmony: "Harmony"
-        case .value: "Value"
-        case .palettes: "Palettes"
+        case .disc: tr("Disc")
+        case .classic: tr("Classic")
+        case .harmony: tr("Harmony")
+        case .value: tr("Value")
+        case .palettes: tr("Palettes")
         }
     }
 
@@ -62,11 +62,11 @@ enum HarmonyKind: CaseIterable {
 
     var label: String {
         switch self {
-        case .complementary: "Complementary"
-        case .splitComplementary: "Split Complementary"
-        case .analogous: "Analogous"
-        case .triadic: "Triadic"
-        case .tetradic: "Tetradic"
+        case .complementary: tr("Complementary")
+        case .splitComplementary: tr("Split Complementary")
+        case .analogous: tr("Analogous")
+        case .triadic: tr("Triadic")
+        case .tetradic: tr("Tetradic")
         }
     }
 
@@ -179,7 +179,7 @@ struct ColorPanel: View {
         let height: CGFloat = short && model.colorMode == .disc ? 57 : 64
         return ZStack(alignment: .topLeading) {
             if background != nil {
-                PanelHeader(title: "Background", start: 20, end: 12, height: height, chevron: false) {
+                PanelHeader(title: tr("Background"), start: 20, end: 12, height: height, chevron: false) {
                     PcIconView(PcIcons.doneTick, size: 40, color: .white)
                         .frame(width: 44, height: 44)
                         .background(Circle().fill(Pc.accent))
@@ -188,7 +188,7 @@ struct ColorPanel: View {
                         .padding(.top, 19)
                 }
             } else if model.colorMode == .palettes {
-                PanelHeader(title: "Palettes", start: 20, end: 17, chevron: false) {
+                PanelHeader(title: tr("Palettes"), start: 20, end: 17, chevron: false) {
                     PcIconView(PcIcons.plusMedium, size: 41, color: Pc.panelGlyph)
                         .frame(width: 40, height: 41)
                         .contentShape(Rectangle())
@@ -196,7 +196,7 @@ struct ColorPanel: View {
                         .padding(.top, 12)
                 }
             } else {
-                PanelHeader(title: "Colors", start: 20, end: 20, height: height, chevron: false) {
+                PanelHeader(title: tr("Colors"), start: 20, end: 20, height: height, chevron: false) {
                     HStack(spacing: 8) {
                         // the colour model, for the pages that work in one
                         if model.colorMode != .harmony {
@@ -333,8 +333,8 @@ struct ColorPanel: View {
                 model.paletteFromPicture(data.flatMap { UIImage(data: $0) })
             }
         }
-        .fileImporter(isPresented: fileAsked, allowedContentTypes: [.item]) { result in
-            if case let .success(url) = result {
+        .filePicker(isPresented: fileAsked, types: [.item]) { urls in
+            if let url = urls.first {
                 model.paletteFromFile(url)
             }
         }
@@ -1139,7 +1139,7 @@ private struct HexRow: View {
         let field = RoundedRectangle(cornerRadius: 7, style: .circular)
         let shown = typed.flatMap { $0.isEmpty ? nil : $0 } ?? String(format: "%06X", rgb)
         HStack(spacing: 0) {
-            Text(verbatim: "Hexadecimal")
+            Text(verbatim: tr("Hexadecimal"))
                 .font(.system(size: 16))
                 .foregroundStyle(Pc.panelTitle)
                 .padding(.leading, 13)
@@ -1274,12 +1274,12 @@ private struct HistoryBlock: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            Text(verbatim: "History")
+            Text(verbatim: tr("History"))
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(Pc.panelTitle)
                 .padding(.leading, 21)
                 .padding(.top, 13)
-            Text(verbatim: "Clear")
+            Text(verbatim: tr("Clear"))
                 .font(.system(size: 13))
                 .foregroundStyle(Pc.clearText)
                 .frame(width: 86, height: 22.5)
@@ -1331,7 +1331,7 @@ private struct ShortBottom: View {
         let palette = model.palettes.indices.contains(model.defaultPalette) ? model.palettes[model.defaultPalette] : nil
         let history = AppSettings.shared.colorHistoryShown || palette == nil
         ZStack(alignment: .topLeading) {
-            Text(verbatim: history ? "History" : palette?.name ?? "")
+            Text(verbatim: history ? tr("History") : palette?.name ?? "")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(Pc.panelTitle)
                 .lineLimit(1)
@@ -1517,8 +1517,8 @@ private struct PalettesList: View {
         let cards = AppSettings.shared.paletteCards
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                option(!cards, PcIcons.cardCompact, "Compact", cards: false)
-                option(cards, PcIcons.cardStack, "Cards", cards: true)
+                option(!cards, PcIcons.cardCompact, tr("Compact"), cards: false)
+                option(cards, PcIcons.cardStack, tr("Cards"), cards: true)
             }
             .padding(2)
             .frame(height: 36)
@@ -1663,28 +1663,28 @@ private struct ColorMenus: View {
     /// example palettes back.
     private var addMenu: some View {
         GlassMenu(overPanel: true) {
-            MenuRow(icon: PcIcons.menuGrid, label: "Create new palette") {
+            MenuRow(icon: PcIcons.menuGrid, label: tr("Create new palette")) {
                 close()
                 model.addPalette()
             }
-            MenuRow(icon: PcIcons.menuCamera, label: "New from camera") {
+            MenuRow(icon: PcIcons.menuCamera, label: tr("New from camera")) {
                 close()
                 if UIImagePickerController.isSourceTypeAvailable(.camera) {
                     ui.takingPhoto = true
                 } else {
-                    model.showNotice("No camera is available.", warning: true)
+                    model.showNotice(tr("No camera is available."), warning: true)
                 }
             }
-            MenuRow(icon: PcIcons.menuFolder, label: "New from file") {
+            MenuRow(icon: PcIcons.menuFolder, label: tr("New from file")) {
                 close()
                 ui.choosingFile = true
             }
-            MenuRow(icon: PcIcons.menuPhoto, label: "New from photos") {
+            MenuRow(icon: PcIcons.menuPhoto, label: tr("New from photos")) {
                 close()
                 ui.choosingPhoto = true
             }
             MenuLine()
-            MenuRow(icon: PcIcons.menuRestore, label: "Restore example palettes") {
+            MenuRow(icon: PcIcons.menuRestore, label: tr("Restore example palettes")) {
                 close()
                 model.restoreExamplePalettes()
             }
@@ -1698,22 +1698,22 @@ private struct ColorMenus: View {
     private func paletteMenu(_ i: Int) -> some View {
         GlassMenu(overPanel: true) {
             if model.defaultPalette != i {
-                MenuRow(icon: PcIcons.menuCheckCircle, label: "Set as active") {
+                MenuRow(icon: PcIcons.menuCheckCircle, label: tr("Set as active")) {
                     close()
                     model.chooseDefaultPalette(i)
                 }
             }
-            MenuRow(icon: PcIcons.menuDuplicate, label: "Duplicate") {
+            MenuRow(icon: PcIcons.menuDuplicate, label: tr("Duplicate")) {
                 close()
                 model.duplicatePalette(i)
             }
-            MenuRow(icon: PcIcons.menuShare, label: "Share") {
+            MenuRow(icon: PcIcons.menuShare, label: tr("Share")) {
                 close()
                 model.sharePalette(i)
             }
             if model.palettes.count > 1 {
                 MenuLine()
-                MenuRow(icon: PcIcons.menuTrash, label: "Delete", ink: Pc.menuDanger) {
+                MenuRow(icon: PcIcons.menuTrash, label: tr("Delete"), ink: Pc.menuDanger) {
                     close()
                     model.deletePalette(i)
                 }
@@ -1732,7 +1732,7 @@ private struct ColorMenus: View {
         return VStack(spacing: 0) {
             ForEach([true, false], id: \.self) { on in
                 HStack(spacing: 0) {
-                    Text(verbatim: on ? "Color history" : "Active palette")
+                    Text(verbatim: on ? tr("Color history") : tr("Active palette"))
                         .font(.system(size: 17))
                         .foregroundStyle(Pc.menuInk)
                         .lineLimit(1)
@@ -1750,7 +1750,7 @@ private struct ColorMenus: View {
             }
             if history {
                 MenuLine(gap: 10.5)
-                MenuRow(icon: PcIcons.sweep, label: "Clear history", ink: Pc.menuDanger, iconSize: 41) {
+                MenuRow(icon: PcIcons.sweep, label: tr("Clear history"), ink: Pc.menuDanger, iconSize: 41) {
                     model.clearHistory()
                     close()
                 }
@@ -1812,10 +1812,15 @@ private struct DiscPicker: View {
     /// The colour in the colour model chosen; none or HSB, the disc is HSB's own.
     var m: ModelColor?
     @Environment(\.displayScale) private var displayScale
-    /// The disc's picture for the hue it was made for.
-    @State private var disc: (hue: Float, image: UIImage)?
+    /// The disc's picture for the hue (and the size) it was made for.
+    @State private var disc: (hue: Float, side: Int, image: UIImage)?
     /// Whether the touch now held began on the ring.
     @State private var onRing: Bool?
+    /// Pinched open, the disc grows over the ring (1 its own size), and how large a pinch under way
+    /// found it; the colour as the touch found it, put back if a second finger makes it a pinch.
+    @State private var zoom: CGFloat = 1
+    @State private var pinchFrom: CGFloat?
+    @State private var pressBefore: (Float, Float, Float)?
 
     private static let ring: AngularGradient = {
         let hues = hueStops(control: .ring)
@@ -1840,10 +1845,16 @@ private struct DiscPicker: View {
         // compact, the whole picker is 240 across instead of 364
         let k: CGFloat = compact ? 240 / 364 : 1
         let across = 364 * k
-        let radius = discRadius * k
-        let inner = ringInner * k
-        let outer = ringOuter * k
-        let side = Int((radius * 2 * displayScale).rounded())
+        // pinched, the disc grows over the ring, which keeps its size (both shrink a little
+        // together when pinched past the disc's own size)
+        let whole = min(zoom, 1)
+        let radius = discRadius * k * zoom
+        let inner = ringInner * k * whole
+        let outer = ringOuter * k * whole
+        // drawn as large as it is grown to once it rests there
+        let grown = pinchFrom == nil && zoom > 1
+        let side = Int((discRadius * k * (grown ? CGFloat(discZoom()) : 1) * 2 * displayScale).rounded())
+        let ringKnob = CGFloat(discRingKnob(scale: Float(zoom)))
         let left: CGFloat = compact ? 10 : 6
         let top: CGFloat = compact ? 4 : short ? 0 : 8
         let bottom: CGFloat = compact ? 6 : short ? 3 : 17
@@ -1858,13 +1869,16 @@ private struct DiscPicker: View {
             if let picture = disc?.image {
                 context.draw(Image(uiImage: picture), in: CGRect(x: o.x - radius, y: o.y - radius, width: radius * 2, height: radius * 2))
             }
-            // the ring's knob sits on the middle of the ring, where the hue is
+            // the ring's knob sits on the middle of the ring, where the hue is, fading and shrinking
+            // as the disc covers the ring
             let turn = CGFloat(huePosition(control: .ring, hue: hue)) * 2 * .pi
-            drawKnob(&context, at: CGPoint(x: o.x + cos(turn) * mid, y: o.y - sin(turn) * mid), radius: 26.2 * k,
-                     fill: CanvasSpace.shared.color(CanvasModel.rgb(hue: hue, saturation: 1, brightness: 1)))
+            if ringKnob > 0 {
+                drawKnob(&context, at: CGPoint(x: o.x + cos(turn) * mid, y: o.y - sin(turn) * mid), radius: 26.2 * k * whole * ringKnob,
+                         fill: CanvasSpace.shared.color(CanvasModel.rgb(hue: hue, saturation: 1, brightness: 1)), opacity: ringKnob)
+            }
             let p = squareToDiscPoint(x: c.saturation * 2 - 1, y: 1 - c.brightness * 2)
             if p.count >= 2 {
-                drawKnob(&context, at: CGPoint(x: o.x + CGFloat(p[0]) * radius, y: o.y + CGFloat(p[1]) * radius), radius: 10.75,
+                drawKnob(&context, at: CGPoint(x: o.x + CGFloat(p[0]) * radius, y: o.y + CGFloat(p[1]) * radius), radius: 10.75 * whole,
                          fill: CanvasSpace.shared.color(c.rgb()))
             }
         }
@@ -1877,12 +1891,18 @@ private struct DiscPicker: View {
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { drag in
+                    // (a pinch has the touch)
+                    if pinchFrom != nil {
+                        return
+                    }
                     // in the picker's own square (past its padding)
                     let centre = CGPoint(x: left + across / 2, y: top + across / 2)
                     let d = CGPoint(x: drag.location.x - centre.x, y: drag.location.y - centre.y)
                     if onRing == nil {
                         let start = CGPoint(x: drag.startLocation.x - centre.x, y: drag.startLocation.y - centre.y)
-                        onRing = hypot(start.x, start.y) > (radius + inner) / 2
+                        // grown, the disc covers as much of the ring as it reaches
+                        onRing = hypot(start.x, start.y) > max((discRadius * k + inner) / 2, radius)
+                        pressBefore = (c.hue, c.saturation, c.brightness)
                     }
                     if onRing == true {
                         var turn = Float(atan2(-d.y, d.x) / (2 * .pi))
@@ -1902,11 +1922,49 @@ private struct DiscPicker: View {
                         }
                     }
                 }
-                .onEnded { _ in onRing = nil }
+                .onEnded { _ in
+                    onRing = nil
+                    pressBefore = nil
+                }
         )
-        .task(id: hue) {
+        // two fingers pinch the disc open over the ring, or back (the core's rule); the colour a
+        // first finger picked is put back
+        .simultaneousGesture(
+            MagnifyGesture()
+                .onChanged { value in
+                    if pinchFrom == nil {
+                        pinchFrom = zoom
+                        if let before = pressBefore {
+                            c.setHsv(before.0, before.1, before.2)
+                        }
+                    }
+                    zoom = CGFloat(discPinchScale(fingers: Float((pinchFrom ?? 1) * value.magnification)))
+                }
+                .onEnded { value in
+                    let target = CGFloat(discPinchSettle(fingers: Float((pinchFrom ?? 1) * value.magnification)))
+                    pinchFrom = nil
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.5)) { zoom = target }
+                }
+        )
+        // a double-tap on the disc snaps the colour to the nearest of nine places: the middle and
+        // eight round the edge, 45° apart
+        .simultaneousGesture(
+            SpatialTapGesture(count: 2)
+                .onEnded { tap in
+                    let centre = CGPoint(x: left + across / 2, y: top + across / 2)
+                    let d = CGPoint(x: tap.location.x - centre.x, y: tap.location.y - centre.y)
+                    guard hypot(d.x, d.y) <= max((discRadius * k + inner) / 2, radius) else { return }
+                    let snapped = colourModelDiscSnap(
+                        model: .hsb, h: c.hue, s: c.saturation, t: c.brightness, u: Float(d.x / radius), v: Float(d.y / radius)
+                    )
+                    if snapped.count >= 3 {
+                        c.setHsv(c.hue, snapped[1], snapped[2])
+                    }
+                }
+        )
+        .task(id: DiscPictureKey(hue: hue, side: side)) {
             // the saturation/brightness disc for the hue, with a soft edge, as the core draws it
-            if disc?.hue == hue {
+            if disc?.hue == hue, disc?.side == side {
                 return
             }
             let made = await Task.detached(priority: .userInitiated) { () -> UIImage? in
@@ -1914,26 +1972,36 @@ private struct DiscPicker: View {
                 return CanvasModel.image(ThumbnailImage(width: UInt32(side), height: UInt32(side), rgba: rgba))
             }.value
             if let made {
-                disc = (hue, made)
+                disc = (hue, side, made)
             }
         }
     }
 }
 
-/// A colour knob drawn into `context`: `fill` inside a thin white ring, over a soft shadow.
-private func drawKnob(_ context: inout GraphicsContext, at c: CGPoint, radius r: CGFloat, fill: Color) {
-    var shadowed = context
-    shadowed.addFilter(.blur(radius: 2))
-    shadowed.fill(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r + 2, width: r * 2, height: r * 2)), with: .color(Color(argb: 0x5900_0000)))
-    context.fill(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)), with: .color(fill))
-    let ring = r - 0.6
-    context.stroke(Path(ellipseIn: CGRect(x: c.x - ring, y: c.y - ring, width: ring * 2, height: ring * 2)), with: .color(.white), lineWidth: 1.2)
+/// What the disc's picture is made for: its hue and its size in pixels.
+private struct DiscPictureKey: Equatable {
+    let hue: Float
+    let side: Int
 }
 
-/// A picker's picture in a colour model, and what it was made for.
+/// A colour knob drawn into `context`: `fill` inside a thin white ring, over a soft shadow, at
+/// `opacity`.
+private func drawKnob(_ context: inout GraphicsContext, at c: CGPoint, radius r: CGFloat, fill: Color, opacity: CGFloat = 1) {
+    var faded = context
+    faded.opacity = opacity
+    var shadowed = faded
+    shadowed.addFilter(.blur(radius: 2))
+    shadowed.fill(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r + 2, width: r * 2, height: r * 2)), with: .color(Color(argb: 0x5900_0000)))
+    faded.fill(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)), with: .color(fill))
+    let ring = r - 0.6
+    faded.stroke(Path(ellipseIn: CGRect(x: c.x - ring, y: c.y - ring, width: ring * 2, height: ring * 2)), with: .color(.white), lineWidth: 1.2)
+}
+
+/// A picker's picture in a colour model, and what it was made for (and its size in pixels).
 private struct ModelPictureKey: Equatable {
     let model: ColourModel
     let key: UInt32
+    var side: Int = 0
 }
 
 /// The disc picker in another colour model, as the core works it out: the ring's hues as the model
@@ -1949,6 +2017,10 @@ private struct ModelDiscPicker: View {
     @State private var disc: (key: ModelPictureKey, image: UIImage)?
     /// Whether the touch now held began on the ring.
     @State private var onRing: Bool?
+    /// Pinched open, the disc grows over the ring, as HSB's does.
+    @State private var zoom: CGFloat = 1
+    @State private var pinchFrom: CGFloat?
+    @State private var pressBefore: [Float]?
 
     /// Each model's ring, made once.
     private static var rings: [ColourModel: AngularGradient] = [:]
@@ -1977,11 +2049,15 @@ private struct ModelDiscPicker: View {
         // compact, the whole picker is 240 across instead of 364
         let k: CGFloat = compact ? 240 / 364 : 1
         let across = 364 * k
-        let radius = discRadius * k
-        let inner = ringInner * k
-        let outer = ringOuter * k
-        let side = Int((radius * 2 * displayScale).rounded())
-        let key = ModelPictureKey(model: model, key: colourModelDiscKey(model: model, h: h, s: s, t: t))
+        // pinched, the disc grows over the ring, as HSB's does
+        let whole = min(zoom, 1)
+        let radius = discRadius * k * zoom
+        let inner = ringInner * k * whole
+        let outer = ringOuter * k * whole
+        let grown = pinchFrom == nil && zoom > 1
+        let side = Int((discRadius * k * (grown ? CGFloat(discZoom()) : 1) * 2 * displayScale).rounded())
+        let ringKnob = CGFloat(discRingKnob(scale: Float(zoom)))
+        let key = ModelPictureKey(model: model, key: colourModelDiscKey(model: model, h: h, s: s, t: t), side: side)
         let turn = CGFloat(colourModelRingTurn(model: model, hue: h)) * 2 * .pi
         let pure = colourModelPure(model: model, hue: h)
         let at = colourModelDiscPoint(model: model, h: h, s: s, t: t)
@@ -2004,11 +2080,14 @@ private struct ModelDiscPicker: View {
                 if let picture = disc?.image {
                     context.draw(Image(uiImage: picture), in: CGRect(x: o.x - radius, y: o.y - radius, width: radius * 2, height: radius * 2))
                 }
-                // the ring's knob sits on the middle of the ring, where the hue is
-                drawKnob(&context, at: CGPoint(x: o.x + cos(turn) * mid, y: o.y - sin(turn) * mid), radius: 26.2 * k,
-                         fill: CanvasSpace.shared.color(pure))
+                // the ring's knob sits on the middle of the ring, where the hue is, fading as the
+                // disc covers the ring
+                if ringKnob > 0 {
+                    drawKnob(&context, at: CGPoint(x: o.x + cos(turn) * mid, y: o.y - sin(turn) * mid), radius: 26.2 * k * whole * ringKnob,
+                             fill: CanvasSpace.shared.color(pure), opacity: ringKnob)
+                }
                 if at.count >= 2 {
-                    drawKnob(&context, at: CGPoint(x: o.x + CGFloat(at[0]) * radius, y: o.y + CGFloat(at[1]) * radius), radius: 10.75,
+                    drawKnob(&context, at: CGPoint(x: o.x + CGFloat(at[0]) * radius, y: o.y + CGFloat(at[1]) * radius), radius: 10.75 * whole,
                              fill: CanvasSpace.shared.color(current))
                 }
             }
@@ -2021,12 +2100,17 @@ private struct ModelDiscPicker: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { drag in
+                        // (a pinch has the touch)
+                        if pinchFrom != nil {
+                            return
+                        }
                         // in the picker's own square (past its padding)
                         let centre = CGPoint(x: left + across / 2, y: top + across / 2)
                         let d = CGPoint(x: drag.location.x - centre.x, y: drag.location.y - centre.y)
                         if onRing == nil {
                             let start = CGPoint(x: drag.startLocation.x - centre.x, y: drag.startLocation.y - centre.y)
-                            onRing = hypot(start.x, start.y) > (radius + inner) / 2
+                            onRing = hypot(start.x, start.y) > max((discRadius * k + inner) / 2, radius)
+                            pressBefore = m.coords()
                         }
                         let was = m.coords()
                         if onRing == true {
@@ -2039,7 +2123,42 @@ private struct ModelDiscPicker: View {
                             ))
                         }
                     }
-                    .onEnded { _ in onRing = nil }
+                    .onEnded { _ in
+                        onRing = nil
+                        pressBefore = nil
+                    }
+            )
+            // two fingers pinch the disc open over the ring, or back, as HSB's
+            .simultaneousGesture(
+                MagnifyGesture()
+                    .onChanged { value in
+                        if pinchFrom == nil {
+                            pinchFrom = zoom
+                            if let before = pressBefore {
+                                m.set(before)
+                            }
+                        }
+                        zoom = CGFloat(discPinchScale(fingers: Float((pinchFrom ?? 1) * value.magnification)))
+                    }
+                    .onEnded { value in
+                        let target = CGFloat(discPinchSettle(fingers: Float((pinchFrom ?? 1) * value.magnification)))
+                        pinchFrom = nil
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.5)) { zoom = target }
+                    }
+            )
+            // a double-tap on the disc snaps the colour to the nearest of nine places: the middle
+            // and eight round the edge, 45° apart
+            .simultaneousGesture(
+                SpatialTapGesture(count: 2)
+                    .onEnded { tap in
+                        let centre = CGPoint(x: left + across / 2, y: top + across / 2)
+                        let d = CGPoint(x: tap.location.x - centre.x, y: tap.location.y - centre.y)
+                        guard hypot(d.x, d.y) <= max((discRadius * k + inner) / 2, radius) else { return }
+                        let was = m.coords()
+                        m.set(colourModelDiscSnap(
+                            model: model, h: was[0], s: was[1], t: was[2], u: Float(d.x / radius), v: Float(d.y / radius)
+                        ))
+                    }
             )
             if luma {
                 LumaSliders(m: m, coords: coords)
@@ -2235,7 +2354,7 @@ struct CompactColors: View {
     var body: some View {
         Popover(width: compactWidth, arrowX: arrowX, fill: compactFill, side: side) {
             // a 16.5 cap, as measured over a gradient stop
-            Text(verbatim: "Colors")
+            Text(verbatim: tr("Colors"))
                 .font(.system(size: 23, weight: .bold))
                 .foregroundStyle(Pc.panelTitle)
                 .padding(.leading, 18)
@@ -2463,8 +2582,8 @@ private struct FloatingPalettes: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                option("Compact", cards: false)
-                option("Cards", cards: true)
+                option(tr("Compact"), cards: false)
+                option(tr("Cards"), cards: true)
             }
             .frame(height: 36)
             .background(RoundedRectangle(cornerRadius: 9, style: .circular).fill(floatingGroup))
@@ -2497,7 +2616,7 @@ struct FloatingColors: View {
     @State private var dragFrom: CGPoint?
 
     private var title: some View {
-        Text(verbatim: model.colorMode == .palettes ? "Palettes" : "Colors")
+        Text(verbatim: model.colorMode == .palettes ? tr("Palettes") : tr("Colors"))
             .font(.system(size: 24, weight: .bold))
             .foregroundStyle(Pc.panelTitle)
             .frame(height: 40)
@@ -2576,7 +2695,7 @@ struct FloatingColors: View {
         } else if model.floatingColorsAt != nil, let tab = laid, tab.folded {
             FloatingTab(
                 shown: tab,
-                title: model.colorMode == .palettes ? "Palettes" : "Colors",
+                title: model.colorMode == .palettes ? tr("Palettes") : tr("Colors"),
                 onUnfold: { model.foldColours(false) },
                 onDrag: { _, by in model.moveColours(by: by, from: .zero) },
                 onLetGo: { model.letGoColours() }
@@ -2732,8 +2851,8 @@ private struct CompactValue: View {
         let byte: (Float) -> UInt32 = { UInt32(wholeNumber($0 * 255)) }
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                choice("HSB", rgb: false)
-                choice("RGB", rgb: true)
+                choice(tr("HSB"), rgb: false)
+                choice(tr("RGB"), rgb: true)
             }
             .frame(height: 36)
             .background(RoundedRectangle(cornerRadius: 9, style: .circular).fill(group))

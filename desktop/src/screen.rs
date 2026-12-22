@@ -20,6 +20,10 @@ pub struct Screen {
     format: wgpu::TextureFormat,
     /// The brush studio's drawing pad: its own picture, shown by the interface.
     pad: Option<Pad>,
+    /// The pad's pictures let go, still in the frame being drawn: the interface shows a pad's
+    /// picture once more in the frame its studio closes in (laid out before it closed), so they go
+    /// once that frame is drawn ("Missing texture" else, the frame drawing nothing there).
+    pads_gone: Vec<egui::TextureId>,
     /// The canvases' pipelines being made on a thread of their own, the window showing meanwhile
     /// (seconds; many more with Direct3D 12's shader compiler): whether they were made without a
     /// GPU error.
@@ -35,6 +39,8 @@ pub struct Screen {
     pub last: bool,
     /// The system's on-screen keyboard, for a field focused by a finger or a pen.
     pub touch_keyboard: crate::touch_keyboard::TouchKeyboard,
+    /// The pointer the interface asked for in the frame drawn last.
+    pub cursor_icon: egui::CursorIcon,
     /// Whether the interface was told it is on a touch screen, for a tablet's pen that moves the
     /// mouse pointer.
     pen_touch_screen: crate::input::PenTouchScreen,
@@ -44,6 +50,9 @@ pub struct Screen {
     after_frame: crate::interface_pass::AfterFrame,
     /// The frames the window's surface gave no picture for, in a row (see `window_watch`).
     surface_misses: crate::window_watch::SurfaceMisses,
+    /// The surface's picture asked for ahead of the frame drawn into it (see
+    /// [`Screen::ask_picture`]), or why it gave none.
+    held: Option<wgpu::CurrentSurfaceTexture>,
     /// The surface found at another size than the window's, told in the log at most so often.
     size_told: crate::window_watch::LogBudget,
 }
@@ -101,6 +110,12 @@ const SURFACE_RETRY: Duration = Duration::from_millis(100);
 /// How soon a frame whose interface couldn't go up to the GPU is drawn again, once the app has let
 /// go of what it keeps.
 const MISSED_RETRY: Duration = Duration::from_millis(50);
+
+/// Whether a surface shown this way keeps the frames handed to it in a queue, showing one each
+/// refresh.
+fn queues(mode: wgpu::PresentMode) -> bool {
+    matches!(mode, wgpu::PresentMode::Fifo | wgpu::PresentMode::FifoRelaxed)
+}
 
 /// A window of no size is minimised: nothing shows until it has one.
 fn is_minimised(size: winit::dpi::PhysicalSize<u32>) -> bool {
@@ -170,13 +185,16 @@ impl Screen {
     /// [`Screen::new`] on backend `backend`; one that isn't the `last` to try fails on any GPU
     /// error, a lost device or a surface it can't show.
     fn on(window: &Arc<Window>, display: &OwnedDisplayHandle, backend: usize, last: bool) -> Result<Screen, String> {
+        use procraft_core::{tr, trf};
+
         // each stage timed in the log: on a slow driver, where a start stopped shows
         let ms = |since: Instant| since.elapsed().as_millis();
         let window = Arc::clone(window);
         let started = Instant::now();
-        let instance =
-            Gpu::instance_for_display(backend, Box::new(display.clone())).ok_or("no such graphics backend")?;
-        let surface = instance.create_surface(Arc::clone(&window)).map_err(|e| format!("the window's surface: {e}"))?;
+        let instance = Gpu::instance_for_display(backend, Box::new(display.clone()))
+            .ok_or_else(|| tr("no such graphics backend"))?;
+        let surface =
+            instance.create_surface(Arc::clone(&window)).map_err(|e| trf("the window's surface: {0}", &[("0", &e)]))?;
         log::info!("the backend's instance and the window's surface made in {} ms", ms(started));
         let gpu = Gpu::for_surface(instance, &surface).map_err(|e| e.to_string())?;
         procraft_core::keep_device(&gpu);
@@ -185,14 +203,17 @@ impl Screen {
         let config = configure(&gpu, &surface, (size.width, size.height), INTERFACE_WIDE);
         log::info!("the window's surface set up in {} ms", ms(configured));
         if !last && config.is_none() {
-            return Err("the window's surface couldn't be set up".to_owned());
+            return Err(tr("the window's surface couldn't be set up").to_owned());
         }
         let format = config.as_ref().map_or(wgpu::TextureFormat::Bgra8Unorm, |c| c.format);
         let interface = Instant::now();
         let renderer = egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
         log::info!("the interface's pipelines made in {} ms", ms(interface));
         if !last && (gpu.errors() > 0 || gpu.is_lost()) {
-            return Err(format!("the interface's pipelines: {} GPU errors, lost {}", gpu.errors(), gpu.is_lost()));
+            return Err(trf(
+                "the interface's pipelines: {0} GPU errors, lost {1}",
+                &[("0", &gpu.errors()), ("1", &gpu.is_lost())],
+            ));
         }
         let ctx = egui::Context::default();
         // Ctrl (⌘) with + - 0 zoom the canvas (the interface's shortcuts), not the whole interface
@@ -214,16 +235,19 @@ impl Screen {
             renderer,
             format,
             pad: None,
+            pads_gone: Vec::new(),
             canvases: None,
             canvases_since: Instant::now(),
             canvases_later: None,
             tried: 0,
             last,
             touch_keyboard: crate::touch_keyboard::TouchKeyboard::default(),
+            cursor_icon: egui::CursorIcon::Default,
             pen_touch_screen: crate::input::PenTouchScreen::default(),
             misses: crate::interface_pass::Misses::default(),
             after_frame: crate::interface_pass::AfterFrame::Fine,
             surface_misses: crate::window_watch::SurfaceMisses::default(),
+            held: None,
             size_told: crate::window_watch::LogBudget::new(10, Duration::from_secs(60)),
         })
     }
@@ -280,6 +304,8 @@ impl Screen {
 
     /// The window is `width` × `height` pixels now.
     pub fn resize(&mut self, width: u32, height: u32) {
+        // (a picture held is the surface's as it was, and it is set up only with none out)
+        self.held = None;
         if width == 0 || height == 0 || self.gl_busy() {
             // minimised: nothing is shown until it comes back (on OpenGL while the pipelines are
             // made, the next frame after them sets it up)
@@ -358,11 +384,39 @@ impl Screen {
         p.id
     }
 
-    /// The pad's picture goes (the studio closed).
+    /// The pad's picture goes (the studio closed), once the frame being drawn is (see
+    /// [`Screen::pads_gone`]).
     pub fn drop_pad(&mut self) {
         if let Some(p) = self.pad.take() {
-            self.renderer.free_texture(&p.id);
+            self.pads_gone.push(p.id);
         }
+    }
+
+    /// Whether the screen shows every frame handed to it in turn, one each refresh, those not yet
+    /// shown waiting in a queue (see [`crate::frame_pace`]); where it can, it shows the newest and
+    /// drops the others.
+    pub fn queues_frames(&self) -> bool {
+        self.config.as_ref().is_some_and(|c| queues(c.present_mode))
+    }
+
+    /// Whether the next frame's picture is held, asked for ahead of it.
+    pub fn holds_picture(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Asks for the picture the next frame is drawn into ahead of the frame, where the screen
+    /// queues frames: it is handed out once the screen is far enough through those before, so the
+    /// wait comes before the frame takes its input, not between the input and its drawing. False
+    /// if none was asked for (the surface to be set up first: the frame sees to it and asks).
+    pub fn ask_picture(&mut self) -> bool {
+        let window = self.window.inner_size();
+        if self.held.is_some() || needs_set_up(self.config.as_ref().map(|c| (c.width, c.height)), window) {
+            return false;
+        }
+        let asked = Instant::now();
+        self.held = Some(self.surface.get_current_texture());
+        crate::frame_parts::part("waiting for the GPU", asked);
+        true
     }
 
     /// Draws the canvas (if an artwork is open) and the interface over it, and shows them. Returns
@@ -378,6 +432,7 @@ impl Screen {
             output;
         // a pen read by the app itself (on Wayland) has its cursor set apart from the mouse's
         crate::pen::set_cursor(platform_output.cursor_icon);
+        self.cursor_icon = platform_output.cursor_icon;
         self.egui.handle_platform_output(&self.window, platform_output);
         let typing = self.egui.egui_ctx().text_edit_focused();
         self.touch_keyboard.frame(&self.window, typing);
@@ -417,7 +472,18 @@ impl Screen {
         };
         let size = (config.width, config.height);
         let (format, screen) = (config.format, screen_profile(config));
-        let frame = match crate::window_watch::picture(self.surface.get_current_texture()) {
+        // handed out once the GPU is far enough through the frames before: a wait here is the GPU's
+        // (asked for ahead of the frame where the screen queues them)
+        let picture = match self.held.take() {
+            Some(held) => held,
+            None => {
+                let asked = Instant::now();
+                let picture = self.surface.get_current_texture();
+                crate::frame_parts::part("waiting for the GPU", asked);
+                picture
+            }
+        };
+        let frame = match crate::window_watch::picture(picture) {
             Ok(frame) => frame,
             // drawn again whatever the surface said, soon, then less often while it says it: on a
             // Mac an occluded window is one the system counts as hidden, and it can be late to count
@@ -440,7 +506,10 @@ impl Screen {
             log::info!("{line}");
         }
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let canvas = Instant::now();
         let canvas_after = session.and_then(|s| s.draw(&view, format, size, screen, started));
+        crate::frame_parts::part("the canvas", canvas);
+        let interface = Instant::now();
 
         let jobs = self.egui.egui_ctx().tessellate(shapes, pixels_per_point);
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [size.0, size.1], pixels_per_point };
@@ -457,9 +526,16 @@ impl Screen {
             return Some(MISSED_RETRY);
         };
         self.after_frame = self.misses.frame(true);
+        crate::frame_parts::part("the interface drawn", interface);
+        let sent = Instant::now();
         self.gpu.queue.submit(uploads.into_iter().chain([encoder.finish()]));
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
+        crate::frame_parts::part("sent and shown", sent);
+        // the pads' pictures let go in this frame, now it is drawn
+        for id in std::mem::take(&mut self.pads_gone) {
+            self.renderer.free_texture(&id);
+        }
         // the backend shows: a crash from now on isn't its start's
         crate::startup::gpu_shown();
         // on OpenGL the canvases' pipelines once there is a window to see

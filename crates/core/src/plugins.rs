@@ -16,6 +16,29 @@ use crate::hooks::Hooks;
 use crate::plugin_file::{self, Added, Manifest, Refusal, Replaced, Shape, Taken};
 use crate::plugin_run::{Hook, Running, Stop};
 
+#[cfg(test)]
+mod doors_tests;
+mod drawn;
+#[cfg(test)]
+mod import_path_tests;
+#[cfg(test)]
+mod migrate_tests;
+#[cfg(test)]
+mod moved_tests;
+#[cfg(test)]
+mod reach_tests;
+mod v2;
+#[cfg(test)]
+mod v2_tests;
+#[cfg(test)]
+mod wasm_cost_tests;
+mod web;
+use craft_plugin_host::trust::Shipped;
+pub use drawn::{DrawnAlign, DrawnOp, DrawnPanel, DrawnPointer, DrawnRect};
+pub(crate) use v2::HostPlatform;
+pub use v2::{FULL_ACCESS_WARNING, PluginHeader, PluginPlatform, PluginRequest, PluginResponse, SafeModeOffer};
+pub use web::{WEB_PANEL_SCHEME, WebAnswer, WebPanel};
+
 /// A setting the app used to have and a plugin now brings: what it was kept under, as it started
 /// (a switch off is 0), and its name. Its value stays there for the plugin, whose control says so.
 struct Moved {
@@ -25,10 +48,10 @@ struct Moved {
 }
 
 const MOVED: &[Moved] = &[
-    Moved { key: "eyedropper_layer", starts: 0.0, name: "Eyedropper picks from layer" },
-    Moved { key: "interface_size", starts: 1.0, name: "Interface size" },
-    Moved { key: "paste_into_mask", starts: 0.0, name: "Paste into masks" },
-    Moved { key: "fill_gap", starts: 0.0, name: "ColorDrop gap closing" },
+    Moved { key: "eyedropper_layer", starts: 0.0, name: crate::message!("Eyedropper picks from layer") },
+    Moved { key: "interface_size", starts: 1.0, name: crate::message!("Interface size") },
+    Moved { key: "paste_into_mask", starts: 0.0, name: crate::message!("Paste into masks") },
+    Moved { key: "fill_gap", starts: 0.0, name: crate::message!("ColorDrop gap closing") },
 ];
 
 impl Moved {
@@ -54,11 +77,11 @@ fn moved_and_changed(key: &str, value: &str) -> bool {
 }
 
 /// Why a filter the app ended on, or that stopped the GPU, is off.
-pub(crate) const STOPPED_DRIVER: &str = "Switched off: it stopped the graphics driver.";
+pub(crate) const STOPPED_DRIVER: &str = crate::message!("Switched off: it stopped the graphics driver.");
 /// Why a filter whose files no longer hold up can't open.
-const FILTER_DAMAGED: &str = "This filter's files don't hold up.";
+const FILTER_DAMAGED: &str = crate::message!("This filter's files don't hold up.");
 /// What is told when the plugins' order couldn't be kept.
-const ORDER_UNKEPT: &str = "The plugins' order couldn't be saved.";
+const ORDER_UNKEPT: &str = crate::message!("The plugins' order couldn't be saved.");
 
 /// Where one came from. The route decides this, never the plugin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -229,6 +252,19 @@ impl PluginPlace {
             _ => None,
         }
     }
+
+    /// Its name, as a manifest gives it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            PluginPlace::Card => "card",
+            PluginPlace::Adjustments => "adjustments",
+            PluginPlace::Layer => "layer",
+            PluginPlace::Frame => "frame",
+            PluginPlace::Canvas => "canvas",
+            PluginPlace::Pen => "pen",
+            PluginPlace::Layers => "layers",
+        }
+    }
 }
 
 /// A row a plugin adds to the brush studio's Properties: a choice of a few, by their place, kept
@@ -298,6 +334,11 @@ pub struct PluginInfo {
     /// controls), shown at the top of its card while it is on, before its features; none for a
     /// plugin written without features.
     pub top: Vec<PluginControl>,
+    /// The plugin interface its code is built against, version 2's (1: `procraft@1`, see
+    /// `docs/plugins/v2.md`); 0 for a version 1 plugin. A version 2 plugin's controls are its
+    /// settings and its actions its menu items, as it has them while it runs.
+    #[uniffi(default = 0)]
+    pub api: u32,
 }
 
 /// One of the features of a plugin made of several (interface 16), as its card shows it: its
@@ -328,6 +369,22 @@ pub struct PluginOffer {
 }
 
 impl PluginControl {
+    pub(crate) fn localize(&mut self, messages: &crate::i18n::PluginMessages, languages: &[String]) {
+        let tr = |text: &mut String| messages.apply(languages, text);
+        match self {
+            Self::Switch { control } => tr(&mut control.label),
+            Self::File { control } => tr(&mut control.label),
+            Self::Folder { control } => tr(&mut control.label),
+            Self::Texture { control } => tr(&mut control.label),
+            Self::Slider { control } => {
+                tr(&mut control.label);
+                tr(&mut control.unit);
+                control.at_least.iter_mut().for_each(tr);
+                control.names.iter_mut().for_each(tr);
+            }
+        }
+    }
+
     pub(crate) fn key(&self) -> &str {
         match self {
             PluginControl::Switch { control } => &control.key,
@@ -404,7 +461,7 @@ impl PluginControl {
     }
 
     /// Its value as kept, read back with [`Plugins::read_kept`].
-    fn kept(&self) -> String {
+    pub(crate) fn kept(&self) -> String {
         match self {
             PluginControl::Switch { control } => control.on.to_string(),
             PluginControl::Slider { control } => control.value.to_string(),
@@ -569,6 +626,9 @@ pub struct SliderLook {
 /// The most bytes of a picture a file control keeps (interface 11).
 pub(crate) const MOST_PICTURE: usize = 32 << 20;
 
+/// The longest the gallery opening waits for what version 2 plugins bring in as it opens.
+const MOST_GALLERY_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Whether `slider` holds whole numbers: kept as one where what it is kept as matters.
 #[uniffi::export]
 pub fn plugin_slider_whole(slider: PluginSlider) -> bool {
@@ -603,6 +663,21 @@ fn read_chosen(store: &std::path::Path, plugin: &mut PluginInfo) {
     }
 }
 
+/// The app's own file of each plugin of `files` (those it comes with), by id: what its file holds
+/// ([`plugin_file::Shape::digest`]). Restricted mode trusts a plugin by this alone.
+pub(crate) fn shipped_digests(files: &[(&str, &[u8])]) -> Shipped {
+    let mut shipped = HashMap::new();
+    for (name, bytes) in files {
+        match plugin_file::read_package(bytes) {
+            Ok(package) => {
+                shipped.insert(package.manifest.id, package.manifest.shape.digest);
+            }
+            Err(refusal) => log::warn!("{name}, which comes with the app, doesn't hold up: {refusal:?}"),
+        }
+    }
+    Shipped(shipped)
+}
+
 fn from_file(manifest: Manifest) -> (PluginInfo, Shape) {
     let only_filter = manifest.holds == [PluginPart::Filter];
     // one filter's controls are its panel's alone; filters it lists have theirs on its card
@@ -627,6 +702,7 @@ fn from_file(manifest: Manifest) -> (PluginInfo, Shape) {
         permissions: manifest.permissions,
         features: Vec::new(),
         top: Vec::new(),
+        api: manifest.api,
     };
     (info, manifest.shape)
 }
@@ -847,9 +923,9 @@ fn move_chosen(store: &std::path::Path, to: &PluginInfo, replaced: &Replaced, fr
         let (old_file, old_name) = plugin_file::chosen_paths(store, &from.id, &was.key);
         let (new_file, new_name) = plugin_file::chosen_paths(store, &to.id, &now.key);
         let copied = |old: &std::path::Path, new: &std::path::Path| {
-            let bytes = std::fs::read(old).map_err(|e| crate::project::file_error("reading", e))?;
+            let bytes = std::fs::read(old).map_err(|e| crate::project::file_error(crate::message!("reading"), e))?;
             let written = |tmp: &std::path::Path| {
-                crate::storage::write(tmp, &bytes).map_err(|e| crate::project::file_error("saving", e))
+                crate::storage::write(tmp, &bytes).map_err(|e| crate::project::file_error(crate::message!("saving"), e))
             };
             crate::project::write_atomically(new, written)
         };
@@ -866,16 +942,19 @@ fn move_chosen(store: &std::path::Path, to: &PluginInfo, replaced: &Replaced, fr
 
 /// What the offer says `manifest` can do.
 fn can_do(manifest: &Manifest) -> String {
+    // version 2: full trust
+    if manifest.api > 0 {
+        return crate::tr(v2::FULL_ACCESS_SENTENCE).to_owned();
+    }
     let filter = manifest.holds.contains(&PluginPart::Filter);
     let adds = filter.then_some(if manifest.shape.filters.len() > 1 {
-        "This plugin adds filters to Adjustments, which change only the layer you use them on."
+        crate::tr("This plugin adds filters to Adjustments, which change only the layer you use them on.")
     } else {
-        "This plugin adds a filter to Adjustments, which changes only the layer you use it on."
+        crate::tr("This plugin adds a filter to Adjustments, which changes only the layer you use it on.")
     });
-    let brushes = manifest
-        .holds
-        .contains(&PluginPart::Brushes)
-        .then_some("This plugin comes with a set of brushes, added to your brush library when you turn it on.");
+    let brushes = manifest.holds.contains(&PluginPart::Brushes).then(|| {
+        crate::tr("This plugin comes with a set of brushes, added to your brush library when you turn it on.")
+    });
     let sentences: Vec<&str> = adds
         .into_iter()
         .chain(brushes)
@@ -889,9 +968,12 @@ fn can_do(manifest: &Manifest) -> String {
                 | crate::plugin_commands::PluginPermission::ArtworkWrite
         )
     });
-    let reach =
-        if filter || artwork { "your files or the internet" } else { "your files, your layers or the internet" };
-    format!("{} It can't reach {reach}.", sentences.join(" "))
+    let reach = if filter || artwork {
+        crate::tr("It can't reach your files or the internet.")
+    } else {
+        crate::tr("It can't reach your files, your layers or the internet.")
+    };
+    format!("{} {reach}", sentences.join(" "))
 }
 
 /// A filter whose files have held up again, for opening: of plugin `plugin`.
@@ -929,6 +1011,11 @@ struct Listed {
     order: Vec<String>,
     /// That the order couldn't be kept has been said, since it last could be.
     order_unkept_said: bool,
+    /// The plugins from outside the app someone has on, held off while Restricted mode is on.
+    restricted_on: HashSet<String>,
+    /// The app's own file of each plugin it comes with, by id: its [`plugin_file::Shape::digest`].
+    /// A plugin kept from any other file, whatever its id, is from outside the app.
+    shipped: Shipped,
 }
 
 impl Listed {
@@ -1030,6 +1117,39 @@ pub struct Plugins {
     controls_set: Mutex<Vec<PluginControl>>,
     /// The folders plugins name, and the work for them (interface 22).
     folders: Arc<crate::folders::Folders>,
+    /// Itself, for the version 2 plugins running to reach the app by.
+    me: std::sync::Weak<Plugins>,
+    /// The app's commands version 2 plugins ran, for the app to do on its next turn.
+    commands_queue: Mutex<Vec<crate::commands::AppCommand>>,
+    /// The plugins stepping in on the app's commands (`commands.wrap`, `commands.replace`).
+    dispatcher: craft_plugin_host::dispatch::Dispatcher,
+    /// The commands a person ran that plugins replaced, by the call waiting on each: done if it
+    /// goes ahead.
+    instead: Mutex<HashMap<u64, crate::commands::AppCommand>>,
+    /// The app's way to do what only it can for plugins.
+    platform: Mutex<Option<v2::Platform>>,
+    /// The version 2 plugin whose panel shows, if one does.
+    v2_panel: Mutex<Option<Arc<crate::plugin_host::HostShared>>>,
+    /// Restricted mode: plugins from outside the app don't run.
+    restricted: std::sync::atomic::AtomicBool,
+    /// Safe mode's state.
+    safe: Mutex<v2::SafeMode>,
+    /// The plugins (by id) whose code is compiling aside, each started from there once it has:
+    /// nothing compiles where the app's interface waits on it.
+    compiling: Mutex<HashSet<String>>,
+    /// What telling a canvas the plugins reads from their files, kept while nothing it is read by
+    /// changed (see [`ToldKey`]).
+    told_reads: Mutex<ToldReads>,
+    /// How much sooner plugins' timers come in a test's app (1: as asked, 0: at once).
+    #[cfg(test)]
+    timer_scale: Mutex<f64>,
+    /// Whether a test's app compiles plugins' code aside, as the app does (else where it is asked
+    /// for, so a plugin is on as soon as it is turned on).
+    #[cfg(test)]
+    aside: std::sync::atomic::AtomicBool,
+    /// The interface showing, as the app last said ([`Plugins::set_interface`]): what `app.interface`
+    /// answers a plugin.
+    interface: Mutex<PluginInterface>,
 }
 
 /// A plugin's panel open: whose, what it shows, and the copy of its code its touches go to (under a
@@ -1048,6 +1168,38 @@ impl std::fmt::Debug for OpenPanel {
     }
 }
 
+/// What the plugins' files give a canvas as it is told the plugins (their filter layers, the
+/// brushes they come with) is read again only when this changes: the hooks' generation (a plugin
+/// on or off, a control set, a copy started or stopped) and each plugin's id, version, whether it
+/// is on and whether it stopped.
+type ToldKey = (u64, Vec<(String, String, bool, bool)>);
+
+/// What was last read for [`ToldKey`]s.
+#[derive(Default)]
+struct ToldReads {
+    filters: Option<(ToldKey, HashMap<String, crate::filter_layers::LayerFilterDef>)>,
+    sets: Option<(ToldKey, BrushSets)>,
+}
+
+/// The brush sets plugins give, each by the id it is given as, as their files hold them.
+type BrushSets = Vec<(String, Arc<[u8]>)>;
+
+impl std::fmt::Debug for ToldReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ToldReads")
+    }
+}
+
+/// How a copy of a plugin's code starts while its code isn't compiled yet (it compiles aside).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cold {
+    /// It waits: started from the compiler's thread once its code is compiled (a copy that stays
+    /// on its hooks).
+    Waits,
+    /// It runs now, on the interpreter (a copy for one action, or an artwork's).
+    Interprets,
+}
+
 impl Plugins {
     /// The lists, with whatever stopped on a hook since they were last read shown as stopped.
     fn listed(&self) -> MutexGuard<'_, Listed> {
@@ -1055,13 +1207,34 @@ impl Plugins {
         for (id, stop) in self.hooks.take_stopped() {
             if let Some(plugin) = list.files.iter_mut().find(|p| p.id == id) {
                 plugin.on = false;
-                plugin.problem = Some(stop.text().to_owned());
+                plugin.problem = Some(crate::plugin_run::stop_message(stop).to_owned());
             }
+            // a version 2 plugin whose door stopped stops whole
+            self.hooks.take_off_v2(&id);
         }
         list
     }
 
     fn kept_in(store: Option<PathBuf>) -> Arc<Plugins> {
+        Plugins::kept_shipping(store, Shipped::default())
+    }
+
+    /// The interface showing, as the app last said ([`Plugins::set_interface`]; the full one until
+    /// it says): what `app.interface` answers.
+    pub(crate) fn interface(&self) -> PluginInterface {
+        *self.interface.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Every file kept in `store` that holds up, for an app that comes with the files `shipped`
+    /// knows (see [`shipped_digests`]).
+    fn kept_shipping(store: Option<PathBuf>, shipped: Shipped) -> Arc<Plugins> {
+        // the app's picture decoder for plugins' `decode_image` (the shared host's utilities)
+        crate::plugin_commands::give_decoder();
+        // plugins' compiled code, kept beside them (made once, not at every start); tests leave it
+        #[cfg(not(test))]
+        if let Some(parent) = store.as_deref().and_then(std::path::Path::parent) {
+            craft_plugin_host::runtime::set_cache_dir(parent.join("plugin-code"));
+        }
         let manifests = store.as_deref().map(plugin_file::read_all).unwrap_or_default();
         let (mut files, mut shapes) = (Vec::new(), HashMap::new());
         for manifest in manifests {
@@ -1074,7 +1247,7 @@ impl Plugins {
         if let Some(store) = &store {
             plugin_file::settle_trying(store, STOPPED_DRIVER);
             for plugin in &mut files {
-                plugin.problem = plugin_file::stopped_why(store, &plugin.id);
+                plugin.problem = plugin_file::stopped_why(store, &plugin.id).map(|text| crate::tr(&text).to_owned());
                 plugin.on &= plugin.problem.is_none();
                 read_chosen(store, plugin);
             }
@@ -1096,13 +1269,20 @@ impl Plugins {
             taken_on: HashSet::new(),
             order,
             order_unkept_said: false,
+            restricted_on: HashSet::new(),
+            shipped,
         };
         // what one here takes the place of goes, once, if it is still here
         if let Some(store) = &store {
             list.give_way(store);
         }
         let hooks = Arc::new(Hooks::kept_in(store.clone()));
-        Arc::new_cyclic(|me| Plugins {
+        let restricted = store.as_deref().and_then(v2::read_restricted).unwrap_or(false);
+        // the plugins running in the foreground when the app last ended, held until it asks
+        let live = store.as_deref().map(v2::read_live).unwrap_or_default();
+        let held: Vec<String> = live.iter().filter(|id| list.files.iter().any(|p| p.id == **id)).cloned().collect();
+        let safe = v2::SafeMode { offer: (!held.is_empty()).then_some(held), foreground: false, noted: live };
+        let plugins = Arc::new_cyclic(|me| Plugins {
             list: Mutex::new(list),
             folders: crate::folders::Folders::new(me.clone(), Arc::clone(&hooks)),
             hooks,
@@ -1110,12 +1290,44 @@ impl Plugins {
             panel: Mutex::new(None),
             artwork: Mutex::new(std::sync::Weak::new()),
             controls_set: Mutex::new(Vec::new()),
-        })
+            me: me.clone(),
+            commands_queue: Mutex::new(Vec::new()),
+            dispatcher: craft_plugin_host::dispatch::Dispatcher::default(),
+            instead: Mutex::new(HashMap::new()),
+            platform: Mutex::new(None),
+            v2_panel: Mutex::new(None),
+            restricted: std::sync::atomic::AtomicBool::new(restricted),
+            safe: Mutex::new(safe),
+            compiling: Mutex::new(HashSet::new()),
+            told_reads: Mutex::new(ToldReads::default()),
+            #[cfg(test)]
+            timer_scale: Mutex::new(1.0),
+            #[cfg(test)]
+            aside: std::sync::atomic::AtomicBool::new(false),
+            interface: Mutex::new(PluginInterface::Full),
+        });
+        {
+            let mut list = plugins.listed();
+            plugins.hold_community(&mut list);
+        }
+        plugins.warm_on();
+        plugins
     }
 
     /// The folders plugins name (interface 22).
     pub(crate) fn folders(&self) -> Arc<crate::folders::Folders> {
         Arc::clone(&self.folders)
+    }
+
+    /// Plugins' timers come `scale` times as soon (0: at once, the least a timer waits).
+    #[cfg(test)]
+    pub(crate) fn scale_timers(&self, scale: f64) {
+        *self.timer_scale.lock().unwrap_or_else(|e| e.into_inner()) = scale;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn timer_scale(&self) -> f64 {
+        *self.timer_scale.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The folder picked for plugin `id`'s control `at`: one of its `folder` controls, with one
@@ -1129,10 +1341,23 @@ impl Plugins {
         Some(crate::folders::Target { key: control.key.clone(), location, records })
     }
 
+    /// The plugins kept in `store`, for an app that comes with `files`: those added first, each
+    /// through the same door an import goes by ([`Plugins::add_bundled`]), then Restricted mode
+    /// decided the first time (after, so a plugin of the app's kept from an older app's file and
+    /// brought up to date here counts as the app's own).
+    pub(crate) fn shipping(store: Option<PathBuf>, files: &[(&str, &[u8])]) -> Arc<Plugins> {
+        let plugins = Plugins::kept_shipping(store, shipped_digests(files));
+        plugins.add_bundled(files);
+        plugins.settle_restricted_default();
+        plugins
+    }
+
     /// Adds each of `files`, which the app comes with, the first time it comes with it: as if
     /// imported, but off, and from then on like any other plugin. One the store holds older takes
-    /// the newer file, as an import of it would, keeping what was set. It is written down that each
-    /// was added, before it is, so one removed since stays removed.
+    /// the newer file, as an import of it would, keeping what was set, and so does one of the same
+    /// version kept from another file (an earlier build's). It is written down that each was added,
+    /// before it is, so one removed since stays removed; one whose kept folder is there but doesn't
+    /// hold up for this build (another build's) is taken again.
     pub(crate) fn add_bundled(&self, files: &[(&str, &[u8])]) {
         let Some(store) = &self.store else { return };
         // each to take in, and whether it is new
@@ -1154,14 +1379,28 @@ impl Plugins {
                     // one imported before the app came with it goes on as it was
                     added.push(Added { id: manifest.id.clone(), off: kept.is_none() });
                 }
+                // a version kept that doesn't hold up (as one another build of the app wrote may
+                // not, for this one) wasn't removed: taken again, what is kept beside it and what
+                // was noted of it staying as they are
+                let unread = kept.is_none() && noted && plugin_file::has_version(store, &manifest.id);
+                if unread {
+                    log::warn!("{name}, which comes with the app, is taken again: what was kept of it doesn't hold up");
+                }
                 let take = match kept {
-                    // removed since it was added
-                    None => !noted,
-                    // taken again only if this one is newer
-                    Some(kept) => plugin_file::version_is_older(kept, &manifest.version),
+                    // removed since it was added, unless something of it is still kept
+                    None => !noted || unread,
+                    // taken again if this one is newer; or, of the same version, if what is kept is
+                    // another file than this (an earlier build of the app came with another file
+                    // under that version): otherwise it would count as from outside the app, held
+                    // by Restricted mode
+                    Some(kept) => {
+                        plugin_file::version_is_older(kept, &manifest.version)
+                            || (kept == manifest.version && v2::community(&list, &manifest.id))
+                    }
                 };
                 if take {
-                    taking.push((*name, *bytes, manifest.id, kept.is_none()));
+                    // (one taken again that can't be stays noted: the next start tries again)
+                    taking.push((*name, *bytes, manifest.id, kept.is_none() && !unread));
                 }
             }
             if added != list.added {
@@ -1173,8 +1412,9 @@ impl Plugins {
         }
         let mut failed = Vec::new();
         for (name, bytes, id, new) in taking {
-            if let Err(refusal) = self.take_in(bytes) {
-                log::warn!("{name}, which comes with the app, couldn't be added: {refusal:?}");
+            // imported as any file is, by the same door
+            if let Some(refusal) = self.install(bytes.to_vec()) {
+                log::warn!("{name}, which comes with the app, couldn't be added: {refusal}");
                 if new {
                     failed.push(id);
                 }
@@ -1198,6 +1438,15 @@ impl Plugins {
         if panel.as_ref().is_some_and(|open| open.id == id) {
             *panel = None;
         }
+        drop(panel);
+        // a version 2 plugin's thread asked to end, and its panel gone; the commands it stepped in
+        // on the app's again
+        if let Some(host) = self.hooks.v2_host(id) {
+            self.hooks.take_off_v2(id);
+            self.release_panel(&host);
+            self.dispatcher_gone(id);
+        }
+        self.note_live();
     }
 
     fn open_panel(&self) -> MutexGuard<'_, Option<OpenPanel>> {
@@ -1208,6 +1457,15 @@ impl Plugins {
     /// goes off, and says why.
     fn start(&self, plugin: &mut PluginInfo, shape: Option<&Shape>) {
         if !plugin.holds(PluginPart::Hooks) || !plugin.on {
+            return;
+        }
+        // held until the app asks whether to start with it off (safe mode)
+        if self.held_by_safe_mode(&plugin.id) {
+            return;
+        }
+        // version 2: on a thread of its own
+        if plugin.api > 0 {
+            self.start_v2(plugin);
             return;
         }
         // a plugin of features: each that is on, in a copy of its own
@@ -1223,15 +1481,24 @@ impl Plugins {
         let values: Vec<f32> = plugin.controls.iter().map(PluginControl::number).collect();
         let store = self.store.as_deref();
         let marks = shape.map_or(plugin.id.as_str(), |shape| shape.marks_id(&plugin.id)).to_owned();
-        match self.start_code(&plugin.id, &plugin.version, &values, &plugin.permissions, None, &marks) {
-            Ok((running, hooks)) => {
+        match self.start_code(&plugin.id, &plugin.version, &values, &plugin.permissions, None, &marks, Cold::Waits) {
+            // its code compiling aside: started from there
+            Ok(None) => {}
+            Ok(Some((running, hooks))) => {
                 let copy =
                     crate::hooks::OnCopy { id: plugin.id.clone(), feature: None, features: Arc::from([]), marks };
                 self.hooks.put_on_copy(copy, running, &hooks);
                 // a copy of its own for its events
                 if hooks.iter().any(|h| matches!(h, Hook::StrokeKept | Hook::LayerAdded))
-                    && let Ok((events, _)) =
-                        self.start_code(&plugin.id, &plugin.version, &values, &plugin.permissions, None, &plugin.id)
+                    && let Ok(Some((events, _))) = self.start_code(
+                        &plugin.id,
+                        &plugin.version,
+                        &values,
+                        &plugin.permissions,
+                        None,
+                        &plugin.id,
+                        Cold::Waits,
+                    )
                 {
                     self.hooks.give_events(&plugin.id, None, events);
                 }
@@ -1245,7 +1512,7 @@ impl Plugins {
                 {
                     let engines = plugin_file::read_brush_engines(store, &plugin.id, &plugin.version);
                     self.hooks.brush_engines(&plugin.id, engines);
-                    if let Some((_, bytes)) = plugin_file::read_code(store, &plugin.id, &plugin.version) {
+                    if let Some((_, bytes, messages)) = plugin_file::read_code(store, &plugin.id, &plugin.version) {
                         let kept = plugin_file::read_kept(store, &plugin.id);
                         let (id, values, permissions, on) =
                             (plugin.id.clone(), values.clone(), plugin.permissions.clone(), hooks.clone());
@@ -1258,7 +1525,7 @@ impl Plugins {
                                 kept.as_deref(),
                                 memory,
                             )?;
-                            running.own(&id);
+                            running.own(&id, messages.clone());
                             Ok(running)
                         });
                         self.hooks.give_copier(&plugin.id, copier);
@@ -1280,11 +1547,12 @@ impl Plugins {
                         self.hooks.give_file(&plugin.id, None, at, Some(&bytes));
                     }
                 }
+                self.note_live();
             }
             Err(stop) => {
                 self.hooks.failed(&plugin.id, stop);
                 plugin.on = false;
-                plugin.problem = Some(stop.text().to_owned());
+                plugin.problem = Some(crate::plugin_run::stop_message(stop).to_owned());
             }
         }
     }
@@ -1295,6 +1563,10 @@ impl Plugins {
     /// the memory its hooks give, its files handed to it. One that can't start takes the whole
     /// plugin off, and says why.
     fn start_feature(&self, plugin: &mut PluginInfo, shape: &Shape, f: usize) {
+        // (a version 2 plugin's features are its own to follow, as it runs)
+        if plugin.api > 0 {
+            return;
+        }
         let Some(feature) = shape.features.get(f) else { return };
         let on = matches!(plugin.controls.get(feature.at), Some(PluginControl::Switch { control }) if control.on);
         let ready = plugin.on && plugin.problem.is_none() && !feature.hooks.is_empty();
@@ -1307,15 +1579,17 @@ impl Plugins {
             plugin.controls.iter().enumerate().map(|(at, c)| if others(at) { 0.0 } else { c.number() }).collect();
         let marks = shape.marks_id(&plugin.id).to_owned();
         let (id, version, permissions) = (plugin.id.clone(), plugin.version.clone(), plugin.permissions.clone());
-        let start = || self.start_code(&id, &version, &values, &permissions, Some(&feature.hooks), &marks);
+        let start = || self.start_code(&id, &version, &values, &permissions, Some(&feature.hooks), &marks, Cold::Waits);
         match start() {
-            Ok((running, hooks)) => {
+            // its code compiling aside: started from there
+            Ok(None) => {}
+            Ok(Some((running, hooks))) => {
                 let features = Arc::clone(&features);
                 let copy =
                     crate::hooks::OnCopy { id: id.clone(), feature: Some(feature.at), features, marks: marks.clone() };
                 self.hooks.put_on_copy(copy, running, &hooks);
                 if hooks.iter().any(|h| matches!(h, Hook::StrokeKept | Hook::LayerAdded))
-                    && let Ok((events, _)) = start()
+                    && let Ok(Some((events, _))) = start()
                 {
                     self.hooks.give_events(&id, Some(feature.at), events);
                 }
@@ -1343,7 +1617,7 @@ impl Plugins {
                 self.hooks.failed(&id, stop);
                 self.hooks.take_off(&id);
                 plugin.on = false;
-                plugin.problem = Some(stop.text().to_owned());
+                plugin.problem = Some(crate::plugin_run::stop_message(stop).to_owned());
             }
         }
     }
@@ -1365,6 +1639,10 @@ impl Plugins {
     ///
     /// A feature's copy (interface 16) is on `only` those hooks, with the memory they give; and its
     /// layers' marks go by `marks`.
+    ///
+    /// Its code is never compiled here while the app waits on it: until it has been (on the
+    /// compiler's own thread), a copy that stays on its hooks waits and is started from there
+    /// (none now), and a copy for one action runs on the interpreter (`cold`).
     fn start_code(
         &self,
         id: &str,
@@ -1373,15 +1651,169 @@ impl Plugins {
         permissions: &[crate::plugin_commands::PluginPermission],
         only: Option<&[Hook]>,
         marks: &str,
-    ) -> Result<(Running, Vec<Hook>), Stop> {
+        cold: Cold,
+    ) -> Result<Option<(Running, Vec<Hook>)>, Stop> {
+        // (one waiting on its code compiling isn't read again meanwhile)
+        if cold == Cold::Waits && self.compiling.lock().unwrap_or_else(|e| e.into_inner()).contains(id) {
+            return Ok(None);
+        }
+        let started = std::time::Instant::now();
         let store = self.store.as_deref().ok_or(Stop::Damaged)?;
-        let (hooks, bytes) = plugin_file::read_code(store, id, version).ok_or(Stop::Damaged)?;
+        let (hooks, bytes, messages) = plugin_file::read_code(store, id, version).ok_or(Stop::Damaged)?;
         let hooks = only.map_or(hooks, <[Hook]>::to_vec);
+        let engine = match self.compiled_now(id, &bytes, cold) {
+            Some(engine) => engine,
+            None => return Ok(None),
+        };
         let kept = plugin_file::read_kept(store, id);
-        let mut running = Running::start_told(&bytes, values, &hooks, permissions, kept.as_deref())?;
-        running.own(id);
+        let mut running = Running::start_told_on(&engine, &bytes, values, &hooks, permissions, kept.as_deref())
+            .inspect_err(|stop| log::warn!(target: "plugins", "plugin {id} {version} couldn't start: {stop:?}"))?;
+        running.own(id, messages);
         running.own_marks(marks);
-        Ok((running, hooks))
+        let took = started.elapsed();
+        // each plugin's first start in a run told, with its version, its size and how long it took
+        static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let first = {
+            let mut told = TOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let first = !told.iter().any(|t| t == id);
+            if first && told.len() < 256 {
+                told.push(id.to_owned());
+            }
+            first
+        };
+        if first {
+            log::info!(
+                target: "plugins",
+                "plugin {id} {version} started in {} ms: {} KB of code, {} hooks",
+                took.as_millis(),
+                bytes.len() / 1024,
+                hooks.len()
+            );
+        } else {
+            crate::watch_notes::plugin_took(id, "starting its code", took);
+        }
+        Ok(Some((running, hooks)))
+    }
+
+    /// Whether plugins' code compiles aside: always, in the app.
+    #[cfg(not(test))]
+    fn compiles_aside(&self) -> bool {
+        true
+    }
+
+    /// Whether a test's app compiles plugins' code aside.
+    #[cfg(test)]
+    fn compiles_aside(&self) -> bool {
+        self.aside.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A test's app compiles plugins' code aside, as the app does, or (`false`, as it starts) where
+    /// it is asked for.
+    #[cfg(test)]
+    pub(crate) fn compile_aside(&self, on: bool) {
+        self.aside.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The engine plugin `id`'s code `bytes` starts on now, as `cold` has a start go while it isn't
+    /// compiled: the compiler's if it has been; else it is compiled aside and, for a copy that
+    /// stays on its hooks, none (the plugin started again from there once it is), for a copy for
+    /// one action the interpreter's. (Not even the compiler's thread compiles here: the plugins'
+    /// list is held while they start.)
+    fn compiled_now(&self, id: &str, bytes: &[u8], cold: Cold) -> Option<craft_plugin_host::runtime::Engine> {
+        use craft_plugin_host::runtime;
+        let engine = crate::plugin_run::engine();
+        if !self.compiles_aside() || runtime::Module::ready(&engine, bytes) {
+            return Some(engine);
+        }
+        match cold {
+            Cold::Interprets => {
+                runtime::warm(&engine, Arc::from(bytes), || ());
+                Some(crate::plugin_run::checker())
+            }
+            Cold::Waits => {
+                let mut compiling = self.compiling.lock().unwrap_or_else(|e| e.into_inner());
+                if compiling.contains(id) {
+                    return None;
+                }
+                let (me, owner) = (self.me.clone(), id.to_owned());
+                let queued = runtime::warm(&engine, Arc::from(bytes), move || {
+                    if let Some(plugins) = me.upgrade() {
+                        plugins.compiled(&owner);
+                    }
+                });
+                // (no thread to compile it on: compiled here, as it was before there was one)
+                if !queued {
+                    return Some(engine);
+                }
+                compiling.insert(id.to_owned());
+                None
+            }
+        }
+    }
+
+    /// Plugin `id`'s code compiled aside (on the compiler's thread): the plugin started as it is
+    /// now, if it still is on, the artwork open told the plugins again, and the app woken to read
+    /// what they change.
+    fn compiled(&self, id: &str) {
+        self.compiling.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        {
+            let mut list = self.listed();
+            let Listed { files, shapes, .. } = &mut *list;
+            let Some(plugin) = files.iter_mut().find(|p| p.id == id) else { return };
+            self.start(plugin, shapes.get(id));
+        }
+        if let (Some(artwork), Some(me)) = (self.open_artwork(), self.me.upgrade()) {
+            artwork.use_plugins(me);
+        }
+        self.wake();
+    }
+
+    /// Plugin `id`'s code at `version` compiled aside, if it isn't yet: a plugin of features turned
+    /// on, so the first of them switched on starts at once.
+    fn warm(&self, id: &str, version: &str) {
+        use craft_plugin_host::runtime;
+        if !self.compiles_aside() {
+            return;
+        }
+        let Some((_, bytes, _)) = self.store.as_deref().and_then(|store| plugin_file::read_code(store, id, version))
+        else {
+            return;
+        };
+        let engine = crate::plugin_run::engine();
+        if !runtime::Module::ready(&engine, &bytes) {
+            runtime::warm(&engine, Arc::from(bytes), || ());
+        }
+    }
+
+    /// The code of every version 1 plugin that's on compiled aside as the app starts (from the
+    /// disk's copy, once it has been compiled once), so each starts at once when an artwork opens.
+    fn warm_on(&self) {
+        if !self.compiles_aside() {
+            return;
+        }
+        let Some(store) = self.store.clone() else { return };
+        let on: Vec<(String, String)> = {
+            let list = self.listed();
+            let on = list.files.iter().filter(|p| p.on && p.api == 0 && p.holds(PluginPart::Hooks));
+            on.map(|p| (p.id.clone(), p.version.clone())).collect()
+        };
+        if on.is_empty() {
+            return;
+        }
+        // (read on a thread of its own too: the app starts meanwhile)
+        let spawned = std::thread::Builder::new().name("plugin-warm".into()).spawn(move || {
+            let engine = crate::plugin_run::engine();
+            for (id, version) in on {
+                if let Some((_, bytes, _)) = plugin_file::read_code(&store, &id, &version)
+                    && !craft_plugin_host::runtime::Module::ready(&engine, &bytes)
+                {
+                    craft_plugin_host::runtime::warm(&engine, Arc::from(bytes), || ());
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            log::warn!("plugins' code isn't compiled ahead: {e}");
+        }
     }
 
     /// What `running`, a copy of `id`'s code that has just acted, says to keep: kept with the
@@ -1488,6 +1920,10 @@ impl Plugins {
         let mut kept = None;
         if let Some(control) = plugin.controls.get(at) {
             self.hooks.control(&plugin.id, at, control.number());
+            // a version 2 plugin's card: the plugin told
+            if plugin.api > 0 {
+                self.tell_card_setting(&plugin.id, control);
+            }
             if shapes.get(&plugin.id).is_some_and(|shape| shape.artwork.get(at) == Some(&true)) {
                 kept = Some((key.to_owned(), control.number()));
             }
@@ -1520,6 +1956,7 @@ impl Plugins {
             }
             *artwork = Arc::downgrade(session);
         }
+        self.tell_opened(session);
         let kept = session.plugin_values();
         let mut list = self.listed();
         let Listed { files, shapes, .. } = &mut *list;
@@ -1565,13 +2002,17 @@ impl Plugins {
     pub fn kept_lines(&self) -> Vec<String> {
         let list = self.listed();
         // (a file picked is kept with its plugin)
+        // (a version 2 plugin's settings are kept with it, in its storage, but a card's)
+        let card = |p: &PluginInfo| list.shapes.get(&p.id).is_some_and(|shape| shape.card);
         let values = list
             .files
             .iter()
+            .filter(|p| p.api == 0 || card(p))
             .flat_map(|p| &p.controls)
             .filter(|c| !matches!(c, PluginControl::File { .. } | PluginControl::Folder { .. }));
         let values = values.map(|c| format!("{} {}", c.key(), c.kept()));
-        let flags = list.files.iter().map(|p| format!("{} {}", p.on_key, p.on));
+        // one Restricted mode holds off is kept as on, as it was, to start once it's turned off
+        let flags = list.files.iter().map(|p| format!("{} {}", p.on_key, p.on || list.restricted_on.contains(&p.id)));
         values.chain(flags).chain(list.moved.iter().map(|(key, value)| format!("{key} {value}"))).collect()
     }
 
@@ -1580,8 +2021,16 @@ impl Plugins {
     /// place of whose set it is. Its set file, as kept.
     pub(crate) fn brush_sets(&self) -> Vec<(String, std::sync::Arc<[u8]>)> {
         let Some(store) = &self.store else { return Vec::new() };
-        let holders: Vec<(String, String, String)> = {
+        let (key, holders): (ToldKey, Vec<(String, String, String)>) = {
             let list = self.listed();
+            let key = self.told_key(&list);
+            let reads = self.told_reads.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((was, sets)) = &reads.sets
+                && *was == key
+            {
+                return sets.clone();
+            }
+            drop(reads);
             let holding = list.files.iter().filter(|p| p.on && p.problem.is_none() && p.holds(PluginPart::Brushes));
             let shown = |p: &PluginInfo| {
                 let shape = list.shapes.get(&p.id);
@@ -1590,13 +2039,21 @@ impl Plugins {
             let given_as = |p: &PluginInfo| -> String {
                 list.shapes.get(&p.id).map_or_else(|| p.id.clone(), |s| s.brushes_id(&p.id).to_owned())
             };
-            holding.filter(|p| shown(p)).map(|p| (p.id.clone(), p.version.clone(), given_as(p))).collect()
+            (key, holding.filter(|p| shown(p)).map(|p| (p.id.clone(), p.version.clone(), given_as(p))).collect())
         };
         let sets = holders.into_iter().map(|(id, version, given_as)| {
             let set = plugin_file::read_brush_set(store, &id, &version);
             set.map(|set| (given_as, set.into()))
         });
-        sets.flatten().collect()
+        let sets: Vec<(String, Arc<[u8]>)> = sets.flatten().collect();
+        self.told_reads.lock().unwrap_or_else(|e| e.into_inner()).sets = Some((key, sets.clone()));
+        sets
+    }
+
+    /// What the plugins' files give a canvas is read by now (see [`ToldKey`]).
+    fn told_key(&self, list: &Listed) -> ToldKey {
+        let each = list.files.iter().map(|p| (p.id.clone(), p.version.clone(), p.on, p.problem.is_some()));
+        (self.hooks.generation(), each.collect())
     }
 
     /// Takes `bytes` in, as `install` says.
@@ -1643,6 +2100,7 @@ impl Plugins {
         for gone in list.give_way(store) {
             self.take_off(&gone);
         }
+        self.hold_community(&mut list);
         Ok(())
     }
 
@@ -1659,14 +2117,14 @@ impl Plugins {
                 listed.iter().find(|f| f.id == id && f.layer.is_none()).map(|f| (p, Some(f)))
             }
         });
-        let (plugin, listed) = found.ok_or_else(|| FILTER_DAMAGED.to_owned())?;
+        let (plugin, listed) = found.ok_or_else(|| crate::tr(FILTER_DAMAGED).to_owned())?;
         if let Some(problem) = &plugin.problem {
             return Err(problem.clone());
         }
-        let store = self.store.as_deref().ok_or_else(|| FILTER_DAMAGED.to_owned())?;
+        let store = self.store.as_deref().ok_or_else(|| crate::tr(FILTER_DAMAGED).to_owned())?;
         let path = listed.map_or(plugin_file::FILTER_CODE, |f| f.code.as_str());
         let read = plugin_file::read_filter_code(store, &plugin.id, &plugin.version, path);
-        let (manifest, text) = read.ok_or_else(|| FILTER_DAMAGED.to_owned())?;
+        let (manifest, text) = read.ok_or_else(|| crate::tr(FILTER_DAMAGED).to_owned())?;
         let (name, controls) = match listed {
             None => (manifest.name, manifest.controls),
             Some(f) => {
@@ -1677,7 +2135,7 @@ impl Plugins {
         let code = procraft_gpu::read_filter(&text, &plugin_file::value_names(&controls));
         let code = code.map_err(|why| {
             log::warn!("a kept filter's code was refused: {why}");
-            FILTER_DAMAGED.to_owned()
+            crate::tr(FILTER_DAMAGED).to_owned()
         })?;
         Ok(FilterToOpen { plugin: plugin.id.clone(), name, controls, code })
     }
@@ -1688,6 +2146,12 @@ impl Plugins {
         let list = self.listed();
         let mut out = std::collections::HashMap::new();
         let Some(store) = self.store.as_deref() else { return out };
+        let key = self.told_key(&list);
+        if let Some((was, defs)) = &self.told_reads.lock().unwrap_or_else(|e| e.into_inner()).filters
+            && *was == key
+        {
+            return defs.clone();
+        }
         for plugin in list.files.iter().filter(|p| p.on && p.problem.is_none()) {
             let Some(shape) = list.shapes.get(&plugin.id) else { continue };
             let offered: Vec<&plugin_file::ListedFilter> =
@@ -1720,6 +2184,7 @@ impl Plugins {
                 out.insert(f.id.clone(), def);
             }
         }
+        self.told_reads.lock().unwrap_or_else(|e| e.into_inner()).filters = Some((key, out.clone()));
         out
     }
 
@@ -1746,7 +2211,7 @@ impl Plugins {
         self.take_off(id);
         if let Some(filter) = self.listed().files.iter_mut().find(|p| p.id == id) {
             filter.on = false;
-            filter.problem = Some(why.to_owned());
+            filter.problem = Some(crate::tr(why).to_owned());
         }
     }
 
@@ -1771,6 +2236,104 @@ impl Plugins {
     }
 }
 
+/// How much of a plugin an interface has, by the hooks and places it lacks (see `Plugins::reach`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PluginReach {
+    /// Everything it does reaches this interface.
+    All,
+    /// Some of what it does is for parts this interface lacks.
+    Part,
+    /// What it does is all for parts this interface lacks.
+    Nothing,
+}
+
+/// One of the app's interfaces: the tablet's (and the desktop's and the iPad's), or the phone's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PluginInterface {
+    Full,
+    Pocket,
+}
+
+impl PluginInterface {
+    /// The interface a manifest's `interfaces` names; none for a name this app doesn't have.
+    pub(crate) fn named(name: &str) -> Option<PluginInterface> {
+        match name {
+            "full" => Some(PluginInterface::Full),
+            "pocket" => Some(PluginInterface::Pocket),
+            _ => None,
+        }
+    }
+
+    /// Its name, as a manifest and `app.interface` give it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            PluginInterface::Full => "full",
+            PluginInterface::Pocket => "pocket",
+        }
+    }
+}
+
+/// How much of a plugin an interface has (`Plugins::reach`), and what of it that interface lacks.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PluginFit {
+    pub reach: PluginReach,
+    /// The parts it uses that the interface lacks, each once, in its manifest's order: hooks as
+    /// manifests name them (`key_shortcut`), then its actions' places (`pen`), then the other
+    /// parts the interface was said to lack (`filters`).
+    pub lacking: Vec<String>,
+    /// The interfaces its manifest's `interfaces` names; empty when it names none.
+    pub made_for: Vec<PluginInterface>,
+}
+
+/// The parts beyond hooks and places a plugin's manifest may use, by the name an interface lacking
+/// one passes `Plugins::reach`: filters, kinds of layer, kinds of artwork, rows in the brush studio,
+/// a menu of its own, and keys for its controls or actions.
+fn parts_of(m: &plugin_file::Manifest) -> Vec<&'static str> {
+    let keys = m.shape.presses.iter().chain(&m.shape.action_presses).any(Option::is_some);
+    [
+        ("filters", !m.shape.filters.is_empty()),
+        ("layer_kinds", !m.layer_kinds.is_empty()),
+        ("kinds", !m.kinds.is_empty()),
+        ("brush_controls", !m.brush_controls.is_empty()),
+        ("menu", m.shape.menu.is_some()),
+        ("keys", keys),
+    ]
+    .into_iter()
+    .filter_map(|(name, used)| used.then_some(name))
+    .collect()
+}
+
+/// The rule `Plugins::reach` goes by: its parts are its manifest's `hooks`, the places other than
+/// its card its actions show in, and its other `parts`; none of them lacking, all; every one, none;
+/// else some. Made for other interfaces only, none whatever its parts.
+fn plugin_fit(
+    used: (&[Hook], &[PluginPlace], &[&str]),
+    lacks: (&[Hook], &[PluginPlace], &[String]),
+    made_for: Vec<PluginInterface>,
+    here: PluginInterface,
+) -> PluginFit {
+    let (hooks, places, parts) = used;
+    let mut doors: Vec<(String, bool)> = hooks.iter().map(|h| (h.name().to_owned(), lacks.0.contains(h))).collect();
+    for place in places.iter().filter(|p| **p != PluginPlace::Card) {
+        let name = place.name().to_owned();
+        if !doors.iter().any(|(n, _)| *n == name) {
+            doors.push((name, lacks.1.contains(place)));
+        }
+    }
+    doors.extend(parts.iter().map(|p| ((*p).to_owned(), lacks.2.iter().any(|l| l == p))));
+    let lacking: Vec<String> = doors.iter().filter(|(_, lacked)| *lacked).map(|(n, _)| n.clone()).collect();
+    let reach = if !made_for.is_empty() && !made_for.contains(&here) {
+        PluginReach::Nothing
+    } else {
+        match lacking.len() {
+            0 => PluginReach::All,
+            n if n == doors.len() => PluginReach::Nothing,
+            _ => PluginReach::Part,
+        }
+    };
+    PluginFit { reach, lacking, made_for }
+}
+
 #[uniffi::export]
 impl Plugins {
     /// Nothing, and nowhere to keep a file.
@@ -1789,16 +2352,87 @@ impl Plugins {
     /// comes with added there first if it never added them before.
     #[uniffi::constructor]
     pub fn with_bundled(dir: String) -> Arc<Plugins> {
-        let plugins = Plugins::kept_in(Some(PathBuf::from(dir)));
-        plugins.add_bundled(crate::bundled::BUNDLED);
-        plugins
+        Plugins::shipping(Some(PathBuf::from(dir)), crate::bundled::BUNDLED)
     }
 
     /// What the Plugins page shows: every plugin imported, each as its card shows it (what comes
     /// under a switch that is off left out).
     pub fn plugins(&self) -> Vec<PluginInfo> {
-        let list = self.listed();
-        list.in_order().into_iter().map(|p| list.shown(p)).collect()
+        let mut shown: Vec<PluginInfo> = {
+            let list = self.listed();
+            list.in_order().into_iter().map(|p| list.shown(p)).collect()
+        };
+        self.overlay_v2(&mut shown);
+        for plugin in &mut shown {
+            if plugin.problem.as_deref() == Some(v2::RESTRICTED_NOTE) {
+                plugin.problem = Some(
+                    crate::tr("Restricted mode is on, so plugins from outside the app don't run. Turn it off at the top of this page to use this one.").to_owned(),
+                );
+            }
+        }
+        shown
+    }
+
+    /// How much of plugin `id`, on or off, interface `here` has, lacking the hooks named
+    /// `lacks_hooks` (as manifests name them), the places `lacks_places` and the other parts named
+    /// `lacks_parts` (`filters`, `layer_kinds`, `kinds`, `brush_controls`, `menu`, `keys`), and
+    /// what of it it lacks: none when its manifest's `interfaces` leaves `here` out, or when every
+    /// part it uses is lacking; some when only some are; all otherwise (an id not imported too).
+    /// What an interface without some of the app's parts says on its card.
+    pub fn reach(
+        &self,
+        id: String,
+        here: PluginInterface,
+        lacks_hooks: Vec<String>,
+        lacks_places: Vec<PluginPlace>,
+        lacks_parts: Vec<String>,
+    ) -> PluginFit {
+        let lacking: Vec<Hook> = lacks_hooks.iter().filter_map(|name| Hook::named(name)).collect();
+        let all = PluginFit { reach: PluginReach::All, lacking: Vec::new(), made_for: Vec::new() };
+        let version = {
+            let list = self.listed();
+            let Some(plugin) = list.files.iter().find(|p| p.id == id) else { return all };
+            plugin.version.clone()
+        };
+        let Some(m) = self
+            .store
+            .as_deref()
+            .and_then(|store| crate::plugin_file::read_folder(&store.join(&id).join(&version), &id, &version))
+        else {
+            return all;
+        };
+        let places: Vec<PluginPlace> = m.actions.iter().map(|a| a.place).collect();
+        let parts = parts_of(&m);
+        plugin_fit(
+            (&m.hooks[..], &places[..], &parts[..]),
+            (&lacking[..], &lacks_places[..], &lacks_parts[..]),
+            m.interfaces.clone(),
+            here,
+        )
+    }
+
+    /// Says which interface is showing: what `app.interface` answers plugins from now on (the
+    /// full one until it is said).
+    pub fn set_interface(&self, showing: PluginInterface) {
+        *self.interface.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = showing;
+    }
+
+    /// The endings (lower case, no dot, each once) of the brush files the brush engines of the
+    /// plugins switched off read: what a refused import's log line says could have read it,
+    /// without naming any plugin.
+    pub fn off_brush_file_endings(&self) -> Vec<String> {
+        let Some(store) = self.store.as_deref() else { return Vec::new() };
+        let mut endings: Vec<String> = self
+            .plugins()
+            .into_iter()
+            .filter(|p| !p.on)
+            .flat_map(|p| crate::plugin_file::read_brush_engines(store, &p.id, &p.version))
+            .flat_map(|e| e.accepts)
+            .map(|a| a.trim_start_matches(['*', '.']).to_ascii_lowercase())
+            .collect();
+        endings.sort();
+        endings.dedup();
+        endings
     }
 
     /// Moves plugin `id` to place `to` on the Plugins page (past the end: the last), the order
@@ -1821,14 +2455,18 @@ impl Plugins {
             list.order_unkept_said = false;
             return None;
         }
-        (!std::mem::replace(&mut list.order_unkept_said, true)).then(|| ORDER_UNKEPT.to_owned())
+        (!std::mem::replace(&mut list.order_unkept_said, true)).then(|| crate::tr(ORDER_UNKEPT).to_owned())
     }
 
     /// The actions listed in `place` now, of the plugins that are on.
     pub fn actions_in(&self, place: PluginPlace) -> Vec<PluginAction> {
-        let list = self.listed();
-        let on = list.files.iter().filter(|p| p.on && p.problem.is_none()).map(|p| list.shown(p));
-        on.flat_map(|p| p.actions.into_iter().filter(|a| a.place == place)).collect()
+        let mut actions: Vec<PluginAction> = {
+            let list = self.listed();
+            let on = list.files.iter().filter(|p| p.on && p.problem.is_none()).map(|p| list.shown(p));
+            on.flat_map(|p| p.actions.into_iter().filter(|a| a.place == place)).collect()
+        };
+        actions.extend(self.v2_actions_in(place));
+        actions
     }
 
     /// The controls shown in `place` now besides their cards (interface 8), of the plugins that are
@@ -1926,6 +2564,29 @@ impl Plugins {
     /// controls that took them, and that one on while the plugin and the feature both were; unless
     /// its own are read back, in whatever order.
     pub fn read_kept(&self, key: String, value: String) {
+        // a plugin from outside the app read back on, while Restricted mode is on: held off,
+        // remembered as on
+        if self.is_restricted() {
+            let mut list = self.listed();
+            let held = list.files.iter().find(|p| p.on_key == key && v2::community(&list, &p.id)).map(|p| p.id.clone());
+            if let Some(id) = held {
+                if value.parse::<bool>() == Ok(true) {
+                    list.restricted_on.insert(id.clone());
+                } else {
+                    list.restricted_on.remove(&id);
+                }
+                list.flagged.insert(id);
+                self.hold_community(&mut list);
+                return;
+            }
+        }
+        self.read_kept_one(key, value);
+        // a plugin from outside the app read back on stays off while Restricted mode is on
+        let mut list = self.listed();
+        self.hold_community(&mut list);
+    }
+
+    fn read_kept_one(&self, key: String, value: String) {
         let mut list = self.listed();
         let Listed { files, moved: unheld, flagged, added, shapes, carried, read, flag_switched, taken_on, .. } =
             &mut *list;
@@ -2010,6 +2671,11 @@ impl Plugins {
         if let Some((plugin, at)) = held {
             if let Some(control) = plugin.controls.get_mut(at) {
                 control.read(&value);
+                // a version 2 plugin's card: told, should it be running already
+                if plugin.api > 0 {
+                    self.hooks.control(&plugin.id, at, control.number());
+                    self.tell_card_setting(&plugin.id, control);
+                }
             }
             read.insert(key.clone());
             let added_off = added.iter().any(|added| added.off && added.id == plugin.id);
@@ -2054,21 +2720,37 @@ impl Plugins {
         let (last, rest) = untold.split_last()?;
         told.extend(untold.iter().map(|moved| moved.key.to_owned()));
         plugin_file::note_told(store, &told);
+        let name = crate::tr(last.name);
         if rest.is_empty() {
-            let name = last.name;
-            return Some(format!(
-                "{name} now comes as a plugin. Your setting is kept: import the plugin and it picks it up."
+            return Some(crate::trf(
+                "{0} now comes as a plugin. Your setting is kept: import the plugin and it picks it up.",
+                &[("0", &name)],
             ));
         }
-        let names = rest.iter().map(|moved| moved.name).collect::<Vec<_>>().join(", ");
-        let name = last.name;
-        Some(format!(
-            "{names} and {name} now come as plugins. Your settings are kept: import each plugin and it picks them up."
+        let names = rest.iter().map(|moved| crate::tr(moved.name)).collect::<Vec<_>>().join(", ");
+        Some(crate::trf(
+            "{0} and {1} now come as plugins. Your settings are kept: import each plugin and it picks them up.",
+            &[("0", &names), ("1", &name)],
         ))
     }
 
     /// Sets the switch kept under `key`; false if there is none.
     pub fn set_switch(&self, key: String, on: bool) -> bool {
+        // a version 2 plugin's job: turned off, cancelled
+        if crate::plugin_work::job_of_key(&key).is_some() {
+            return crate::plugin_work::job_switched(&key, on);
+        }
+        // a version 2 plugin's Network switch: kept with it, and it told
+        if v2::network_of_key(&key).is_some() {
+            return self.set_network(&key, on).is_some();
+        }
+        // a version 2 plugin's setting: kept with it, and it told
+        if let Some(host) = self.v2_setting_host(&key) {
+            return crate::plugin_api::set_setting(&host, &key, serde_json::Value::Bool(on)).is_some();
+        }
+        if let Some(set) = self.set_off_v2_setting(&key, serde_json::Value::Bool(on)) {
+            return set.as_bool().is_some();
+        }
         self.change(&key, |control| match control {
             PluginControl::Switch { control } => {
                 control.on = on;
@@ -2081,6 +2763,16 @@ impl Plugins {
 
     /// Sets the slider kept under `key`; what it landed on, to keep, if there is one.
     pub fn set_slider(&self, key: String, value: f32) -> Option<f32> {
+        if let Some(host) = self.v2_setting_host(&key) {
+            let number = serde_json::Number::from_f64(f64::from(value))?;
+            let set = crate::plugin_api::set_setting(&host, &key, serde_json::Value::Number(number))?;
+            return set.as_f64().map(|v| v as f32);
+        }
+        if let Some(number) = serde_json::Number::from_f64(f64::from(value))
+            && let Some(set) = self.set_off_v2_setting(&key, serde_json::Value::Number(number))
+        {
+            return set.as_f64().map(|v| v as f32);
+        }
         self.change(&key, |control| match control {
             PluginControl::Slider { control } if value.is_finite() => {
                 control.value = control.stepped(value);
@@ -2138,7 +2830,7 @@ impl Plugins {
         let (file, named) = plugin_file::chosen_paths(store, &id, &key);
         let kept_wav = crate::sound_file::write_wav(&samples, rate);
         let written = |tmp: &std::path::Path| {
-            crate::storage::write(tmp, &kept_wav).map_err(|e| crate::project::file_error("saving", e))
+            crate::storage::write(tmp, &kept_wav).map_err(|e| crate::project::file_error(crate::message!("saving"), e))
         };
         let kept = file.parent().is_some_and(|folder| std::fs::create_dir_all(folder).is_ok())
             && crate::project::write_atomically(&file, written).is_ok()
@@ -2174,7 +2866,7 @@ impl Plugins {
         }
         let (file, named) = plugin_file::chosen_paths(store, &id, &key);
         let written = |tmp: &std::path::Path| {
-            crate::storage::write(tmp, &bytes).map_err(|e| crate::project::file_error("saving", e))
+            crate::storage::write(tmp, &bytes).map_err(|e| crate::project::file_error(crate::message!("saving"), e))
         };
         let kept = file.parent().is_some_and(|folder| std::fs::create_dir_all(folder).is_ok())
             && crate::project::write_atomically(&file, written).is_ok()
@@ -2189,8 +2881,12 @@ impl Plugins {
     }
 
     /// The file control kept under `key` lets its file go, or the folder control its folder (what
-    /// is in the folder stays as it is). False if there is no such control.
+    /// is in the folder stays as it is), or a folder granted to a plugin is taken back. False if
+    /// there is no such control.
     pub fn clear_file(&self, key: String) -> bool {
+        if v2::granted_of(&key).is_some() {
+            return self.revoke_folder(&key);
+        }
         let mut list = self.listed();
         let Some((plugin, at)) = list.control_mut(&key) else { return false };
         let id = plugin.id.clone();
@@ -2204,6 +2900,8 @@ impl Plugins {
             control.chosen = None;
             control.location = None;
             self.hooks.control(&id, at, 0.0);
+            let told = PluginControl::Folder { control: control.clone() };
+            self.tell_card_setting(&id, &told);
             self.folders.chosen_again();
             return true;
         }
@@ -2222,9 +2920,13 @@ impl Plugins {
 
     /// The folder control kept under `key` takes the folder at `location`, as the app's folder access
     /// reads it (see [`Plugins::use_folder_access`]), shown as `name` (interface 22): kept with its
-    /// plugin, and what was noted of another folder forgotten. False if there is no such control, the
-    /// plugins can't be kept, or `location` is nothing.
+    /// plugin, and what was noted of another folder forgotten. A folder granted to a plugin, picked
+    /// again, is reached by its handle there. False if there is no such control, the plugins can't
+    /// be kept, or `location` is nothing.
     pub fn set_folder(&self, key: String, location: String, name: String) -> bool {
+        if v2::granted_of(&key).is_some() {
+            return self.regrant_folder(&key, &location, &name);
+        }
         let Some(store) = self.store.as_deref() else { return false };
         if location.trim().is_empty() || location.contains('\0') {
             return false;
@@ -2238,7 +2940,7 @@ impl Plugins {
         let (kept_at, named, records) = plugin_file::chosen_folder_paths(store, &id, &key);
         let write = |path: &std::path::Path, text: &str| {
             crate::project::write_atomically(path, |tmp| {
-                crate::storage::write(tmp, text).map_err(|e| crate::project::file_error("saving", e))
+                crate::storage::write(tmp, text).map_err(|e| crate::project::file_error(crate::message!("saving"), e))
             })
             .is_ok()
         };
@@ -2255,6 +2957,9 @@ impl Plugins {
         control.chosen = Some(name);
         control.location = Some(location);
         self.hooks.control(&id, at, 1.0);
+        // a version 2 plugin's card: the plugin told
+        let told = PluginControl::Folder { control: control.clone() };
+        self.tell_card_setting(&id, &told);
         self.folders.chosen_again();
         true
     }
@@ -2272,13 +2977,30 @@ impl Plugins {
     /// comes as a copy beside it); and what to tell once of a folder that can't be reached. A long
     /// call, not for the main thread: with none on the hook, it does nothing.
     pub fn gallery_opened(&self, store: Arc<crate::gallery::ArtworkStore>) -> crate::folders::FolderBroughtIn {
-        self.folders.gallery_opened(&store)
+        let event = crate::plugin_host::PluginEvent::GalleryOpen;
+        self.folders.note_gallery(PathBuf::from(store.root()));
+        let listening: Vec<_> =
+            self.hooks.v2_hosts().into_iter().filter(|host| host.events() & event.bit() != 0).collect();
+        self.hooks.post_v2(event, &serde_json::json!({}));
+        let mut brought = self.folders.gallery_opened(&store);
+        // what version 2 plugins bring in as it opens, waited for (at most so long: one that takes
+        // longer comes in at the next look)
+        let until = std::time::Instant::now() + MOST_GALLERY_WAIT;
+        while listening.iter().any(|host| !host.idle() && !host.stopping()) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let more = self.folders.take_brought();
+        brought.added += more.added;
+        brought.updated += more.updated;
+        brought.copies += more.copies;
+        brought
     }
 
     /// A time-lapse video of the artwork named `name` was exported to `path` (interface 22): copied
     /// to the folder a plugin on the `video_exported` hook names, before long, from a thread of its
     /// own. False if none names one (nothing to wait for then).
     pub fn video_exported(&self, path: String, name: String) -> bool {
+        self.export_done("time-lapse", std::path::Path::new(&path), &name);
         self.folders.video_exported(std::path::Path::new(&path), &name)
     }
 
@@ -2299,6 +3021,11 @@ impl Plugins {
     }
 
     fn run_action_from(&self, key: String, session: Arc<crate::CanvasSession>, at: Option<crate::PanelPoint>) -> bool {
+        // a version 2 plugin's menu item, or its card's action: what it runs goes to it, to take in
+        // turn
+        if self.run_v2_action(&key, at) || self.run_card_action(&key, at) {
+            return true;
+        }
         let found = {
             let list = self.listed();
             list.files.iter().filter(|p| p.on && p.problem.is_none()).find_map(|p| {
@@ -2315,10 +3042,16 @@ impl Plugins {
             })
         };
         let Some((id, version, index, values, permissions, marks)) = found else { return false };
+        let noted = |ran: bool| {
+            let n = [crate::trail::plugin_number(&id), i64::try_from(index).unwrap_or(-1), i64::from(ran)];
+            crate::trail::note(crate::trail::Act::PluginAction, n);
+        };
         // another action closes a panel open
         *self.open_panel() = None;
-        let started = self.start_code(&id, &version, &values, &permissions, None, &marks);
-        let ran = started.and_then(|(mut running, _)| {
+        self.close_v2_panel();
+        let started = self.start_code(&id, &version, &values, &permissions, None, &marks, Cold::Interprets);
+        let ran = started.and_then(|started| {
+            let (mut running, _) = started.ok_or(Stop::Damaged)?;
             let step = session.plugin_step();
             let ran = running.action(index, Arc::clone(&session));
             drop(step);
@@ -2326,6 +3059,7 @@ impl Plugins {
             self.keep_from(&id, &mut running)?;
             Ok(running)
         });
+        noted(ran.is_ok());
         match ran {
             Ok(mut running) => {
                 // a panel it showed stays open, with this copy of its code
@@ -2395,8 +3129,9 @@ impl Plugins {
             })
         };
         let (id, version, values, permissions) = found?;
-        let running = match self.start_code(&id, &version, &values, &permissions, None, &id) {
-            Ok((running, _)) => running,
+        let running = match self.start_code(&id, &version, &values, &permissions, None, &id, Cold::Interprets) {
+            Ok(Some((running, _))) => running,
+            Ok(None) => return None,
             Err(stop) => {
                 self.hooks.stopped(&id, stop);
                 return None;
@@ -2420,7 +3155,8 @@ impl Plugins {
 
     /// The panel a plugin's action showed, while it is open.
     pub fn panel(&self) -> Option<crate::PluginPanel> {
-        self.open_panel().as_ref().map(|open| crate::PluginPanel { at: open.at, ..open.shows.clone() })
+        let v1 = self.open_panel().as_ref().map(|open| crate::PluginPanel { at: open.at, ..open.shows.clone() });
+        v1.or_else(|| self.v2_panel())
     }
 
     /// Row `row` of the panel open touched with `value` (a slider's, a switch's 1 or 0, a choice's
@@ -2429,6 +3165,12 @@ impl Plugins {
     /// main thread. False once the panel is closed (by the plugin, or as it stopped).
     pub fn panel_touched(&self, row: u32, value: f32, session: Arc<crate::CanvasSession>) -> bool {
         let row = row as usize;
+        // a version 2 plugin's panel: shown at once, its plugin told, to take in turn
+        if self.open_panel().is_none()
+            && let Some(told) = self.v2_panel_touched(row, value)
+        {
+            return told;
+        }
         // the touch shows at once, and the code is fetched to be told
         let (id, running, value) = {
             let mut open = self.open_panel();
@@ -2482,6 +3224,7 @@ impl Plugins {
     /// The panel open closed (its close button, or a tap away from it).
     pub fn close_panel(&self) {
         *self.open_panel() = None;
+        self.close_v2_panel();
     }
 
     /// Turns a plugin on or off; false if no file is `id`. It goes on its hooks or off them at once,
@@ -2489,6 +3232,15 @@ impl Plugins {
     /// stays off, and says why.
     pub fn set_on(&self, id: String, on: bool) -> bool {
         let mut list = self.listed();
+        // one from outside the app doesn't run while Restricted mode is on: turned off meanwhile,
+        // it stays off once Restricted mode is
+        if self.is_restricted() && v2::community(&list, &id) {
+            if on {
+                return false;
+            }
+            list.restricted_on.remove(&id);
+            return list.files.iter().any(|p| p.id == id);
+        }
         let Listed { files, shapes, .. } = &mut *list;
         let Some(plugin) = files.iter_mut().find(|p| p.id == id) else { return false };
         plugin.on = on;
@@ -2498,6 +3250,13 @@ impl Plugins {
         }
         self.take_off(&id);
         self.start(plugin, shapes.get(&id));
+        // a plugin of features: its code compiled aside meanwhile, so the first switched on starts
+        // at once
+        if on && plugin.api == 0 && shapes.get(&id).is_some_and(|shape| !shape.features.is_empty()) {
+            let version = plugin.version.clone();
+            drop(list);
+            self.warm(&id, &version);
+        }
         true
     }
 
@@ -2510,8 +3269,13 @@ impl Plugins {
         });
         match offered {
             Ok(manifest) => {
-                let publisher = if manifest.publisher.is_empty() { "none given" } else { &manifest.publisher };
+                let publisher =
+                    if manifest.publisher.is_empty() { crate::tr("none given") } else { &manifest.publisher };
                 let mut sentence = can_do(&manifest);
+                if let Some(restricted) = self.restricted_offer(&manifest) {
+                    sentence.push(' ');
+                    sentence.push_str(restricted);
+                }
                 // what it takes the place of, by name, if it is here
                 let names: Vec<String> = {
                     let list = self.listed();
@@ -2519,11 +3283,19 @@ impl Plugins {
                     manifest.shape.replaces.iter().filter_map(|r| here(&r.id)).collect()
                 };
                 if let Some((last, rest)) = names.split_last() {
-                    let all = if rest.is_empty() { last.clone() } else { format!("{} and {last}", rest.join(", ")) };
-                    sentence.push_str(&format!(" It takes the place of {all}, keeping what was set."));
+                    let all = if rest.is_empty() {
+                        last.clone()
+                    } else {
+                        crate::trf("{0} and {1}", &[("0", &rest.join(", ")), ("1", last)])
+                    };
+                    sentence.push(' ');
+                    sentence.push_str(&crate::trf("It takes the place of {0}, keeping what was set.", &[("0", &all)]));
                 }
                 PluginOffer {
-                    message: format!("Version {}\nPublisher: {publisher} (not checked)\n{sentence}", manifest.version),
+                    message: crate::trf(
+                        "Version {0}\nPublisher: {1} (not checked)\n{2}",
+                        &[("0", &manifest.version), ("1", &publisher), ("2", &sentence)],
+                    ),
                     name: manifest.name,
                     refused: None,
                 }
@@ -2539,8 +3311,9 @@ impl Plugins {
     /// why not, if it wasn't. It shows at once, no restart. A file of a plugin already here
     /// replaces it, keeping what was set, unless it is older.
     pub fn install(&self, bytes: Vec<u8>) -> Option<String> {
-        let taken = self.take_in(&bytes);
-        taken.err().map(|refusal| {
+        // (a file of the id of a plugin the app comes with is the app's own only if it is the app's
+        // file, byte for byte: see `v2::community`)
+        self.take_in(&bytes).err().map(|refusal| {
             log::warn!("a plugin file wasn't imported: {refusal:?}");
             refusal.text().to_owned()
         })
@@ -2957,6 +3730,7 @@ mod tests {
     /// One from elsewhere: nothing in the app asks about it.
     fn stranger() -> PluginInfo {
         PluginInfo {
+            api: 0,
             features: Vec::new(),
             top: Vec::new(),
             brush_controls: Vec::new(),
@@ -3670,8 +4444,8 @@ mod tests {
 
     /// The app's plugins kept in `dir`, as an app that comes with `files` adds them.
     fn app_with(dir: &str, files: &[(&str, Vec<u8>)]) -> Arc<Plugins> {
-        let plugins = Plugins::kept_in(Some(PathBuf::from(dir)));
         let files: Vec<(&str, &[u8])> = files.iter().map(|(name, bytes)| (*name, bytes.as_slice())).collect();
+        let plugins = Plugins::kept_shipping(Some(PathBuf::from(dir)), shipped_digests(&files));
         plugins.add_bundled(&files);
         plugins
     }
@@ -3682,12 +4456,7 @@ mod tests {
         let package = plugin_file::read_package(bytes).unwrap();
         let mut manifest: Value = serde_json::from_slice(package.manifest_text()).unwrap();
         manifest["version"] = json!(version);
-        let listed = package.manifest.shape.filters.iter().map(|f| f.code.as_str());
-        let kept =
-            [plugin_file::FILTER_CODE, crate::plugin_run::MODULE, plugin_file::PICTURE_CODE, plugin_file::BRUSH_SET];
-        let inside = kept.into_iter().chain(listed);
-        let files: Vec<(&str, &[u8])> = inside.filter_map(|path| Some((path, package.file(path)?))).collect();
-        pack(&manifest, &files)
+        package.repack_v1(&manifest)
     }
 
     /// Every file the app comes with, as it comes.
@@ -3820,7 +4589,9 @@ mod tests {
             let on = self::card(&plugins, &card.id);
             assert!(on.on && on.problem.is_none(), "{on:?}");
             if card.holds.contains(&PluginPart::Hooks) {
-                assert!(plugins.hooks().is_on(&card.id), "{}", card.name);
+                // (a version 2 plugin runs on a thread of its own)
+                let runs = plugins.hooks().is_on(&card.id) || plugins.hooks.v2_host(&card.id).is_some();
+                assert!(runs, "{}", card.name);
             }
         }
         // each filter there while its switch is on, and each opens
@@ -4350,7 +5121,9 @@ mod tests {
         newer.retain(|(name, _)| *name != "layer-toolbox");
         newer.push(("layer-toolbox", bundled_file("layer-toolbox", "9.0.0")));
         assert!(!has(&app_with(&dir, &newer), EFFECTS));
-        // imported again, it is as any import: off until turned on, and on once it is
+        // imported again, it is as any import: off until turned on, and on once it is (a file other
+        // than the app's own is from outside the app, which runs once Restricted mode is off)
+        assert!(next.set_restricted(false));
         assert_eq!(next.install(bundled_file("layer-toolbox", "1.0.0")), None);
         assert!(!card(&next, EFFECTS).on);
         assert!(next.set_on(EFFECTS.to_owned(), true));
@@ -4402,7 +5175,9 @@ mod tests {
         assert!(card(&plugins, EFFECTS).on);
         // an older one is updated
         let touch = card(&plugins, TOUCH);
-        assert_eq!((touch.version.as_str(), touch.on), ("1.0.0", false));
+        let (_, bytes) = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "brush-extras").unwrap();
+        assert_eq!(touch.version, plugin_file::read_package(bytes).unwrap().manifest.version);
+        assert!(!touch.on);
         assert!(!card(&plugins, COLOUR_TOOLS).on);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4795,6 +5570,8 @@ mod tests {
         assert_eq!(ours.rows.iter().map(|r| r.does.as_str()).collect::<Vec<_>>(), ["Reset rotation"]);
         // run on a turned canvas: upright, or the nearest right angle, the middle staying put
         let s = viewed();
+        // (the artwork open, which a version 2 plugin's command acts on)
+        s.use_plugins(Arc::clone(&plugins));
         s.view_gesture(200.0, 200.0, 0.0, 0.0, 2.0, 1.2);
         let middle = s.shared.lock().view.unwrap().screen_to_canvas(procraft_engine::geom::Vec2::new(200.0, 200.0));
         let settled = |s: &crate::CanvasSession| {
@@ -4803,6 +5580,7 @@ mod tests {
             st.view.unwrap()
         };
         assert!(plugins.run_action(reset.clone(), Arc::clone(&s)));
+        crate::plugin_migrate_tests::settled(&plugins);
         let v = settled(&s);
         assert!(
             v.rotation().abs() < 1e-5
@@ -4815,16 +5593,20 @@ mod tests {
         assert!(plugins.set_slider(format!("{ROTATION}.to"), 1.0).is_some());
         s.view_gesture(200.0, 200.0, 0.0, 0.0, 1.0, 1.2);
         assert!(plugins.run_action(reset, Arc::clone(&s)));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!((settled(&s).rotation() - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
         // the switch keeps two fingers from turning the canvas
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(!plugins.hooks().gesture_lock(crate::hooks::GESTURE_TURN) && !s.gesture_turn_locked());
         assert!(plugins.set_switch(format!("{ROTATION}.lock"), true));
         s.use_plugins(Arc::clone(&plugins));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(plugins.hooks().gesture_lock(crate::hooks::GESTURE_TURN) && s.gesture_turn_locked());
         // asked as each finger lands, and each key that isn't the app's: quick
         let hooks = plugins.hooks();
         let t = std::time::Instant::now();
         for _ in 0..1000 {
+            crate::plugin_migrate_tests::settled(&plugins);
             assert!(hooks.gesture_lock(crate::hooks::GESTURE_TURN));
         }
         let asked = t.elapsed() / 1000;
@@ -4835,11 +5617,15 @@ mod tests {
         let pressed = t.elapsed() / 200;
         println!("the gesture lock asked in {asked:?}, a plugin's press found in {pressed:?}");
         // its other switch keeps a quick pinch from fitting the canvas, the turn's lock aside
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(!hooks.gesture_lock(crate::hooks::GESTURE_FIT));
         assert!(plugins.set_switch(format!("{ROTATION}.no_fit"), true));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(hooks.gesture_lock(crate::hooks::GESTURE_FIT) && hooks.gesture_lock(crate::hooks::GESTURE_TURN));
         assert!(plugins.set_switch(format!("{ROTATION}.lock"), false));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(hooks.gesture_lock(crate::hooks::GESTURE_FIT) && !hooks.gesture_lock(crate::hooks::GESTURE_TURN));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(!hooks.gesture_lock(2), "a part it doesn't know");
         assert!(asked < std::time::Duration::from_micros(200), "{asked:?}");
         assert!(pressed < std::time::Duration::from_millis(1), "{pressed:?}");
@@ -4855,12 +5641,14 @@ mod tests {
         s.use_plugins(Arc::clone(&plugins));
         assert!(plugins.set_on(VALUES.to_owned(), true));
         // on, but its switch off: the colours as they are
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(plugins.hooks().view_look(), None);
         // Alt+G flips it: each colour the grey of its luminance, on the screen alone
         let flipped = press(&plugins, "alt+g");
         assert!(
             matches!(flipped, Some(PluginPressed::Switched { control: PluginControl::Switch { ref control } }) if control.on)
         );
+        crate::plugin_migrate_tests::settled(&plugins);
         let grey = plugins.hooks().view_look().unwrap();
         assert_eq!(grey, procraft_gpu::GREY_LOOK);
         s.use_plugins(Arc::clone(&plugins));
@@ -4876,11 +5664,13 @@ mod tests {
         assert!(asked < std::time::Duration::from_millis(1), "{asked:?}");
         // stronger contrast spreads the greys from a middle grey; the grey view goes on top
         assert!(plugins.set_slider(format!("{VALUES}.contrast"), 2.0).is_some());
+        crate::plugin_migrate_tests::settled(&plugins);
         let strong = plugins.hooks().view_look().unwrap();
         let mid = crate::view_look::through(&strong, [0.18; 3]);
         assert!(mid.iter().all(|v| (v - 0.18).abs() < 1e-5), "{mid:?}");
         // and off again: nothing shown through
         assert!(matches!(press(&plugins, "alt+g"), Some(PluginPressed::Switched { .. })));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(plugins.hooks().view_look(), None);
         s.use_plugins(Arc::clone(&plugins));
         assert_eq!(s.shared.lock().shown_look(), None);
@@ -5093,21 +5883,123 @@ mod tests {
         const WINDOWS: &str = VIEW_TOOLS;
         let dir = store("bundled-references");
         let plugins = featured_app(&dir, WINDOWS, "reference_windows");
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(plugins.reference_windows(), 1);
         assert!(plugins.set_on(WINDOWS.to_owned(), true));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(plugins.reference_windows(), 3);
         assert!(plugins.set_slider(format!("{WINDOWS}.windows"), 6.0).is_some());
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(plugins.reference_windows(), 6);
         // asked each frame on a desktop: quick
         let t = std::time::Instant::now();
         for _ in 0..1000 {
+            crate::plugin_migrate_tests::settled(&plugins);
             assert_eq!(plugins.reference_windows(), 6);
         }
         let asked = t.elapsed() / 1000;
         println!("how many reference windows asked in {asked:?}");
         assert!(asked < std::time::Duration::from_micros(200), "{asked:?}");
         assert!(plugins.set_on(WINDOWS.to_owned(), false));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(plugins.reference_windows(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smooth_when_zoomed_comes_off_shows_the_canvas_smoothed_while_on_and_its_switch_is_kept() {
+        const SMOOTH: &str = VIEW_TOOLS;
+        let dir = store("bundled-smooth");
+        let plugins = app_at(&dir);
+        let key = format!("{SMOOTH}.smooth_zoom");
+        let s = viewed();
+        let crisp_from = |s: &crate::CanvasSession| s.shared.lock().crisp_from(2.0);
+        s.use_plugins(Arc::clone(&plugins));
+        // it comes off, its switch too: each canvas pixel a square from 100%, as the app has it
+        assert!(!card(&plugins, SMOOTH).on && !switch_of(&plugins, &key));
+        crate::plugin_migrate_tests::settled(&plugins);
+        assert!(!plugins.hooks().view_smooth());
+        assert_eq!(crisp_from(&s), 2.0);
+        // its switch on, the plugin not yet: still as the app has it
+        assert!(plugins.set_switch(key.clone(), true));
+        crate::plugin_migrate_tests::settled(&plugins);
+        assert!(!plugins.hooks().view_smooth());
+        // both: smoothed however far it is zoomed in, and nothing else of View tools changes
+        assert!(plugins.set_on(SMOOTH.to_owned(), true));
+        crate::plugin_migrate_tests::settled(&plugins);
+        assert!(plugins.hooks().view_smooth());
+        s.use_plugins(Arc::clone(&plugins));
+        assert_eq!(crisp_from(&s), f32::INFINITY);
+        crate::plugin_migrate_tests::settled(&plugins);
+        assert_eq!(plugins.hooks().view_look(), None);
+        crate::plugin_migrate_tests::settled(&plugins);
+        assert_eq!(plugins.reference_windows(), 1);
+        crate::plugin_migrate_tests::settled(&plugins);
+        assert!(!plugins.hooks().gesture_lock(crate::hooks::GESTURE_TURN));
+        // asked as the plugins change: quick
+        let hooks = plugins.hooks();
+        let t = std::time::Instant::now();
+        for _ in 0..1000 {
+            assert!(hooks.view_smooth());
+        }
+        let asked = t.elapsed() / 1000;
+        println!("smooth when zoomed asked in {asked:?}");
+        assert!(asked < std::time::Duration::from_micros(200), "{asked:?}");
+        // kept: read back on the next start, it is on again
+        let lines = plugins.kept_lines();
+        assert!(lines.contains(&format!("{key} true")) && lines.contains(&format!("{SMOOTH}.on true")), "{lines:?}");
+        let next = app_at(&dir);
+        read_lines(&next, &lines);
+        assert!(card(&next, SMOOTH).on && switch_of(&next, &key));
+        crate::plugin_migrate_tests::settled(&next);
+        assert!(next.hooks().view_smooth());
+        // its switch off: as the app has it again
+        assert!(plugins.set_switch(key.clone(), false));
+        crate::plugin_migrate_tests::settled(&plugins);
+        assert!(!plugins.hooks().view_smooth());
+        s.use_plugins(Arc::clone(&plugins));
+        assert_eq!(crisp_from(&s), 2.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smooth_when_zoomed_comes_off_to_those_who_had_view_tools_before_with_the_rest_as_it_was() {
+        // View tools as it came before Smooth when zoomed: without it, written to interface 16
+        // (its version 1 file: the app now comes with it on version 2)
+        let bytes = crate::plugin_migrate_tests::moved_file("view-tools", "1.2.0");
+        let package = plugin_file::read_package(&bytes).unwrap();
+        let mut manifest: Value = serde_json::from_slice(package.manifest_text()).unwrap();
+        let (_, now) = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "view-tools").unwrap();
+        let now_version = plugin_file::read_package(now).unwrap().manifest.version;
+        manifest["version"] = json!("1.1.0");
+        manifest["compat"]["procraft"]["interface"] = json!(16);
+        manifest["hooks"].as_array_mut().unwrap().retain(|hook| hook != "view_smooth");
+        manifest["controls"].as_array_mut().unwrap().retain(|control| control["key"] != "smooth_zoom");
+        let before = package.repack_v1(&manifest);
+        let dir = store("bundled-smooth-newer");
+        let mut first = all_bundled();
+        first.retain(|(name, _)| *name != "view-tools");
+        first.push(("view-tools", before));
+        // its Values only on
+        let earlier = app_with(&dir, &first);
+        assert_eq!(card(&earlier, VIEW_TOOLS).version, "1.1.0");
+        assert!(earlier.control(&format!("{VIEW_TOOLS}.smooth_zoom")).is_none());
+        assert!(earlier.set_on(VIEW_TOOLS.to_owned(), true));
+        assert!(earlier.set_switch(format!("{VIEW_TOOLS}.value_check"), true));
+        assert!(earlier.set_switch(format!("{VIEW_TOOLS}.values"), true));
+        let lines = earlier.kept_lines();
+        // the app that comes with it: Values only as it was, Smooth when zoomed off
+        let now = app_with(&dir, &all_bundled());
+        read_lines(&now, &lines);
+        let card_now = card(&now, VIEW_TOOLS);
+        assert_eq!((card_now.version.as_str(), card_now.on), (now_version.as_str(), true));
+        assert_ne!(now_version, "1.1.0");
+        assert!(switch_of(&now, &format!("{VIEW_TOOLS}.values")));
+        crate::plugin_migrate_tests::settled(&now);
+        assert_eq!(now.hooks().view_look(), Some(procraft_gpu::GREY_LOOK));
+        assert!(!switch_of(&now, &format!("{VIEW_TOOLS}.smooth_zoom")));
+        crate::plugin_migrate_tests::settled(&now);
+        assert!(!now.hooks().view_smooth());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5588,9 +6480,14 @@ mod tests {
                 ["Solid Fill", "Screentone Fill", "Debris Fill", "Grunge Fill", "Scratch Fill", "Checker Fill"]
             );
             assert!(set.brushes.iter().all(|b| b.setting(&row) == 1.0), "{row}");
-            // the solid one plain, the rest with a grain
-            let grained = |b: &procraft_engine::brush::Brush| b.grain.image.is_some() || b.grain.source.is_some();
-            assert!(!grained(&set.brushes[0]) && set.brushes[1..].iter().all(grained));
+            // the solid one plain (its file has no grain: read as the blank one, white all over),
+            // the rest with one of the app's grains
+            let blank = |b: &procraft_engine::brush::Brush| {
+                b.grain.image.is_none() && b.grain.source.as_ref().is_some_and(|s| s.pixels.iter().all(|&v| v == 255))
+            };
+            let grained =
+                |b: &procraft_engine::brush::Brush| !blank(b) && (b.grain.image.is_some() || b.grain.source.is_some());
+            assert!(blank(&set.brushes[0]) && set.brushes[1..].iter().all(grained));
         }
         // again: nothing given again, nothing to read again; off, the set goes (see
         // `lasso_fill_s_brushes_come_and_go_with_its_switch_as_they_were_left`), and on again it
@@ -5742,7 +6639,11 @@ mod tests {
         switch(true);
         v.use_plugins(Arc::clone(&plugins));
         assert_eq!(fills(&v), 1);
+        // (the library kept on a thread of its own as the set came back wrote into the folder after
+        // it was removed, and left it behind)
+        crate::brush_library::plugin_sets_kept();
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(!std::path::Path::new(&dir).exists(), "{dir} left behind");
     }
 
     /// Switching each of Infinite Plugins' features on and off, as the apps do it (the switch set,
@@ -5753,7 +6654,9 @@ mod tests {
     /// was read, and the library kept as Lasso fill's brushes came or went: a feature switched on
     /// held a debug build's calling thread 150 to 500 ms, and telling the canvas again 60 to 200 ms.
     /// Bounds (a debug build's): a feature switched under 150 ms, telling it again under 50 ms; a
-    /// paper chosen, its tile drawn by the plugin's own code, is printed.
+    /// paper chosen, its tile drawn by the plugin's own code, is printed. The plugin's code
+    /// compiles aside, as in the app (with the compiler, the first feature switched on held the
+    /// calling thread 140 to 450 ms compiling it): each feature's copy comes on from there.
     #[test]
     fn switching_infinite_plugins_features_on_holds_the_calling_thread_briefly() {
         use std::time::{Duration, Instant};
@@ -5761,6 +6664,7 @@ mod tests {
         let dir = store("bundled-switch-timing");
         let brushes = std::path::Path::new(&dir).join("brushes").to_string_lossy().into_owned();
         let plugins = app_at(&dir);
+        plugins.compile_aside(true);
         s.use_plugins(Arc::clone(&plugins));
         s.open_brushes(brushes);
         let frame = |s: &crate::CanvasSession| {
@@ -5798,8 +6702,18 @@ mod tests {
             switch(format!("{feature} off"), &|| assert!(plugins.set_switch(key.clone(), false)));
             switch(format!("{feature} on again"), &|| assert!(plugins.set_switch(key.clone(), true)));
         }
-        // told again with nothing changed, every feature on
+        // each feature's copy on once its code has compiled aside
+        let t = Instant::now();
+        assert!(
+            wait_for(Duration::from_secs(60), || copies_on(&plugins, INFINITE)),
+            "the features' copies didn't come on"
+        );
+        eprintln!("every feature's copy on {:.1} ms after the last switch", ms(t.elapsed()));
+        // told again with nothing changed, every feature on (what each part of it took printed)
         let again = (0..3).map(|_| time("told again".into(), &s, &|| ())).max().unwrap_or_default();
+        let parts = crate::hooks::TOLD_PARTS.lock().unwrap().clone();
+        let parts: Vec<String> = parts.iter().map(|(what, took)| format!("{what} {took:.1}")).collect();
+        eprintln!("told again, by part (ms): {}", parts.join(", "));
         // a paper chosen, and the layer view's steps
         let slider = |key: &str, value: f32| assert!(plugins.set_slider(format!("{INFINITE}.{key}"), value).is_some());
         time("paper Cold press".into(), &s, &|| slider("kind", 1.0));
@@ -5816,6 +6730,90 @@ mod tests {
             ms(longest.0)
         );
         assert!(again < Duration::from_millis(50), "told again, the calling thread held {:.1} ms", ms(again));
+    }
+
+    /// Whether `ready` holds within `within`, looked at every few milliseconds.
+    fn wait_for(within: std::time::Duration, ready: impl Fn() -> bool) -> bool {
+        let until = std::time::Instant::now() + within;
+        while !ready() {
+            if std::time::Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        true
+    }
+
+    /// Whether each feature of `id` that is switched on and runs on hooks has its copy on.
+    fn copies_on(plugins: &Plugins, id: &str) -> bool {
+        let list = plugins.listed();
+        let (Some(plugin), Some(shape)) = (list.files.iter().find(|p| p.id == id), list.shapes.get(id)) else {
+            return false;
+        };
+        shape.features.iter().filter(|f| !f.hooks.is_empty()).all(|f| {
+            let on = matches!(plugin.controls.get(f.at), Some(PluginControl::Switch { control }) if control.on);
+            !on || plugins.hooks.feature_on(id, f.at)
+        })
+    }
+
+    /// The first run after the app is installed: nothing of Infinite Plugins' code compiled yet.
+    /// Turning it on and switching Lasso fill on, the canvas told and a frame drawn, hold the
+    /// calling thread under 150 ms (a debug build's) as at any other time: the code compiles
+    /// aside, and the feature's copy comes on from there within a minute. One switched off again
+    /// before its code has compiled never comes on; switched on once it has, it is on at once.
+    /// Prints how long compiling took.
+    #[test]
+    fn a_feature_switched_on_at_the_first_run_holds_the_calling_thread_briefly() {
+        use craft_plugin_host::runtime::{Module, forget_compiled};
+        use std::time::{Duration, Instant};
+        let Some(s) = crate::tests::session(1600, 1600) else { return };
+        let dir = store("bundled-cold-switch");
+        let plugins = app_at(&dir);
+        plugins.compile_aside(true);
+        let key = format!("{INFINITE}.lasso_fill");
+        let (version, at) = {
+            let list = plugins.listed();
+            let plugin = list.files.iter().find(|p| p.id == INFINITE).unwrap();
+            (plugin.version.clone(), plugin.controls.iter().position(|c| c.key() == key).unwrap())
+        };
+        let (_, bytes, _) = plugin_file::read_code(std::path::Path::new(&dir), INFINITE, &version).unwrap();
+        let engine = crate::plugin_run::engine();
+        s.use_plugins(Arc::clone(&plugins));
+        let _ = crate::tests::frame_of(&s, 1600);
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        // (no copy of it compiled in this run either: as installed)
+        forget_compiled(&bytes);
+        let t = Instant::now();
+        assert!(plugins.set_on(INFINITE.to_owned(), true));
+        assert!(plugins.set_switch(key.clone(), true));
+        s.use_plugins(Arc::clone(&plugins));
+        let _ = crate::tests::frame_of(&s, 1600);
+        let held = t.elapsed();
+        let cold = !Module::ready(&engine, &bytes);
+        assert!(wait_for(Duration::from_secs(60), || plugins.hooks.feature_on(INFINITE, at)), "never came on");
+        eprintln!(
+            "first run: held {:.1} ms, the copy on {:.1} ms after ({})",
+            ms(held),
+            ms(t.elapsed()),
+            if cold { "compiled aside" } else { "compiled already, by another test" }
+        );
+        assert!(held < Duration::from_millis(150), "the first switch held the calling thread {:.1} ms", ms(held));
+        // switched off again before its code has compiled: never on
+        assert!(plugins.set_switch(key.clone(), false));
+        forget_compiled(&bytes);
+        let t = Instant::now();
+        assert!(plugins.set_switch(key.clone(), true));
+        assert!(plugins.set_switch(key.clone(), false));
+        let held = t.elapsed();
+        let compiled = || Module::ready(&engine, &bytes) && plugins.compiling.lock().unwrap().is_empty();
+        assert!(wait_for(Duration::from_secs(60), compiled), "never compiled");
+        assert!(!plugins.hooks.feature_on(INFINITE, at), "switched off, it came on");
+        assert!(held < Duration::from_millis(150), "on and off held the calling thread {:.1} ms", ms(held));
+        // and switched on now: at once
+        assert!(plugins.set_switch(key.clone(), true));
+        assert!(plugins.hooks.feature_on(INFINITE, at), "compiled, it waited");
+        crate::brush_library::plugin_sets_kept();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     const LASSO_FILL: &str = INFINITE;
@@ -6302,9 +7300,9 @@ mod tests {
                 assert!(same_value(&got, value), "{id} off: {now}: {got}, not {value}");
             }
         }
-        // fourteen in all, each off as the app comes
+        // fifteen in all, each off as the app comes
         let plugins = app_at(&dir);
-        assert_eq!(plugins.plugins().len(), 14);
+        assert_eq!(plugins.plugins().len(), 15);
         assert!(plugins.plugins().iter().all(|p| !p.on));
         let _ = std::fs::remove_dir_all(&dir);
     }

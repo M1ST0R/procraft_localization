@@ -35,8 +35,8 @@ struct BlockedLayer {
 /// happens on yes.
 struct Question {
     let title: String
-    var message = "It can't be brought back."
-    var action = "Delete"
+    var message = tr("It can't be brought back.")
+    var action = tr("Delete")
     var icon: PcIcon? = PcIcons.trash
     let perform: () -> Void
 }
@@ -81,8 +81,9 @@ final class CanvasModel {
         set { AppSettings.shared.colorMode = ColorMode.allCases.firstIndex(of: newValue) ?? 0 }
     }
     /// The second colour (0xRRGGBB), beside the current one in the colour panel: swapped with it,
-    /// and mixed in by brushes whose colour dynamics say so.
-    private(set) var secondaryRgb: UInt32 = 0xFFFFFF
+    /// and mixed in by brushes whose colour dynamics say so. Kept for the next start with the
+    /// others (white at first).
+    private(set) var secondaryRgb: UInt32 = CanvasModel.rgb(ofKept: CanvasModel.keptColours.second())
     /// The paint colour as hue (0..1), saturation and brightness.
     private(set) var hue: Float = 0
     private(set) var saturation: Float = 0
@@ -127,9 +128,10 @@ final class CanvasModel {
     /// The current brush's saved sizes and opacities: the side sliders' notches (0..1).
     private(set) var sizeNotches: [Float] = []
     private(set) var opacityNotches: [Float] = []
-    /// The panel beside a slider: it comes up as the slider is dragged or held, and stays up when
-    /// the finger lifts, for its + to be tapped, until the next touch off it and the side bar, a
-    /// tap on the slider's thumb or a tap elsewhere on its track.
+    /// The panel beside a slider: it comes up as the slider is dragged or held. Held, or brought up
+    /// by a tap on the thumb, it stays up when the finger lifts, for its + to be tapped, until the
+    /// next touch off it and the side bar, a tap on the slider's thumb or a tap elsewhere on its
+    /// track; let go after a drag, it fades away.
     var sliderPanel: SliderPanel?
     private(set) var notice: Notice?
     @ObservationIgnored private var notices = 0
@@ -183,8 +185,9 @@ final class CanvasModel {
         return ColourHistory.open(path: support.appendingPathComponent("colour-history.json").path)
     }()
 
-    /// The brush colour and the masks', kept by the shared core in their file as each changes, so
-    /// the next start finds them however this run ends (killed, nothing runs on the way out).
+    /// The brush colour, the masks' and the second colour, kept by the shared core in their file as
+    /// each changes, so the next start finds them however this run ends (killed, nothing runs on
+    /// the way out).
     static let keptColours: KeptColours = {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
@@ -223,6 +226,8 @@ final class CanvasModel {
     var importShown: ProgressShown?
     @ObservationIgnored var importCancelled = false
     @ObservationIgnored var exportCancelled = false
+    /// An export is under way, or one cancelled is still ending: the next waits for it.
+    @ObservationIgnored var exportBusy = false
     /// How a picture is being brought in; what waits for a PDF's quality; what a small alert says.
     var insertAsk: InsertAsk?
     var insertPrivate = false
@@ -256,6 +261,12 @@ final class CanvasModel {
 
     /// The QuickMenu, open around this window point (in points); the Copy & Paste panel.
     var quickMenuAt: CGPoint?
+    /// The button the touch that opened the QuickMenu aims at while it is still down (it shows
+    /// pressed).
+    var quickMenuAimed: Int?
+    /// Where the QuickMenu's ring is drawn (its middle, in points) while its buttons take aim: none
+    /// while a button's Set Action or the menus' list shows. Set by the ring as it is laid out.
+    @ObservationIgnored var quickRing: CGPoint?
     var copyPasteOpen = false
 
     /// The adjustment open, its values as the core has them, the menu a tap on the canvas opened
@@ -355,7 +366,7 @@ final class CanvasModel {
     /// The library couldn't be kept and that was told: not again until it is kept once more.
     @ObservationIgnored private var libraryFailing = false
     /// Writes of the library, one at a time: each takes the library as it is when it runs.
-    private static let libraryWrites = DispatchQueue(label: "ProCraft.brushLibrary", qos: .utility)
+    private static let libraryWrites = DispatchQueue(label: tr("ProCraft.brushLibrary"), qos: .utility)
     /// The brush studio.
     @ObservationIgnored private(set) lazy var studio = StudioModel(model: self)
     @ObservationIgnored private(set) lazy var drop = ColorDrop(model: self)
@@ -422,6 +433,7 @@ final class CanvasModel {
         // the plugins on first: their brush engines make brushes of the files waiting too
         applyPlugins()
         PluginsModel.shared.onChange = { [weak self] in self?.applyPlugins() }
+        PluginsModel.shared.onWake = { [weak self] in self?.pluginsWoke() }
         readLayout()
         addPendingBrushes()
         brushSets = session.brushLibrary()
@@ -475,6 +487,13 @@ final class CanvasModel {
 
     // MARK: tools and panels
 
+    /// A tool's key: the modes open end first, keeping what they made (an adjustment, a
+    /// transform, a selection), as a tool's button ends them; then the tool is picked.
+    func toolKey(_ pressed: ToolKind) {
+        _ = switchModes(.tool)
+        select(pressed)
+    }
+
     /// A tool button: the first tap picks the tool, the next opens its brush library.
     func toolPressed(_ pressed: ToolKind) {
         // leaving a mode for a tool keeps what it made, and only picks the tool
@@ -504,13 +523,12 @@ final class CanvasModel {
         if panel == .brushes {
             panel = .none
         }
-        let doing: String
-        switch target {
-        case .paint: doing = "Painting"
-        case .smudge: doing = "Smudging"
-        case .erase: doing = "Erasing"
+        let said = switch target {
+        case .paint: tr("Painting with the current brush")
+        case .smudge: tr("Smudging with the current brush")
+        case .erase: tr("Erasing with the current brush")
         }
-        showDone("\(doing) with the current brush")
+        showDone(said)
     }
 
     func select(_ next: ToolKind) {
@@ -621,13 +639,22 @@ final class CanvasModel {
             libraryFailing = false
         } else if !libraryFailing {
             libraryFailing = true
-            showNotice("The brush library couldn't be kept.", warning: true)
+            showNotice(tr("The brush library couldn't be kept."), warning: true)
         }
     }
 
     /// After a change to the library: read it again, keep it, and draw previews again (they go by
-    /// place).
-    func libraryChanged() {
+    /// place); or, with the core's `moved` places of a drop, keep each sample stroke with its brush
+    /// (a copy its original's), drawing none again.
+    func libraryChanged(moved: [BrushPlaceChange]? = nil) {
+        // the strokes going with their brushes, in the order they were kept (each copy after its
+        // original), taken before they are let go
+        let key = { (p: BrushPlace) in "\(p.set)-\(p.index)" }
+        let rank = Dictionary(previewOrder.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+        let kept: [(String, UIImage, Bool)] = (moved ?? []).enumerated()
+            .compactMap { i, c in rank[key(c.was)].map { ($0, i, c) } }
+            .sorted { ($0.0, $0.1) < ($1.0, $1.1) }
+            .compactMap { _, _, c in previews[key(c.was)].map { (key(c.now), $0, shadedNames[key(c.was)] ?? false) } }
         // picks go by place, which may hold another brush now
         pickedBrushes = []
         brushSets = session.brushLibrary()
@@ -644,6 +671,9 @@ final class CanvasModel {
         shadedNames = [:]
         previewsAsked = []
         previewOrder = []
+        for (now, image, shaded) in kept {
+            keepPreview(now, image, shaded: shaded)
+        }
         keepBrushLibrary()
     }
 
@@ -654,6 +684,28 @@ final class CanvasModel {
 
     func deleteBrush(_ b: BrushInfo) {
         if session.deleteBrush(set: b.set, index: b.index) {
+            libraryChanged()
+        }
+    }
+
+    /// The places in the shown set of the brushes that came with the app and are changed: their
+    /// rows offer Reset. Asked of the core once a library change (or another set shown).
+    var resettableBrushes: Set<UInt32> {
+        guard shownSet != Self.recentSet, shownSet >= 0 else { return [] }
+        if let kept = resettableKept, kept.set == shownSet, kept.made == previewsMade {
+            return kept.places
+        }
+        let places = Set(session.resettableBrushes(set: UInt32(shownSet)))
+        resettableKept = (shownSet, previewsMade, places)
+        return places
+    }
+
+    @ObservationIgnored private var resettableKept: (set: Int, made: Int, places: Set<UInt32>)?
+
+    /// A changed brush that came with the app back to how it came (its name kept); a tool using it
+    /// paints so.
+    func resetBrush(_ b: BrushInfo) {
+        if session.resetBrush(set: b.set, index: b.index) {
             libraryChanged()
         }
     }
@@ -683,7 +735,7 @@ final class CanvasModel {
     }
 
     /// The picked brush becomes the current brush's second; a tool on either has the pair. Either
-    /// a pair already: said so, nothing done.
+    /// a pair already, or one the app comes with: said so, nothing done.
     func combinePicked() {
         guard let c = currentBrush, pickedBrushes.count == 1, let p = pickedBrushes.first.flatMap(pickedPlace) else { return }
         if let refusal = session.combineRefusal(set: c.set, first: c.index, second: p.index) {
@@ -713,8 +765,14 @@ final class CanvasModel {
     func dropBrushesOver(_ brushes: [BrushInfo], over: BrushDropOver) {
         guard let first = brushes.first else { return }
         let indices = brushes.filter { $0.set == first.set }.map(\.index)
-        if session.dropBrushesOver(set: first.set, indices: indices, over: over) {
-            libraryChanged()
+        // the sample strokes held go with their brushes, none drawn again (the rows would show
+        // blank meanwhile)
+        let kept: [BrushPlace] = previews.keys.compactMap { key in
+            let parts = key.split(separator: "-").compactMap { UInt32($0) }
+            return parts.count == 2 ? BrushPlace(set: parts[0], index: parts[1]) : nil
+        }
+        if let moved = session.dropBrushesOverKeeping(set: first.set, indices: indices, over: over, kept: kept) {
+            libraryChanged(moved: moved)
         }
     }
 
@@ -789,7 +847,7 @@ final class CanvasModel {
 
     /// The library in use's name, and its place among them.
     var libraryName: String {
-        brushLibraries.first { $0.current }?.name ?? "Brush library"
+        brushLibraries.first { $0.current }?.name ?? tr("Brush library")
     }
 
     var libraryPlace: Int {
@@ -848,32 +906,32 @@ final class CanvasModel {
     func openLibrary(_ i: Int) {
         showingLibraries = false
         guard brushLibraries.indices.contains(i), !brushLibraries[i].current else { return }
-        libraryWork(changed: true, failure: "This library can't be opened.") { $0.openBrushLibrary(index: UInt32(i)) }
+        libraryWork(changed: true, failure: tr("This library can't be opened.")) { $0.openBrushLibrary(index: UInt32(i)) }
     }
 
     func renameLibrary(_ i: Int, name: String) {
         renamingLibrary = nil
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, brushLibraries.indices.contains(i), brushLibraries[i].name != trimmed else { return }
-        libraryWork(changed: false, failure: "The library couldn't be renamed.") { $0.renameBrushLibrary(index: UInt32(i), name: name) }
+        libraryWork(changed: false, failure: tr("The library couldn't be renamed.")) { $0.renameBrushLibrary(index: UInt32(i), name: name) }
     }
 
     func newLibrary() {
-        libraryWork(changed: false, failure: "A new library couldn't be made.") { $0.newBrushLibrary() != nil }
+        libraryWork(changed: false, failure: tr("A new library couldn't be made.")) { $0.newBrushLibrary() != nil }
     }
 
     func duplicateLibrary(_ i: Int) {
-        libraryWork(changed: false, failure: "The library couldn't be copied.") { $0.duplicateBrushLibrary(index: UInt32(i)) != nil }
+        libraryWork(changed: false, failure: tr("The library couldn't be copied.")) { $0.duplicateBrushLibrary(index: UInt32(i)) != nil }
     }
 
     func deleteLibrary(_ i: Int) {
         let current = brushLibraries.indices.contains(i) && brushLibraries[i].current
-        libraryWork(changed: current, failure: "The library couldn't be deleted.") { $0.deleteBrushLibrary(index: UInt32(i)) }
+        libraryWork(changed: current, failure: tr("The library couldn't be deleted.")) { $0.deleteBrushLibrary(index: UInt32(i)) }
     }
 
     /// The library as it ships, back beside the others.
     func restoreLibraries() {
-        libraryWork(changed: false, failure: "The library couldn't be put back.") { $0.restoreStockBrushLibrary() != nil }
+        libraryWork(changed: false, failure: tr("The library couldn't be put back.")) { $0.restoreStockBrushLibrary() != nil }
     }
 
     /// The library in use written to a library file and handed to the share sheet; told if it
@@ -891,7 +949,7 @@ final class CanvasModel {
                 if let made {
                     Sharing.share([made])
                 } else {
-                    self?.showNotice("This library couldn't be shared.", warning: true)
+                    self?.showNotice(tr("This library couldn't be shared."), warning: true)
                 }
             }
         }
@@ -960,9 +1018,20 @@ final class CanvasModel {
                 if let made {
                     Sharing.share([made])
                 } else {
-                    self?.showNotice("The brush couldn't be exported.", warning: true)
+                    self?.showNotice(tr("The brush couldn't be exported."), warning: true)
                 }
             }
+        }
+    }
+
+    /// The import card over layers brought in from another artwork: `name` under "Importing", the
+    /// pie full with its check at once (they are in already), gone after a moment as an import's is.
+    func showBroughtIn(_ name: String) {
+        guard importShown == nil, exportShown == nil else { return }
+        importCancelled = false
+        importShown = ProgressShown(progress: 1, done: true, detail: name)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            self?.importShown = nil
         }
     }
 
@@ -991,8 +1060,11 @@ final class CanvasModel {
         }
         let session = session
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            // copied first and read from the copy, so a set of gigabytes is never held whole
-            let copy = url.copyPicked()
+            // copied first and read from the copy, so a set of gigabytes is never held whole (the
+            // picker's own copy going once it is copied)
+            let copied = Result { try url.copyPickedOrWhy() }
+            url.dropPickedCopy()
+            let copy = try? copied.get()
             let read = copy.flatMap { readBrushesFile(path: $0.path, fileName: name, reading: reading) }
             // plugins' brush engines make theirs of the file here too, off the main thread, with what
             // the app may still take
@@ -1017,14 +1089,14 @@ final class CanvasModel {
                 } else {
                     self.importShown = nil
                 }
-                if copy == nil {
-                    self.showNotice("This file could not be read.", warning: true)
+                if case let .failure(error) = copied {
+                    ImportProblem.tell(tr("{0}: this file couldn't be read.", name), reason: ImportProblem.reason(error))
                 } else if let read {
                     self.brushesRead.append(read)
                     self.addBrushesRead()
                     self.tellEngine(reading)
                 } else {
-                    self.showNotice("This file has no brushes in it.", warning: true)
+                    self.showNotice(reading.notice() ?? tr("This file has no brushes in it."), warning: true)
                 }
             }
         }
@@ -1089,7 +1161,7 @@ final class CanvasModel {
         for read in brushesRead {
             // a library of its own is brought into use off the main thread (its files written)
             if read.isLibrary() {
-                libraryWork(changed: true, failure: "This library couldn't be added.") { $0.addBrushesRead(read: read, shown: 0) != nil }
+                libraryWork(changed: true, failure: tr("This library couldn't be added.")) { $0.addBrushesRead(read: read, shown: 0) != nil }
                 continue
             }
             joined = true
@@ -1100,7 +1172,7 @@ final class CanvasModel {
         brushesRead = []
         libraryChanged()
         if joined {
-            showDone("Brushes added to the library.")
+            showDone(tr("Brushes added to the library."))
         }
     }
 
@@ -1149,12 +1221,22 @@ final class CanvasModel {
         }
     }
 
-    /// The library closed: the core lets go of the canvas its sample strokes are drawn on (100 MB
-    /// and more of the GPU's memory after a heavy set), made again for the next. The pictures stay,
-    /// so it opens again at once.
-    func libraryClosed() {
+    /// The library closed, its lists standing as `spot` says (kept for when it opens again on the
+    /// same set): the core lets go of the canvas its sample strokes are drawn on (100 MB and more
+    /// of the GPU's memory after a heavy set), made again for the next. The pictures stay, so it
+    /// opens again at once.
+    func libraryClosed(_ spot: LibraryScroll?) {
+        if let spot {
+            session.libraryClosed(scroll: spot)
+        }
         let session = session
         DispatchQueue.global(qos: .utility).async { session.letGoOfPreviews() }
+    }
+
+    /// Where the brush library's lists start as it opens: as they stood when it last closed on
+    /// the set it shows now, else none (the shown set and the brush in use are brought into sight).
+    func libraryStart() -> LibraryScroll? {
+        session.libraryOpens(shownSet: Int32(clamping: shownSet))
     }
 
     /// `image` kept as brush `key`'s sample stroke, the oldest let go past the most kept.
@@ -1434,6 +1516,9 @@ final class CanvasModel {
         pickNext = false
         selection.opened()
         selecting = true
+        // the touches select from now on: the Pencil hovering shows the tool's mark, not the
+        // brush's outline, before any touch
+        session.setTouchSelecting(how: selection.touch())
         refreshView()
         selection.showLook()
     }
@@ -1442,7 +1527,20 @@ final class CanvasModel {
         guard selecting else { return }
         selection.closed()
         selecting = false
+        session.setTouchSelecting(how: nil)
         selection.showLook()
+    }
+
+    /// The Selection button held: the selection last made is selected again (the tool opening if
+    /// it isn't open), and a notice says so.
+    func reloadSelection() {
+        if !selecting {
+            toggleSelecting()
+        }
+        guard session.reloadSelection() else { return }
+        feedback()
+        selection.reloaded()
+        showDone(tr("Selection reloaded"))
     }
 
     /// Window pixels to canvas pixels through the view, or none when it cannot be inverted.
@@ -1551,7 +1649,7 @@ final class CanvasModel {
         let painted = adjustShown?.pencil == true
         _ = session.adjustmentEnd(commit: commit)
         if commit {
-            showDone("Adjustment applied")
+            showDone(tr("Adjustment applied"))
         }
         readAdjust()
         adjustment = nil
@@ -1565,7 +1663,7 @@ final class CanvasModel {
     func applyAdjustment() {
         guard adjustment != nil else { return }
         session.adjustmentApply()
-        showDone("Adjustment applied")
+        showDone(tr("Adjustment applied"))
         readAdjust()
         refresh()
     }
@@ -1578,9 +1676,8 @@ final class CanvasModel {
         refresh()
     }
 
-    func togglePreview() {
-        session.adjustmentPreview(original: adjustShown?.preview != true)
-        readAdjust()
+    func previewAdjustment(_ held: Bool) {
+        session.adjustmentPreview(original: held)
     }
 
     /// Every value back to where the adjustment started.
@@ -1688,6 +1785,17 @@ final class CanvasModel {
         readSliders()
     }
 
+    /// A Pencil gesture chose another tool (the eraser and back): the top bar lights it, and the
+    /// sliders and brush are its own.
+    func toolTouched() {
+        let now = session.info().tool
+        guard now != tool else { return }
+        feedback()
+        tool = now
+        readSliders()
+        currentBrush = session.currentBrush()
+    }
+
     func readSliders() {
         let info = session.info()
         size = info.size
@@ -1764,6 +1872,12 @@ final class CanvasModel {
                 showNotice(said)
             }
         }
+        // a freehand selection being drawn: the core took its last stretch or point back; a kept
+        // selection deleted comes back
+        if selecting {
+            selection.freehandChanged()
+            selection.followSaved()
+        }
         // a model's tile chosen before comes back, with its channel's colour
         scene.followStep()
         // cloning, the core put the source back where it was before the stroke
@@ -1798,6 +1912,10 @@ final class CanvasModel {
             if let said = session.stepNotice(undo: false, name: name) {
                 showNotice(said)
             }
+        }
+        if selecting {
+            selection.freehandChanged()
+            selection.followSaved()
         }
         scene.followStep()
         if adjustment != nil {
@@ -1911,7 +2029,7 @@ final class CanvasModel {
         closePanels()
         refresh()
         if cut != nil {
-            showDone("Layer cut")
+            showDone(tr("Layer cut"))
         }
         return cut
     }
@@ -1925,7 +2043,7 @@ final class CanvasModel {
         let copied = session.copyLayer()
         closePanels()
         if copied != nil {
-            showDone("Layer copied")
+            showDone(tr("Layer copied"))
         }
         return copied
     }
@@ -1957,14 +2075,14 @@ final class CanvasModel {
             DispatchQueue.main.async {
                 guard let self, let copied else { return }
                 self.keepCopy(copied)
-                self.showDone("Canvas copied")
+                self.showDone(tr("Canvas copied"))
             }
         }
     }
 
-    /// What was cut or copied last, here or in another app, on a new layer; a private one is left
-    /// out of the gallery's thumbnail. Another app's picture comes in as an inserted one does,
-    /// ready to transform.
+    /// What was cut or copied last, here or in another app, on a new layer ready to transform; a
+    /// private one is left out of the gallery's thumbnail. Another app's picture comes in as an
+    /// inserted one does.
     func paste(isPrivate: Bool = false) {
         // a picture copied after the last copy here goes first (only then is the clipboard read)
         if systemPictureNewer {
@@ -1980,7 +2098,7 @@ final class CanvasModel {
     private func pasteSystemPicture(isPrivate: Bool) {
         closePanels()
         guard let bytes = systemPictureBytes() else {
-            showNotice("This picture can't be opened.", warning: true)
+            showNotice(tr("This picture can't be opened."), warning: true)
             return
         }
         // a mask that takes what is pasted has no use for a copy of the picture (on a model it is
@@ -2004,8 +2122,10 @@ final class CanvasModel {
         insertPicture(bytes, name: nil, isPrivate: isPrivate)
     }
 
-    /// A copy (`image`) on a new layer; a private one is left out of the gallery's thumbnail.
-    private func paste(_ image: ThumbnailImage, isPrivate: Bool) {
+    /// A copy (`image`) on a new layer, ready to move (Transform on) as a picture brought in is; a
+    /// private one is left out of the gallery's thumbnail. A copy of what is selected put back at
+    /// once (`fromSelection`: Cut & Paste, Duplicate) is named for it and just placed.
+    private func paste(_ image: ThumbnailImage, isPrivate: Bool, fromSelection: Bool = false) {
         // on a model it is placed on the surface, not in the texture
         if scene.shown {
             scene.beginPicture(image, straight: false)
@@ -2026,18 +2146,27 @@ final class CanvasModel {
             }
             return
         }
-        if (isPrivate ? session.pastePrivate(image: image) : session.paste(image: image)) == nil {
+        // a move under way is kept first: the new layer is what moves next
+        if !fromSelection, transforming {
+            endTransform(commit: true)
+        }
+        let pasted = fromSelection ? session.pasteFromSelection(image: image)
+            : isPrivate ? session.pastePrivate(image: image) : session.paste(image: image)
+        if pasted == nil {
             noRoomForLayers()
         }
         closePanels()
         refresh()
+        if pasted != nil, !fromSelection {
+            toggleTransform()
+        }
     }
 
     /// Cut & Paste: what is selected (or the layer) cut out and put back as a new layer; what is
     /// on the clipboard stays there.
     func cutAndPaste() {
         if let cut = layerCut() {
-            paste(cut, isPrivate: false)
+            paste(cut, isPrivate: false, fromSelection: true)
         }
     }
 
@@ -2046,7 +2175,7 @@ final class CanvasModel {
     func duplicateCurrent() {
         if session.hasSelection() {
             if let copied = layerCopied() {
-                paste(copied, isPrivate: false)
+                paste(copied, isPrivate: false, fromSelection: true)
             }
         } else if let l = layers.first(where: { $0.current }) {
             duplicate(l)
@@ -2089,12 +2218,12 @@ final class CanvasModel {
     /// Says the canvas holds no more layers, and how many it holds.
     func noRoomSaid() -> String {
         let info = session.info()
-        return "This canvas holds at most \(layersFor(width: max(info.width, 1), height: max(info.height, 1))) layers."
+        return tr("This canvas holds at most {0} layers.", layersFor(width: max(info.width, 1), height: max(info.height, 1)))
     }
 
     func noRoomForLayers() {
         let info = session.info()
-        showNotice("This canvas holds at most \(layersFor(width: max(info.width, 1), height: max(info.height, 1))) layers.", warning: true)
+        showNotice(tr("This canvas holds at most {0} layers.", layersFor(width: max(info.width, 1), height: max(info.height, 1))), warning: true)
     }
 
     func selectLayer(_ id: UInt64) {
@@ -2200,12 +2329,21 @@ final class CanvasModel {
         setRgb(secondaryRgb)
         secondaryRgb = current
         pushSecondary()
+        let c = secondaryRgb
+        Self.keptColours.keepSecond(second: [16, 8, 0].map { Float((c >> UInt32($0)) & 0xFF) / 255 })
     }
 
     private func pushSecondary() {
         let c = secondaryRgb
         let channel = { (shift: UInt32) in Float((c >> shift) & 0xFF) / 255 }
         session.setSecondaryColor(r: channel(16), g: channel(8), b: channel(0))
+    }
+
+    /// The second colour (0xRRGGBB) from the red, green and blue (0..1) the core keeps it as; white
+    /// for anything that isn't three numbers.
+    static func rgb(ofKept kept: [Float]) -> UInt32 {
+        guard kept.count == 3, kept.allSatisfy({ $0.isFinite }) else { return 0xFFFFFF }
+        return kept.reduce(UInt32(0)) { ($0 << 8) | UInt32((min(max($1, 0), 1) * 255).rounded()) }
     }
 
     private func applyColor() {
@@ -2247,7 +2385,7 @@ final class CanvasModel {
     func previousColor() {
         guard let before = Self.colourHistory.previous(current: colorRgb()) else { return }
         setRgb(before)
-        showDone("Previous colour")
+        showDone(tr("Previous colour"))
     }
 
     func clearHistory() {
@@ -2319,6 +2457,8 @@ final class CanvasModel {
         session.setTouchTransforming(transforming: transforming ? TransformTouch(advancedMesh: transform.advancedMesh) : nil)
         // the guide editor's touch drags a handle; fingers only move the view
         session.setTouchGuideEditing(editing: guide.editing)
+        // Crop and Resize's touch drags its frame; fingers move the canvas with it
+        session.setTouchCropping(cropping: crop.shown != nil)
         // a touch on the canvas closes an adjustment's menu and liquify's popups
         closedAdjustMenu = adjustMenuAt != nil
         if adjustment != nil {
@@ -2389,15 +2529,85 @@ final class CanvasModel {
         if quickShape != nil {
             quickShape = session.quickshapeInfo()
         }
+        // and the crop's frame, what it darkens and what it shows past the canvas
+        if crop.shown != nil {
+            crop.read()
+        }
     }
 
     /// The interface hidden or shown again (not while transforming).
     func toggleBars() {
         guard switchModes(.bars) else { return }
         barsHidden.toggle()
+        autoHidBars = false
         if barsHidden {
             panel = .none
         }
+    }
+
+    /// Automatic Full Screen hid the bars (they come back after its delay; hidden by hand they
+    /// stay), when a stroke was last laid, and the look once the delay has gone.
+    @ObservationIgnored private var autoHidBars = false
+    @ObservationIgnored private var lastLaid = Date.distantPast
+    @ObservationIgnored private var autoBarsBack: DispatchWorkItem?
+
+    /// Automatic Full Screen, after each touch: while a stroke is laid the bars step aside if they
+    /// cover any of the canvas; once none has been laid for the delay set they come back (the
+    /// shared core decides: `autoBarsStep`).
+    func followAutoBars() {
+        if !barsHidden {
+            autoHidBars = false
+        }
+        let gestures = Gestures.shared
+        let on = gestures.isOn(.fullScreen, "AUTO")
+        guard on || autoHidBars else { return }
+        let painting = session.layingStroke()
+        let now = Date()
+        if painting {
+            lastLaid = now
+        }
+        let delay = Double(gestures.delay(.fullScreen))
+        let shown = !barsHidden
+        let cover = painting && shown && barsOverCanvas()
+        let step = autoBarsStep(
+            on: on, painting: painting, shown: shown, hidThem: autoHidBars, cover: cover,
+            idle: now.timeIntervalSince(lastLaid), delay: delay
+        )
+        switch step {
+        case .hide:
+            barsHidden = true
+            autoHidBars = true
+        case .show:
+            barsHidden = false
+            autoHidBars = false
+        case .stay:
+            break
+        }
+        // let go: looked at again once the delay has gone
+        autoBarsBack?.cancel()
+        if autoHidBars, !painting {
+            let back = DispatchWorkItem { [weak self] in self?.followAutoBars() }
+            autoBarsBack = back
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(delay, 0) + 0.001, execute: back)
+        }
+    }
+
+    /// Whether the top bar or the side bar covers any of the canvas on the window.
+    private func barsOverCanvas() -> Bool {
+        let info = session.info()
+        let (w, h) = (CGFloat(info.width), CGFloat(info.height))
+        let corners = [CGPoint(x: 0, y: 0), CGPoint(x: w, y: 0), CGPoint(x: 0, y: h), CGPoint(x: w, y: h)].map(canvasToWindow)
+        let xs = corners.map(\.x)
+        let ys = corners.map(\.y)
+        let canvas = [xs.min() ?? 0, ys.min() ?? 0, xs.max() ?? 0, ys.max() ?? 0].map { Float($0) }
+        // the side bar down its edge, where it is laid out
+        let points = max(pixels, 0.001)
+        let windowWidth = screenCentre.x * 2 / points
+        let fit = sideBarPlace(height: screenCentre.y * 2 / points)
+        let left = AppSettings.shared.rightHanded ? windowWidth - Pc.sideBarShown : 0
+        let tall = Pc.sideBarHeight * Look.shared.scale(.sideBar)
+        let side = [left, CGFloat(fit.top), left + Pc.sideBarShown, CGFloat(fit.top) + tall].map { Float($0) }
+        return barsCoverCanvas(canvas: canvas, top: Float(Pc.barShown), side: side)
     }
 
     func clearCurrentLayer() {
@@ -2406,7 +2616,7 @@ final class CanvasModel {
         _ = session.selectLayer(id: l.id)
         session.clearLayer()
         refresh()
-        showDone("Layer cleared")
+        showDone(tr("Layer cleared"))
     }
 
     /// Layer Select held at window point (`x`, `y`): the layer drawn there becomes current; more
@@ -2419,7 +2629,7 @@ final class CanvasModel {
         }
         let ids = session.layersAt(x: x, y: y)
         guard let first = ids.first else {
-            showNotice("Nothing is drawn there.")
+            showNotice(tr("Nothing is drawn there."))
             return
         }
         selectLayer(first)
@@ -2495,6 +2705,28 @@ final class CanvasModel {
         if let l = layers.first(where: { $0.current }) {
             _ = session.rasterizeLayer(id: l.id)
             refresh()
+        }
+    }
+
+    /// The text layer a stroke landed on edited instead of rasterized.
+    func editCurrentText() {
+        askRasterize = false
+        if let l = layers.first(where: { $0.current }) {
+            text.edit(l)
+        }
+    }
+
+    /// A stroke or tap on a text layer lifted (the shared core decides what it touched): on text,
+    /// `edit` is that text's layer, made current if it isn't, and its text is edited; elsewhere it
+    /// asks to rasterize the current layer, or a locked or hidden one says why it takes nothing.
+    func textTouched(_ edit: UInt64?) {
+        guard let edit else {
+            if currentTakesChanges(paint: true) { askRasterize = true }
+            return
+        }
+        if layers.first(where: { $0.current })?.id != edit { selectLayer(edit) }
+        if let l = layers.first(where: { $0.id == edit }) {
+            text.edit(l)
         }
     }
 
@@ -2582,31 +2814,12 @@ final class CanvasModel {
 
     // MARK: QuickShape
 
-    /// What a stroke snapped to, for the band under the top bar.
-    private func snappedTo(_ kind: QuickShapeKind) -> String {
-        let shape: String
-        switch kind {
-        case .line: shape = "a line"
-        case .polyline: shape = "a polyline"
-        case .arc: shape = "an arc"
-        case .ellipse: shape = "an ellipse"
-        case .circle: shape = "a circle"
-        case .triangle: shape = "a triangle"
-        case .equilateralTriangle: shape = "an equilateral triangle"
-        case .quadrilateral: shape = "a quadrilateral"
-        case .rectangle: shape = "a rectangle"
-        case .square: shape = "a square"
-        case .curve: shape = "a curve"
-        }
-        return "Snapped to \(shape)"
-    }
-
     /// The stroke held still snapped to a shape (the canvas's touches did it).
     func quickShapeSnapped() {
         guard let info = session.quickshapeInfo() else { return }
         quickShape = info
         quickShapeEditing = false
-        showDone(snappedTo(info.kind))
+        showDone(quickshapeSnappedNotice(kind: info.kind))
     }
 
     /// The snapped shape changed (dragged, or a finger down while it is held).
@@ -2626,7 +2839,7 @@ final class CanvasModel {
         guard let info = session.quickshapeLast() else { return }
         quickShape = info
         quickShapeEditing = false
-        showDone(snappedTo(info.kind))
+        showDone(quickshapeSnappedNotice(kind: info.kind))
         refreshFlags()
     }
 
@@ -2680,9 +2893,14 @@ final class CanvasModel {
             // off the main thread: a big artwork's first frame holds the session a while
             DispatchQueue.global(qos: .utility).async {
                 let reason = session.takeSaveFailure()
+                // opened again from its folder after the graphics stopped (counted)
+                let reopened = session.reopenedAfterLoss()
                 let failure = session.takeFailure()
-                guard reason != nil || failure != nil else { return }
+                guard reason != nil || failure != nil || reopened > 0 else { return }
                 DispatchQueue.main.async {
+                    if let self, reopened != self.reopenedSeen {
+                        self.reopenedAgain(reopened)
+                    }
                     if let reason {
                         self?.saveFailed(reason)
                     }
@@ -2693,6 +2911,20 @@ final class CanvasModel {
                 }
             }
         }
+    }
+
+    /// How many times the artwork was opened again after the graphics stopped, as last read.
+    @ObservationIgnored private var reopenedSeen: UInt64 = 0
+
+    /// The artwork was opened again from its folder after the graphics stopped (`count` times): its
+    /// layers, their thumbnails and the undo buttons read again.
+    private func reopenedAgain(_ count: UInt64) {
+        reopenedSeen = count
+        thumbnails.removeAll()
+        thumbnailVersions.removeAll()
+        refresh()
+        refreshView()
+        refreshThumbnails()
     }
 
     /// A save failed, for `reason`: said the first time since one last succeeded (the storage full

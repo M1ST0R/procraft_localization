@@ -13,17 +13,18 @@ use crate::{CanvasSession, State};
 const CROP_SHRINK_SECONDS: f32 = 0.3;
 
 /// What the apps tell when the GPU's device is lost (see [`CanvasSession::take_failure`]).
-const LOST_SAID: &str =
-    "The graphics stopped working. Go back to the gallery and open the artwork again: it comes back as last saved.";
+const LOST_SAID: &str = crate::message!(
+    "The graphics stopped working. Go back to the gallery and open the artwork again: it comes back as last saved."
+);
 
 /// What the apps tell when a smudge stroke couldn't be begun, or couldn't go on.
-const SMUDGE_SAID: &str = "There isn't enough graphics memory to smudge on this canvas.";
+const SMUDGE_SAID: &str = crate::message!("There isn't enough graphics memory to smudge on this canvas.");
 
 /// What the apps tell when a crop couldn't be made.
 fn crop_failure_said(e: &procraft_gpu::GpuError) -> String {
     match e {
-        procraft_gpu::GpuError::Lost => LOST_SAID,
-        _ => "The canvas couldn't be cropped, most likely for lack of graphics memory. Nothing was changed.",
+        procraft_gpu::GpuError::Lost => crate::tr(LOST_SAID),
+        _ => crate::tr("The canvas couldn't be cropped, most likely for lack of graphics memory. Nothing was changed."),
     }
     .to_owned()
 }
@@ -81,10 +82,13 @@ fn cropped(
 impl State {
     /// Whether redoing would put an undone crop back: only while nothing new was done since.
     pub(crate) fn crop_redo_ready(&self) -> bool {
-        match (&self.crop_redo, &self.canvas) {
-            (Some((_, _, steps)), Some(c)) => !c.can_redo() && c.steps_made() == *steps,
-            _ => false,
-        }
+        let steps =
+            self.crop_redo.as_ref().map(|(_, _, steps)| *steps).or_else(|| self.opened_crop.as_ref()?.redo_after);
+        self.canvas.as_ref().is_some_and(|c| !c.can_redo() && Some(c.steps_made()) == steps)
+    }
+
+    pub(crate) fn has_crop_undo(&self) -> bool {
+        self.crop_undo.is_some() || self.opened_crop.as_ref().is_some_and(|c| c.redo_after.is_none())
     }
 }
 
@@ -188,7 +192,10 @@ impl CanvasSession {
             st.crop_undo = Some((old_canvas, old_doc));
         }
         st.crop_redo = None;
+        st.opened_crop = None;
         st.selection = None;
+        // Keep the last save as a version too, even after this crop leaves the undo history.
+        self.shared.previous_due.store(crate::previous::DUE_CROP, std::sync::atomic::Ordering::Relaxed);
         st.view = Some(st.fitted_view());
         st.reconfigure = true;
         st.revision += 1;
@@ -215,12 +222,12 @@ impl CanvasSession {
                 return Some(crate::project::unreadable_said(&names));
             }
         }
-        if st.gpu.as_ref().is_some_and(Gpu::is_lost) && !std::mem::replace(&mut st.crop_edit.lost_told, true) {
+        if st.lost_device() && !std::mem::replace(&mut st.crop_edit.lost_told, true) {
             st.crop_edit.failure = None;
-            return Some(LOST_SAID.to_owned());
+            return Some(crate::tr(LOST_SAID).to_owned());
         }
         let refused = st.canvas.as_deref_mut().is_some_and(Canvas::take_smudge_refused);
-        let failed = st.crop_edit.failure.take().or_else(|| refused.then(|| SMUDGE_SAID.to_owned()));
+        let failed = st.crop_edit.failure.take().or_else(|| refused.then(|| crate::tr(SMUDGE_SAID).to_owned()));
         let failed = failed.or_else(|| st.filters.take_said());
         if failed.is_some() {
             return failed;
@@ -271,7 +278,7 @@ impl CanvasSession {
             return false;
         }
         let dpi = dpi.clamp(1.0, 9999.0);
-        self.change("DPI", |d| ((d.dpi - dpi).abs() > f32::EPSILON).then(|| d.dpi = dpi)).is_some()
+        self.change(crate::message!("DPI"), |d| ((d.dpi - dpi).abs() > f32::EPSILON).then(|| d.dpi = dpi)).is_some()
     }
 
     /// Fits the whole canvas in the window, then shrinks it by `scale` (0.05 to 1) about the
@@ -315,7 +322,7 @@ impl CanvasSession {
         {
             // nothing to swap (or an adjustment open, whose undo is its own): leave it all be
             let st = self.shared.lock();
-            if st.adjusting || (st.crop_undo.is_none() && st.crop_redo.is_none()) {
+            if st.adjusting || (!st.has_crop_undo() && st.crop_redo.is_none() && st.opened_crop.is_none()) {
                 return false;
             }
         }
@@ -327,7 +334,7 @@ impl CanvasSession {
         st.settle();
         st.flush();
         if undo {
-            if st.canvas.as_deref().is_none_or(Canvas::can_undo) {
+            if st.canvas.as_deref().is_none_or(Canvas::can_undo) || !st.load_opened_crop(true) {
                 return false;
             }
             let Some((canvas, doc)) = st.crop_undo.take() else { return false };
@@ -336,7 +343,7 @@ impl CanvasSession {
             let steps = st.canvas.as_deref().map_or(0, Canvas::steps_made);
             st.crop_redo = cropped.map(|c| (c, cropped_doc, steps));
         } else {
-            if !st.crop_redo_ready() {
+            if !st.crop_redo_ready() || !st.load_opened_crop(false) {
                 return false;
             }
             let Some((canvas, doc, _)) = st.crop_redo.take() else { return false };

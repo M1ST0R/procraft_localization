@@ -413,6 +413,7 @@ internal object LanguagePacks {
             else -> runCatching { readPack(packFile(context, activeId)).locale }.getOrDefault("ru")
         }
         refreshTemplates()
+        io.github.artcraftandroid.procraft.updateLanguage(context.resources.configuration)
         revisionState.intValue++
     }
 

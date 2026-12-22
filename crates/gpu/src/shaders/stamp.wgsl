@@ -45,6 +45,9 @@ struct StampUniform {
 @group(1) @binding(3) var grain_smp: sampler;
 // how much of each canvas pixel is selected (all of it without a selection)
 @group(1) @binding(4) var selected: texture_2d<f32>;
+// the stroke's layer as it was before the stroke (premultiplied), which a stamp laid behind lays
+// over its own colour (see `laid_behind`); fs_stamp's alone
+@group(2) @binding(0) var stamp_before: texture_2d<f32>;
 
 struct StampIn {
     @location(0) center: vec2<f32>,
@@ -65,8 +68,9 @@ struct StampIn {
     @location(10) brightness_add: f32,
     // how far the grain's patch under the stamp turns, where it is read from staying put
     @location(11) grain_turn: f32,
-    // which shape image it is, counted on from the stroke's; how strongly a lightness map shows;
-    // its sharpness threshold and how much below it stays as it is
+    // which shape image it is, counted on from the stroke's (below 0: -1 - that, laid behind, see
+    // `tip_of`); how strongly a lightness map shows; its sharpness threshold and how much below it
+    // stays as it is
     @location(12) tip: vec4<f32>,
 }
 
@@ -93,6 +97,21 @@ struct StampOut {
     @location(9) @interpolate(flat) layer: i32,
     // how strongly a lightness map shows, and the sharpness threshold and its soft share
     @location(11) @interpolate(flat) finish: vec3<f32>,
+    // 1: laid behind the paint the layer held before the stroke (see `laid_behind`)
+    @location(12) @interpolate(flat) behind: u32,
+}
+
+// a stamp's shape image, counted on from the stroke's, from its tip lane: below 0 for a stamp laid
+// behind, as -1 - that
+fn tip_of(t: f32) -> i32 {
+    return i32(select(t, -1.0 - t, t < 0.0));
+}
+
+// a stamp's premultiplied paint `laid` (its colour times its cover) laid behind `before`, the
+// layer's premultiplied paint before the stroke: in its colour's place that paint over its colour,
+// as far as it covers
+fn laid_behind(laid: vec4<f32>, before: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(before.rgb * laid.a + laid.rgb * (1.0 - before.a), laid.a);
 }
 
 // where a moving grain is read for a point `from_middle` (canvas pixels) from a stamp's middle,
@@ -114,8 +133,9 @@ fn vs_stamp(@builtin(vertex_index) vi: u32, inst: StampIn) -> StampOut {
     // a shape's quad keeps its reach however small the stamp; the round tip thins out by its area
     let r = max(inst.radius, select(0.25, 0.01, su.shape >= 0));
     let half = vec2<f32>(r, max(r * inst.roundness, 1e-3));
-    // one pixel to spare for anti-aliasing
-    let q = corners[vi % 6u] * (half + 1.0) / half;
+    // one pixel to spare for anti-aliasing; the round tip as far as its picture's square reaches
+    let apron = select(vec2<f32>(1.0), round_apron(half), su.shape < 0 && su.shape_sharp == 0u);
+    let q = corners[vi % 6u] * (half + apron) / half;
     let local = q * half;
     let c = cos(inst.angle);
     let s = sin(inst.angle);
@@ -132,8 +152,9 @@ fn vs_stamp(@builtin(vertex_index) vi: u32, inst: StampIn) -> StampOut {
     o.grain_press = inst.more.x;
     o.grain_bleed = inst.more.y;
     o.transfer = inst.more.z;
-    o.layer = su.shape + i32(inst.tip.x);
+    o.layer = su.shape + tip_of(inst.tip.x);
     o.finish = inst.tip.yzw;
+    o.behind = select(0u, 1u, inst.tip.x < 0.0);
     return o;
 }
 
@@ -176,13 +197,13 @@ fn lightness_from(colour: vec3<f32>, g: f32, strength: f32) -> vec3<f32> {
 // colour's own, the stronger the further from it); or between the colour and the secondary
 fn tip_colour(colour: vec3<f32>, t: vec4<f32>, strength: f32) -> vec3<f32> {
     let straight = t.rgb / max(t.a, 1e-5);
-    if (su.tip_kind == 1u) {
-        return straight;
-    }
+    var c = straight;
     if (su.tip_kind == 2u) {
-        return lightness_from(colour, straight.r, strength);
+        c = lightness_from(colour, straight.r, strength);
+    } else if (su.tip_kind != 1u) {
+        c = mix(colour, su.secondary.rgb, straight.r);
     }
-    return mix(colour, su.secondary.rgb, straight.r);
+    return c;
 }
 
 // hue (0..1), saturation and brightness of a colour, and back
@@ -190,18 +211,19 @@ fn to_hsb(c: vec3<f32>) -> vec3<f32> {
     let hi = max(c.r, max(c.g, c.b));
     let lo = min(c.r, min(c.g, c.b));
     let d = hi - lo;
-    if (d <= 1e-5) {
-        return vec3<f32>(0.0, 0.0, hi);
+    var hsb = vec3<f32>(0.0, 0.0, hi);
+    if (!(d <= 1e-5)) {
+        var h = 0.0;
+        if (hi == c.r) {
+            h = (c.g - c.b) / d;
+        } else if (hi == c.g) {
+            h = (c.b - c.r) / d + 2.0;
+        } else {
+            h = (c.r - c.g) / d + 4.0;
+        }
+        hsb = vec3<f32>(fract(h / 6.0), d / hi, hi);
     }
-    var h = 0.0;
-    if (hi == c.r) {
-        h = (c.g - c.b) / d;
-    } else if (hi == c.g) {
-        h = (c.b - c.r) / d + 2.0;
-    } else {
-        h = (c.r - c.g) / d + 4.0;
-    }
-    return vec3<f32>(fract(h / 6.0), d / hi, hi);
+    return hsb;
 }
 
 fn from_hsb(c: vec3<f32>) -> vec3<f32> {
@@ -211,13 +233,28 @@ fn from_hsb(c: vec3<f32>) -> vec3<f32> {
 
 // `c` tinted: its hue turned, its saturation and brightness each kept by so much and added to
 fn tinted(c: vec3<f32>, t: vec4<f32>, brightness_add: f32) -> vec3<f32> {
-    if (all(t == vec4<f32>(0.0, 1.0, 0.0, 1.0)) && brightness_add == 0.0) {
-        return c;
+    var out = c;
+    if (!(all(t == vec4<f32>(0.0, 1.0, 0.0, 1.0)) && brightness_add == 0.0)) {
+        let hsb = to_hsb(c);
+        let s = clamp(hsb.y * t.y + t.z, 0.0, 1.0);
+        let b = clamp(hsb.z * t.w + brightness_add, 0.0, 1.0);
+        out = from_hsb(vec3<f32>(fract(hsb.x + t.x), s, b));
     }
-    let hsb = to_hsb(c);
-    let s = clamp(hsb.y * t.y + t.z, 0.0, 1.0);
-    let b = clamp(hsb.z * t.w + brightness_add, 0.0, 1.0);
-    return from_hsb(vec3<f32>(fract(hsb.x + t.x), s, b));
+    return out;
+}
+
+// How far a shape's quad reaches from its middle along its narrower way (pixels), from its radius
+// `r` (half its width; the quad reaches QUAD_REACH past it) and how much of the quad the stamp is
+// across each way (`fill`, see `vs_stamp`): a stamp squashed by its roundness reads its shape from
+// the mip level its height needs, the level a GPU picks by the way its texels go by fastest. (Read
+// from the level its width needs, a squashed shape's thin strands broke into dashes and dots.)
+fn narrow_reach(r: f32, fill: vec2<f32>) -> f32 {
+    let wide = r + QUAD_REACH;
+    var reach = wide;
+    if (!(abs(fill.y) >= abs(fill.x))) {
+        reach = min(wide, QUAD_REACH / max(1.0 - abs(fill.y), 1e-6));
+    }
+    return reach;
 }
 
 // the shape image's texel under `uv`, unfiltered
@@ -229,7 +266,10 @@ fn shape_texel(uv: vec2<f32>, layer: i32) -> vec4<f32> {
 
 @fragment
 fn fs_stamp(i: StampOut) -> @location(0) vec4<f32> {
-    return stamp_paint(i);
+    let laid = stamp_paint(i);
+    let size = vec2<i32>(textureDimensions(stamp_before));
+    let before = textureLoad(stamp_before, clamp(vec2<i32>(i.pos.xy), vec2<i32>(0), size - 1), 0);
+    return select(laid, laid_behind(laid, before), i.behind == 1u);
 }
 
 // a stamp's premultiplied paint at a pixel
@@ -238,18 +278,16 @@ fn stamp_paint(i: StampOut) -> vec4<f32> {
     var a = 0.0;
     var colour = i.color;
     if (su.shape < 0) {
-        let d = length(i.q) * r;
-        // a one-pixel anti-aliased rim, and the brush's own falloff from hardness·r outwards
-        let rim = clamp(r - d + 0.5, 0.0, 1.0);
-        let soft = 1.0 - smoothstep(min(su.hardness, 0.999) * r, r + 0.5, d);
-        a = min(rim, soft);
+        // the brush's own falloff from hardness·r outwards, its edge as a disc picture's read
+        // through its levels (see blend.wgsl's `round_cover`)
+        a = round_cover(r, length(i.q) * r, su.hardness, su.shape_lod_cap, su.shape_sharp == 1u);
     } else {
         // the shape fills the quad it is drawn on, which shows on a stamp a few pixels across
         let uv = i.q * i.fill * 0.5 + 0.5;
-        // the mip level that matches the quad's size on the canvas
+        // the mip level that matches the quad's size on the canvas, along its narrower way
         // (a brush file's own image is bigger than the brush images, by as many levels)
         let side = f32(textureDimensions(shapes).x);
-        let lod = clamp(log2(0.5 * side / (r + QUAD_REACH)), 0.0, su.shape_lod_cap + log2(side / 256.0));
+        let lod = clamp(log2(0.5 * side / narrow_reach(r, i.fill)), 0.0, su.shape_lod_cap + log2(side / 256.0));
         let inside = all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
         var t = textureSampleLevel(shapes, shape_smp, uv, i.layer, lod);
         if (su.shape_sharp == 1u) {

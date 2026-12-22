@@ -60,6 +60,7 @@ struct SourceEditor: View {
     @State private var photo: PhotosPickerItem?
     @State private var choosingFile = false
     @State private var library = false
+    @State private var picked: Int?
     @State private var repeating = false
     @State private var settings = Repeating()
     @Environment(\.displayScale) private var displayScale
@@ -71,13 +72,13 @@ struct SourceEditor: View {
     private var title: String {
         switch kind {
         case .shape:
-            "Shape Editor"
+            tr("Shape Editor")
         case .grain:
-            "Grain Editor"
+            tr("Grain Editor")
         case .metallic:
-            "Metallic Editor"
+            tr("Metallic Editor")
         case .roughness:
-            "Roughness Editor"
+            tr("Roughness Editor")
         }
     }
 
@@ -164,7 +165,7 @@ struct SourceEditor: View {
     private var buttons: some View {
         HStack(spacing: 13) {
             HStack(spacing: 0) {
-                capsule("Import", width: 71) {
+                capsule(tr("Import"), width: 71) {
                     withAnimation(Motion.menuOpen) { importing = true }
                 }
                 .background(GeometryReader { g in
@@ -173,9 +174,9 @@ struct SourceEditor: View {
                         .onChange(of: g.frame(in: .named(editorSpace))) { _, frame in importButton = frame }
                 })
                 if grain {
-                    capsule("Auto repeat", width: 107, on: repeating) { repeating.toggle() }
+                    capsule(tr("Auto repeat"), width: 107, on: repeating) { repeating.toggle() }
                 }
-                capsule("Cancel", width: 73) { studio.sourceEditing = nil }
+                capsule(tr("Cancel"), width: 73) { studio.sourceEditing = nil }
             }
             .frame(height: 43)
             .background(Capsule().fill(capsuleFill))
@@ -254,13 +255,11 @@ struct SourceEditor: View {
             if library {
                 SourceLibrary(
                     grain: grain,
-                    onPick: { source, index in
-                        image = source.pixels
-                        shipped = SourceImages.shipped(grain: grain, index: index)
-                        revision += 1
+                    onPick: { picked = $0 },
+                    onCancel: {
+                        picked = nil
                         library = false
-                    },
-                    onCancel: { library = false }
+                    }
                 )
             }
         }
@@ -283,6 +282,21 @@ struct SourceEditor: View {
         .task(id: Showing(revision: revision, repeating: repeating, settings: settings)) {
             await redraw()
         }
+        .task(id: picked) {
+            guard let index = picked else { return }
+            let tab = grain
+            let pixels = await Task.detached(priority: .userInitiated) {
+                studioLibraryImage(grain: tab, index: UInt32(index), fullSize: true)
+            }.value
+            guard !Task.isCancelled else { return }
+            if !pixels.isEmpty {
+                image = pixels
+                shipped = index
+                revision += 1
+                library = false
+            }
+            picked = nil
+        }
         .photosPicker(isPresented: $picking, selection: $photo, matching: .images)
         .onChange(of: photo) { _, item in
             guard let item else { return }
@@ -292,9 +306,10 @@ struct SourceEditor: View {
                 take(studio.source(fromPicture: data))
             }
         }
-        .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.image]) { result in
-            if case let .success(url) = result {
+        .filePicker(isPresented: $choosingFile, types: [.image]) { urls in
+            if let url = urls.first {
                 take(studio.source(fromPicture: url.readPicked()))
+                url.dropPickedCopy()
             }
         }
     }
@@ -341,22 +356,22 @@ private struct ImportMenu: View {
     var body: some View {
         Popover(width: 320, arrowX: 160, fill: Pc.lightPanel, corner: 24, side: .top) {
             VStack(alignment: .leading, spacing: 0) {
-                Text(verbatim: "Image source options")
+                Text(verbatim: tr("Image source options"))
                     .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(Pc.lightText)
                     .padding(.leading, 12)
                     .padding(.top, 16)
                     .padding(.bottom, 12)
                 VStack(spacing: 0) {
-                    SourceMenuRow(icon: PcIcons.sourcePhotoFill, label: "Import a photo", iconSize: 30) { onPick(0) }
+                    SourceMenuRow(icon: PcIcons.sourcePhotoFill, label: tr("Import a photo"), iconSize: 30) { onPick(0) }
                     Pc.lightSeparator.frame(height: 1).padding(.leading, 52)
-                    SourceMenuRow(icon: PcIcons.folderFill, label: "Import a file", iconSize: 30) { onPick(1) }
+                    SourceMenuRow(icon: PcIcons.folderFill, label: tr("Import a file"), iconSize: 30) { onPick(1) }
                     Pc.lightSeparator.frame(height: 1).padding(.leading, 52)
-                    SourceMenuRow(icon: PcIcons.sourceBooksFill, label: "Source Library", iconSize: 30) { onPick(2) }
+                    SourceMenuRow(icon: PcIcons.sourceBooksFill, label: tr("Source Library"), iconSize: 30) { onPick(2) }
                 }
                 .background(RoundedRectangle(cornerRadius: 14, style: .circular).fill(Pc.lightRow))
                 Color.clear.frame(height: 20)
-                SourceMenuRow(icon: PcIcons.textPaste, label: "Paste", iconSize: 40) { onPick(3) }
+                SourceMenuRow(icon: PcIcons.textPaste, label: tr("Paste"), iconSize: 40) { onPick(3) }
                     .background(RoundedRectangle(cornerRadius: 14, style: .circular).fill(Pc.lightRow))
             }
             .padding(.horizontal, 8)
@@ -404,26 +419,26 @@ private struct RepeatPanel: View {
     }
 
     private var overlapReading: String {
-        settings.overlap >= 1 ? "Maximal" : settings.overlap <= 0 ? "None" : "\(wholeNumber(settings.overlap * 100))%"
+        settings.overlap >= 1 ? tr("Maximal") : settings.overlap <= 0 ? tr("None") : "\(wholeNumber(settings.overlap * 100))%"
     }
 
     private var hardnessReading: String {
-        settings.hardness <= 0 ? "Soft" : settings.hardness >= 1 ? "Hard" : "\(wholeNumber(settings.hardness * 100))%"
+        settings.hardness <= 0 ? tr("Soft") : settings.hardness >= 1 ? tr("Hard") : "\(wholeNumber(settings.hardness * 100))%"
     }
 
     var body: some View {
         VStack(spacing: 16) {
             HStack(spacing: 16) {
-                RepeatSlider(label: "Grain scale", reading: scaleReading, at: $settings.scale)
-                RepeatSlider(label: "Rotate", reading: "\(wholeNumber(settings.rotate * 360))°", at: $settings.rotate)
+                RepeatSlider(label: tr("Grain scale"), reading: scaleReading, at: $settings.scale)
+                RepeatSlider(label: tr("Rotate"), reading: "\(wholeNumber(settings.rotate * 360))°", at: $settings.rotate)
             }
             HStack(spacing: 16) {
-                RepeatSlider(label: "Border overlap", reading: overlapReading, at: $settings.overlap)
-                RepeatSlider(label: "Mask hardness", reading: hardnessReading, at: $settings.hardness)
+                RepeatSlider(label: tr("Border overlap"), reading: overlapReading, at: $settings.overlap)
+                RepeatSlider(label: tr("Mask hardness"), reading: hardnessReading, at: $settings.hardness)
             }
             HStack(spacing: 16) {
-                RepeatSwitch(label: "Mirror overlap", on: $settings.mirror)
-                RepeatSwitch(label: "Pyramid blending", on: $settings.pyramid)
+                RepeatSwitch(label: tr("Mirror overlap"), on: $settings.mirror)
+                RepeatSwitch(label: tr("Pyramid blending"), on: $settings.pyramid)
             }
         }
         .padding(16)
@@ -500,24 +515,27 @@ private struct RepeatSwitch: View {
 /// taken.
 private struct SourceLibrary: View {
     let grain: Bool
-    let onPick: (LibrarySource, Int) -> Void
+    let onPick: (Int) -> Void
     let onCancel: () -> Void
 
     @State private var showGrains = false
     @State private var query = ""
-    @State private var items: [LibrarySource] = []
+    @State private var previews: [Bool: [Int: UIImage]] = [:]
+    private static let shapes = studioSourceLibrary(grain: false)
+    private static let grains = studioSourceLibrary(grain: true)
 
-    private var found: [(index: Int, source: LibrarySource)] {
+    private var found: [(index: Int, name: String)] {
         let wanted = query.trimmingCharacters(in: .whitespaces)
+        let items = showGrains ? Self.grains : Self.shapes
         return items.enumerated()
-            .filter { wanted.isEmpty || $0.element.name.localizedCaseInsensitiveContains(wanted) }
-            .map { (index: $0.offset, source: $0.element) }
+            .filter { wanted.isEmpty || $0.element.localizedCaseInsensitiveContains(wanted) }
+            .map { (index: $0.offset, name: $0.element) }
     }
 
     private var tabs: some View {
         HStack(spacing: 0) {
             ForEach([false, true], id: \.self) { isGrain in
-                Text(verbatim: isGrain ? "Grain Source" : "Shape Source")
+                Text(verbatim: isGrain ? tr("Grain Source") : tr("Shape Source"))
                     .font(.system(size: 17))
                     .foregroundStyle(showGrains == isGrain ? Pc.menuInk : libraryDim)
                     .lineLimit(1)
@@ -552,7 +570,7 @@ private struct SourceLibrary: View {
             .padding(.leading, 11)
             ZStack(alignment: .leading) {
                 if query.isEmpty {
-                    Text(verbatim: "Search Library")
+                    Text(verbatim: tr("Search Library"))
                         .font(.system(size: 17))
                         .foregroundStyle(libraryHint)
                         .lineLimit(1)
@@ -571,12 +589,13 @@ private struct SourceLibrary: View {
         .overlay(shape.strokeBorder(librarySearchEdge, lineWidth: 1))
     }
 
-    private func cell(_ index: Int, _ source: LibrarySource) -> some View {
+    private func cell(_ index: Int, _ name: String) -> some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .circular)
+        let tab = showGrains
         return VStack(alignment: .leading, spacing: 0) {
             ZStack {
                 Color.black
-                if let image = source.image {
+                if let image = previews[tab]?[index] {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFill()
@@ -585,7 +604,7 @@ private struct SourceLibrary: View {
             .frame(width: 147, height: 146)
             .clipShape(shape)
             .overlay(shape.strokeBorder(libraryEdge, lineWidth: 1))
-            Text(verbatim: source.name)
+            Text(verbatim: name)
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(libraryTitle)
                 .lineLimit(1)
@@ -598,7 +617,17 @@ private struct SourceLibrary: View {
         .onTapGesture {
             // each kind takes its own: a grain picked in the shape editor is not taken
             if showGrains == grain {
-                onPick(source, index)
+                onPick(index)
+            }
+        }
+        .task(id: tab) {
+            guard previews[tab]?[index] == nil else { return }
+            let image = await Task.detached(priority: .userInitiated) {
+                let pixels = studioLibraryImage(grain: tab, index: UInt32(index), fullSize: false)
+                return SourceImages.image(pixels, shape: false)
+            }.value
+            if !Task.isCancelled, let image {
+                previews[tab, default: [:]][index] = image
             }
         }
     }
@@ -610,12 +639,12 @@ private struct SourceLibrary: View {
                 .contentShape(Rectangle())
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 0) {
-                    Text(verbatim: "Source Library")
+                    Text(verbatim: tr("Source Library"))
                         .font(.system(size: 32, weight: .bold))
                         .foregroundStyle(libraryTitle)
                         .lineLimit(1)
                     Spacer(minLength: 0)
-                    Text(verbatim: "Cancel")
+                    Text(verbatim: tr("Cancel"))
                         .font(.system(size: 17))
                         .foregroundStyle(libraryDim)
                         .lineLimit(1)
@@ -629,7 +658,7 @@ private struct SourceLibrary: View {
                 ScrollView {
                     LazyVGrid(columns: Array(repeating: GridItem(.fixed(147), spacing: 53), count: 3), spacing: 18) {
                         ForEach(found, id: \.index) { item in
-                            cell(item.index, item.source)
+                            cell(item.index, item.name)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -645,11 +674,5 @@ private struct SourceLibrary: View {
         }
         .ignoresSafeArea(.keyboard)
         .onAppear { showGrains = grain }
-        .task(id: showGrains) {
-            let wanted = showGrains
-            items = await Task.detached(priority: .userInitiated) {
-                SourceImages.library(grain: wanted)
-            }.value
-        }
     }
 }

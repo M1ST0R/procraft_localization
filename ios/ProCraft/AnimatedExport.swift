@@ -26,10 +26,10 @@ enum AnimatedFormat {
 
     var title: String {
         switch self {
-        case .gif: "Animated GIF"
-        case .png: "Animated PNG"
-        case .mp4: "Animated MP4"
-        case .hevc: "Animated HEVC"
+        case .gif: tr("Animated GIF")
+        case .png: tr("Animated PNG")
+        case .mp4: tr("Animated MP4")
+        case .hevc: tr("Animated HEVC")
         }
     }
 
@@ -61,15 +61,15 @@ struct AnimatedChoices: Equatable {
 }
 
 extension CanvasModel {
-    /// The animation as `format` in the exports folder, `choices.fps` frames a second: Web Ready fits
-    /// 480 pixels, else the canvas's size. `meter` hears how far a video has come; it stops when
-    /// `cancelled` says so. Slow: off the main thread.
+    /// The animation as `format` in the exports folder (or `dir`), `choices.fps` frames a second: Web
+    /// Ready fits 480 pixels, else the canvas's size. `meter` hears how far a video has come; it stops
+    /// when `cancelled` says so. Slow: off the main thread.
     static func exportAnimation(
         _ session: CanvasSession, _ format: AnimatedFormat, _ choices: AnimatedChoices,
-        meter: ExportMeter? = nil, cancelled: @escaping () -> Bool = { false }
+        meter: ExportMeter? = nil, in dir: URL = Sharing.exportsDir, cancelled: @escaping () -> Bool = { false }
     ) -> URL? {
         let base = exportFileName(name: session.name(), package: false)
-        let url = Sharing.exportsDir.appendingPathComponent(base + "." + format.fileExtension)
+        let url = dir.appendingPathComponent(base + "." + format.fileExtension)
         let side = UInt32(choices.webReady ? webReadySide : 0)
         do {
             switch format {
@@ -107,8 +107,17 @@ extension CanvasModel {
             }
             return url
         } catch {
+            AppLog.warn("ProCraft", "exporting an animation (\(format)): \(error)")
             return nil
         }
+    }
+
+    /// Where the export screen makes the file it only measures: apart from the one Done shares, which
+    /// a measure begun after Done wrote over (or took away) as it was being shared.
+    static var measuredExports: URL {
+        let dir = Sharing.exportsDir.appendingPathComponent("measured")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
     }
 
     /// Share's animated export opens over everything, the panel fading away.
@@ -124,22 +133,27 @@ extension CanvasModel {
 
     /// The animation made and shared, with the export card showing how far it has come.
     func shareAnimation(_ format: AnimatedFormat, _ choices: AnimatedChoices, done: @escaping () -> Void) {
-        guard exportShown == nil else { return }
+        guard exportMayBegin() else { return }
         let session = session
         session.resetExportProgress()
         exportCancelled = false
+        exportBusy = true
         exportShown = ProgressShown(progress: 0)
+        let began = Date()
         let meter = ExportMeter()
         let poll = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            self?.exportShown = ProgressShown(progress: format.video ? meter.share : session.exportProgress())
+            guard let self, !self.exportCancelled else { return }
+            self.exportShown = ProgressShown(progress: format.video ? meter.share : session.exportProgress())
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let url = Self.exportAnimation(session, format, choices, meter: meter) { self?.exportCancelled == true }
             DispatchQueue.main.async {
                 poll.invalidate()
                 guard let self else { return }
+                self.exportBusy = false
                 if self.exportCancelled {
                     self.exportShown = nil
+                    self.cancelledExportEnded(url.map { [$0] } ?? [], since: began)
                 } else if let url {
                     self.exportShown = ProgressShown(progress: 1, done: true)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
@@ -149,7 +163,7 @@ extension CanvasModel {
                     }
                 } else {
                     self.exportShown = nil
-                    self.showNotice("The animation could not be exported.", warning: true)
+                    self.showNotice(tr("The animation could not be exported."), warning: true)
                 }
             }
         }
@@ -179,7 +193,7 @@ struct AnimatedExport: View {
 
     private var title: String {
         let name = model.session.name().trimmingCharacters(in: .whitespaces)
-        return name.isEmpty ? "Untitled Artwork" : name
+        return name.isEmpty ? tr("Untitled Artwork") : name
     }
 
     private func close() {
@@ -202,11 +216,11 @@ struct AnimatedExport: View {
                 choices.fps = exportFpsAt(fraction: at)
             }
             if format == .gif {
-                SettingLine(label: "Dithering", on: choices.dither) { choices.dither.toggle() }
-                SettingLine(label: "Per frame color palette", on: choices.perFramePalette) { choices.perFramePalette.toggle() }
+                SettingLine(label: tr("Dithering"), on: choices.dither) { choices.dither.toggle() }
+                SettingLine(label: tr("Per frame color palette"), on: choices.perFramePalette) { choices.perFramePalette.toggle() }
             }
             if format.canBeTransparent {
-                SettingLine(label: "Transparent background", on: choices.transparent) { choices.transparent.toggle() }
+                SettingLine(label: tr("Transparent background"), on: choices.transparent) { choices.transparent.toggle() }
             }
             Spacer(minLength: 0)
         }
@@ -222,9 +236,9 @@ struct AnimatedExport: View {
     /// Max Resolution or Web Ready, side by side in a grey track, the chosen one blue.
     private var segments: some View {
         HStack(spacing: 12) {
-            ForEach(["Max Resolution", "Web Ready"].indices, id: \.self) { i in
+            ForEach([tr("Max Resolution"), tr("Web Ready")].indices, id: \.self) { i in
                 let on = choices.webReady == (i == 1)
-                Text(verbatim: i == 0 ? "Max Resolution" : "Web Ready")
+                Text(verbatim: i == 0 ? tr("Max Resolution") : tr("Web Ready"))
                     .font(.system(size: 15))
                     .foregroundStyle(on ? Color.white : rowInk)
                     .lineLimit(1)
@@ -242,7 +256,7 @@ struct AnimatedExport: View {
 
     private var buttons: some View {
         HStack(spacing: 13) {
-            Text(verbatim: "Cancel")
+            Text(verbatim: tr("Cancel"))
                 .font(.system(size: 17))
                 .foregroundStyle(Color(argb: 0xFFA5_A5A5))
                 .padding(.horizontal, 13)
@@ -308,7 +322,7 @@ struct AnimatedExport: View {
                         PcIconView(PcIcons.chevronLeft, size: 28, color: titleInk)
                             .frame(width: 60)
                         // on two lines, as there
-                        Text(verbatim: "Export\nSettings")
+                        Text(verbatim: tr("Export\nSettings"))
                             .font(.system(size: 24, weight: .bold))
                             .foregroundStyle(titleInk)
                     }
@@ -352,9 +366,15 @@ struct AnimatedExport: View {
             bytes = nil
             let session = model.session
             let asked = choices
-            let made = await Task.detached(priority: .utility) { CanvasModel.exportAnimation(session, format, asked) }.value
+            let made = await Task.detached(priority: .utility) {
+                CanvasModel.exportAnimation(session, format, asked, in: CanvasModel.measuredExports)
+            }.value
             if !Task.isCancelled, let made {
                 bytes = (try? made.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? nil
+            }
+            // only measured: it goes
+            if let made {
+                try? FileManager.default.removeItem(at: made)
             }
         }
     }
@@ -395,7 +415,7 @@ private struct FpsSlider: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             HStack(spacing: 0) {
-                Text(verbatim: "Frames per second")
+                Text(verbatim: tr("Frames per second"))
                 Spacer(minLength: 0)
                 Text(verbatim: value)
             }
@@ -458,7 +478,7 @@ struct ModelAnimatedExport: View {
 
     private var title: String {
         let name = model.session.name().trimmingCharacters(in: .whitespaces)
-        return name.isEmpty ? "Untitled Artwork" : name
+        return name.isEmpty ? tr("Untitled Artwork") : name
     }
 
     private func close() {
@@ -488,26 +508,26 @@ struct ModelAnimatedExport: View {
                 .padding(.leading, 24)
                 .padding(.top, 19)
                 .padding(.bottom, 11.5)
-            ExportSegments(labels: ["720p", "1080p", "4K", "Square"], chosen: scene.turntableSize) { scene.turntableSize = $0 }
+            ExportSegments(labels: ["720p", "1080p", "4K", tr("Square")], chosen: scene.turntableSize) { scene.turntableSize = $0 }
             VStack(spacing: 0) {
-                ChoiceLine(label: "Animated rotate", chosen: !t.swing) { scene.turntable = turntable(swing: false) }
-                ChoiceLine(label: "Animated swing", chosen: t.swing) { scene.turntable = turntable(swing: true) }
+                ChoiceLine(label: tr("Animated rotate"), chosen: !t.swing) { scene.turntable = turntable(swing: false) }
+                ChoiceLine(label: tr("Animated swing"), chosen: t.swing) { scene.turntable = turntable(swing: true) }
             }
             .background(choiceFill)
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .circular))
             .padding(.horizontal, 16)
             .padding(.top, 14.5)
-            TurntableSlider(label: "Animation duration", value: seconds, share: (t.seconds - 0.5) / 4.5) {
+            TurntableSlider(label: tr("Animation duration"), value: seconds, share: (t.seconds - 0.5) / 4.5) {
                 scene.turntable = turntable(seconds: 0.5 + $0 * 4.5)
             }
             .padding(.top, 26)
-            TurntableSlider(label: "Zoom distance", value: "\(Int((t.zoom * 100).rounded()))%", share: t.zoom) {
+            TurntableSlider(label: tr("Zoom distance"), value: "\(Int((t.zoom * 100).rounded()))%", share: t.zoom) {
                 scene.turntable = turntable(zoom: $0)
             }
-            TurntableSlider(label: "Ease", value: "\(Int((t.ease * 100).rounded()))%", share: t.ease) {
+            TurntableSlider(label: tr("Ease"), value: "\(Int((t.ease * 100).rounded()))%", share: t.ease) {
                 scene.turntable = turntable(ease: $0)
             }
-            SettingLine(label: "Show environment", on: t.environment) {
+            SettingLine(label: tr("Show environment"), on: t.environment) {
                 scene.turntable = turntable(environment: !t.environment)
             }
             .padding(.top, 10)
@@ -524,7 +544,7 @@ struct ModelAnimatedExport: View {
 
     private var buttons: some View {
         HStack(spacing: 13) {
-            Text(verbatim: "Cancel")
+            Text(verbatim: tr("Cancel"))
                 .font(.system(size: 17))
                 .foregroundStyle(Color(argb: 0xFFA5_A5A5))
                 .padding(.horizontal, 13)
@@ -584,7 +604,7 @@ struct ModelAnimatedExport: View {
                         PcIconView(PcIcons.chevronLeft, size: 28, color: titleInk)
                             .frame(width: 60)
                         // on two lines, as there
-                        Text(verbatim: "Export\nSettings")
+                        Text(verbatim: tr("Export\nSettings"))
                             .font(.system(size: 24, weight: .bold))
                             .foregroundStyle(titleInk)
                     }

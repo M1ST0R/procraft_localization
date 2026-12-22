@@ -11,8 +11,12 @@ pub(crate) fn sample(x: f32, y: f32, t: f64) -> PenSample {
 
 /// A session on a headless GPU with a `window` × `window` "screen", or `None` without a GPU.
 pub(crate) fn session(canvas: u32, window: u32) -> Option<std::sync::Arc<CanvasSession>> {
+    Some(session_on(headless_gpu()?, canvas, window))
+}
+
+fn headless_gpu() -> Option<Gpu> {
     match Gpu::headless() {
-        Ok(gpu) => Some(session_on(gpu, canvas, window)),
+        Ok(gpu) => Some(gpu),
         Err(e) => {
             eprintln!("skipped: {e}");
             None
@@ -457,7 +461,7 @@ fn quickshape_edit_cost() {
                 let mut st = s.shared.lock();
                 // the stroke laid along the shape, then the frame recorded
                 let t = Instant::now();
-                st.draw_moved_shape();
+                st.draw_shape_now();
                 alone_lay.push(t.elapsed());
                 let t = Instant::now();
                 st.draw_frame(&view, format, (width, height), procraft_engine::profile::Profile::Srgb, Instant::now());
@@ -1922,6 +1926,171 @@ fn continue_filling_s_touches_never_wait_on_their_fill() {
     assert!(!red(&s, 500, 1000));
 }
 
+/// What a pinch costs on an empty `width` × `height` canvas fitted to a 1600 square window, with
+/// Continue filling off, on as it was (the first finger's fill handed to the app's fill thread as
+/// it landed, a whole layer's, and taken back by the second finger), and on now: each step (both
+/// fingers moved, out to twice as far apart and back, and the frame they make drawn through the
+/// view and done on the GPU), in milliseconds; and the fill commands the touches handed over.
+/// None without a GPU.
+fn pinch_cost(width: u32, height: u32) -> Option<[(Vec<f64>, usize); 3]> {
+    use crate::TouchCommand;
+    use crate::touch::Fill;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let gpu = match Gpu::headless() {
+        Ok(gpu) => gpu,
+        Err(e) => {
+            eprintln!("skipped: {e}");
+            return None;
+        }
+    };
+    let s = CanvasSession::new(width, height);
+    let fitted = View::fit((width, height), (1600, 1600));
+    {
+        let mut st = s.shared.lock();
+        st.window_size = (1600, 1600);
+        st.view = Some(fitted);
+        st.gpu = Some(gpu.clone());
+        st.ensure_canvas();
+    }
+    // the app's fill thread, pouring what the touches hand it, in order; told None, it says when
+    // all before is done
+    let (to_fill, asked) = mpsc::channel::<Option<TouchCommand>>();
+    let (idle, idled) = mpsc::channel::<()>();
+    let filler = std::thread::spawn({
+        let s = std::sync::Arc::clone(&s);
+        move || {
+            for c in asked {
+                match c {
+                    Some(TouchCommand::PourAt { x, y, fill }) => {
+                        _ = s.pour_begin(x, y, fill.r, fill.g, fill.b, fill.threshold)
+                    }
+                    Some(TouchCommand::FillThreshold { threshold }) => s.pour_threshold(threshold),
+                    Some(TouchCommand::PourEnd { keep }) => s.pour_end(keep, None),
+                    Some(_) => {}
+                    None => {
+                        let _ = idle.send(());
+                    }
+                }
+            }
+        }
+    });
+    let view = window_view(&s, 1600);
+    let fill = Fill { r: 0.9, g: 0.1, b: 0.1, threshold: 0.3 };
+    let frame = || {
+        s.draw(
+            &view,
+            procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
+            (1600, 1600),
+            procraft_engine::profile::Profile::Srgb,
+            Instant::now(),
+        );
+        let (done, drawn) = mpsc::channel();
+        gpu.queue.on_submitted_work_done(move || {
+            let _ = done.send(());
+        });
+        while drawn.try_recv().is_err() {
+            let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::Poll);
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    };
+    let runs = [0usize, 1, 2].map(|mode| {
+        s.shared.lock().view = Some(fitted);
+        s.set_touch_filling((mode > 0).then_some(fill));
+        frame();
+        let mut handed = 0;
+        let mut hand = |out: Vec<TouchCommand>| {
+            for c in out {
+                if matches!(
+                    c,
+                    TouchCommand::PourAt { .. } | TouchCommand::FillThreshold { .. } | TouchCommand::PourEnd { .. }
+                ) {
+                    handed += 1;
+                    let _ = to_fill.send(Some(c));
+                }
+            }
+        };
+        let t0 = 10_000.0 * (mode + 1) as f64;
+        let (a, b) = ((700.0f32, 800.0f32), (900.0f32, 800.0f32));
+        hand(s.touch_down(1, PointerKind::Finger, vec![sample(a.0, a.1, t0)]));
+        // as it was: the first finger's fill, handed over as it landed
+        if mode == 1 {
+            let _ = to_fill.send(Some(TouchCommand::PourAt { x: a.0, y: a.1, fill }));
+        }
+        hand(s.touch_down(2, PointerKind::Finger, vec![sample(b.0, b.1, t0 + 30.0)]));
+        // and taken back by the second
+        if mode == 1 {
+            let _ = to_fill.send(Some(TouchCommand::PourEnd { keep: false }));
+        }
+        let mut steps = Vec::new();
+        for k in 1..=40 {
+            let spread = if k <= 20 { k } else { 40 - k } as f32 * 10.0;
+            let ms = t0 + 30.0 + 16.0 * f64::from(k);
+            let t = Instant::now();
+            hand(s.touch_move(1, vec![sample(a.0 - spread, a.1, ms)]));
+            hand(s.touch_move(2, vec![sample(b.0 + spread, b.1, ms)]));
+            frame();
+            steps.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        hand(s.touch_up(2, vec![sample(b.0, b.1, t0 + 700.0)]));
+        hand(s.touch_up(1, vec![sample(a.0, a.1, t0 + 710.0)]));
+        let _ = to_fill.send(None);
+        let _ = idled.recv();
+        (steps, handed)
+    });
+    drop(to_fill);
+    assert!(filler.join().is_ok());
+    assert_eq!(gpu.errors(), 0);
+    Some(runs)
+}
+
+/// The pinch's steps' mean and worst (milliseconds).
+fn mean_and_worst(steps: &[f64]) -> (f64, f64) {
+    (steps.iter().sum::<f64>() / steps.len().max(1) as f64, steps.iter().copied().fold(0.0, f64::max))
+}
+
+/// Prints [`pinch_cost`]'s runs on a `width` × `height` canvas; their means and worsts.
+fn print_pinch_cost(width: u32, height: u32) -> Option<[(f64, f64, usize); 3]> {
+    let runs = pinch_cost(width, height)?;
+    println!("a pinch on an empty {width} x {height} canvas, 40 steps (two moves and their frame):");
+    let mut out = [(0.0, 0.0, 0); 3];
+    for ((what, (steps, handed)), to) in
+        ["Continue filling off", "on, as it was", "on, now"].iter().zip(&runs).zip(&mut out)
+    {
+        let (mean, worst) = mean_and_worst(steps);
+        println!("  {what}: {mean:.2} ms a step on average, {worst:.1} ms at most ({handed} fill commands)");
+        *to = (mean, worst, *handed);
+    }
+    Some(out)
+}
+
+/// #411: with Continue filling on, zooming in and out lagged: each pinch's first finger filled the
+/// whole layer on the app's fill thread as it landed (on a large canvas the layer read back and
+/// flooded, with the canvas held) and the second finger took it back, so the pinch's first steps
+/// waited. A touch now fills once it is one finger's, so a pinch hands over no fill and costs what
+/// it costs with Continue filling off. Here on a 2048 square canvas. Printed: each run's steps.
+/// Bound: on now, no fill handed over, the steps within 1.5x (+2 ms on average, +8 ms at worst)
+/// of off.
+#[test]
+fn a_pinch_with_continue_filling_on_costs_what_it_does_with_it_off() {
+    let Some([off, was, now]) = print_pinch_cost(2048, 2048) else { return };
+    assert_eq!(off.2, 0);
+    assert_eq!(was.2, 0, "the touches themselves hand over nothing; as it was is the test's");
+    assert_eq!(now.2, 0, "a pinch hands over no fill");
+    assert!(now.0 <= off.0 * 1.5 + 2.0, "{:.2} ms against {:.2} ms off", now.0, off.0);
+    assert!(now.1 <= off.1 * 1.5 + 8.0, "{:.1} ms against {:.1} ms off", now.1, off.1);
+}
+
+/// The same at the sizes #411 named: a 4096 square canvas and A3 at 300 dpi (3508 × 4961). Run
+/// with `--ignored --nocapture` (release for real numbers).
+#[test]
+#[ignore]
+fn pinch_with_continue_filling_cost() {
+    for (w, h) in [(4096, 4096), (3508, 4961)] {
+        let _ = print_pinch_cost(w, h);
+    }
+}
+
 /// What ColorDrop costs on a large canvas (`POUR_COST_SIDE`, 4096 square): a colour dropped into a
 /// small ring, its threshold slid, and let go, each timed as the app waits for it; then the same
 /// into the whole empty layer. Run on a device with `--ignored --nocapture`.
@@ -2353,6 +2522,126 @@ fn undo_with_an_adjustment_open_takes_back_its_changes_then_steps_and_it_stays_o
     assert_eq!(open(&s), Some(Adjustment::GradientMap));
     assert!(s.adjustment_end(false));
     assert_ne!(pixel(&s, 32, 32), red);
+}
+
+/// Undo with a filter open takes back its last step (a slider's drag, a curve's point put down
+/// and dragged, a drag across the canvas), not all it did, and it stays open; redo makes the step
+/// again; past its first step it is as it opened, the layer exactly as it was; then the step
+/// before it on the canvas. A change after an undo leaves nothing to redo, and Apply keeps it all
+/// as one step.
+#[test]
+fn undo_in_a_filter_takes_back_its_last_step_and_redo_makes_it_again() {
+    use crate::Adjustment;
+    use crate::adjusting::STEP_GAP;
+    let Some(s) = session(64, 64) else { return };
+    let open = |s: &CanvasSession| s.adjustment_shown().adjustment;
+    let hsb = |s: &CanvasSession| s.adjustment_shown().hsb;
+    let hsb_name = Some("Hue, Saturation, Brightness");
+    s.set_color(1.0, 0.0, 0.0);
+    s.set_brush_size(1.0);
+    s.stroke_begin(PointerKind::Finger, vec![sample(5.0, 32.0, 0.0)]);
+    s.stroke_add((1..12).map(|i| sample(5.0 + i as f32 * 5.0, 32.0, i as f64 * 8.0)).collect());
+    s.stroke_end(vec![]);
+    let red = pixel(&s, 32, 32);
+    assert!(s.adjustment_start(Adjustment::Hsb));
+    // the hue dragged, then the saturation dragged (three values on the way, one step)
+    s.adjustment_hsb(0.7, 0.5, 0.5);
+    s.adjustment_hsb(0.8, 0.5, 0.5);
+    let hue = pixel(&s, 32, 32);
+    for v in [0.6, 0.7, 0.9] {
+        s.adjustment_hsb(0.8, v, 0.5);
+    }
+    let both = pixel(&s, 32, 32);
+    assert_ne!(hue, red);
+    assert_ne!(both, hue);
+    assert_eq!(s.undo().as_deref(), hsb_name);
+    assert_eq!(open(&s), Some(Adjustment::Hsb));
+    assert_eq!(hsb(&s), [0.8, 0.5, 0.5]);
+    assert_eq!(pixel(&s, 32, 32), hue);
+    assert!(s.info().can_redo);
+    assert_eq!(s.redo().as_deref(), hsb_name);
+    assert_eq!(hsb(&s), [0.8, 0.9, 0.5]);
+    assert_eq!(pixel(&s, 32, 32), both);
+    // back past its first step: as it opened, still open, and the steps there to redo
+    assert_eq!(s.undo().as_deref(), hsb_name);
+    assert_eq!(s.undo().as_deref(), hsb_name);
+    assert_eq!((open(&s), hsb(&s)), (Some(Adjustment::Hsb), vec![0.5; 3]));
+    assert_eq!(pixel(&s, 32, 32), red);
+    assert!(!s.adjustment_shown().changed);
+    assert_eq!(s.redo().as_deref(), hsb_name);
+    assert_eq!(pixel(&s, 32, 32), hue);
+    // a change after an undo: nothing to redo
+    assert_eq!(s.undo().as_deref(), hsb_name);
+    s.adjustment_hsb(0.5, 0.5, 0.3);
+    assert!(!s.info().can_redo);
+    assert_eq!(s.redo(), None);
+    assert_eq!(hsb(&s), [0.5, 0.5, 0.3]);
+    // the same slider dragged again (a while later) is a step of its own
+    std::thread::sleep(STEP_GAP + std::time::Duration::from_millis(100));
+    s.adjustment_hsb(0.5, 0.5, 0.2);
+    assert_eq!(s.undo().as_deref(), hsb_name);
+    assert_eq!(hsb(&s), [0.5, 0.5, 0.3]);
+    // the panel's Undo goes a step at a time too
+    s.adjustment_undo();
+    assert_eq!((open(&s), hsb(&s)), (Some(Adjustment::Hsb), vec![0.5; 3]));
+    assert_eq!(pixel(&s, 32, 32), red);
+    // nothing changed now: the stroke goes, and HSB opens again on what is left
+    assert!(s.undo().is_some());
+    assert_eq!(open(&s), Some(Adjustment::Hsb));
+    assert_ne!(pixel(&s, 32, 32), red);
+    assert!(s.redo().is_some());
+    assert_eq!(pixel(&s, 32, 32), red);
+    assert!(s.adjustment_end(false));
+
+    // curves: a point put down and dragged is one step, another point another
+    assert!(s.adjustment_start(Adjustment::Curves));
+    let first = s.adjustment_curve_add(0.5, 0.5);
+    s.adjustment_curve_move(first, 0.5, 0.7);
+    s.adjustment_curve_move(first, 0.5, 0.8);
+    let one = pixel(&s, 32, 32);
+    s.adjustment_curve_add(0.2, 0.05);
+    let curve = |s: &CanvasSession| s.adjustment_shown().curves[0].clone();
+    assert_eq!(curve(&s).len(), 8);
+    assert_eq!(s.undo().as_deref(), Some("Curves"));
+    assert_eq!(curve(&s), [0.0, 0.0, 0.5, 0.8, 1.0, 1.0]);
+    assert_eq!(pixel(&s, 32, 32), one);
+    assert_eq!(s.undo().as_deref(), Some("Curves"));
+    assert_eq!(curve(&s), [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(pixel(&s, 32, 32), red);
+    assert_eq!(s.redo().as_deref(), Some("Curves"));
+    assert_eq!(pixel(&s, 32, 32), one);
+    assert!(s.adjustment_end(false));
+
+    // a motion blur: each drag a step; taken back past its first, the stroke is still there (it
+    // counted as nothing changed, and undo took the blur and the stroke before it)
+    assert!(s.adjustment_start(Adjustment::MotionBlur));
+    s.adjustment_motion(0.0, 40.0);
+    s.adjustment_motion(0.0, 60.0);
+    let short = s.adjustment_shown().amount;
+    s.shared.lock().adjust.step_ends();
+    s.adjustment_motion(0.0, 200.0);
+    assert!(short > 0.0 && s.adjustment_shown().amount > short);
+    assert_eq!(s.undo().as_deref(), Some("Motion Blur"));
+    assert_eq!(s.adjustment_shown().amount, short);
+    assert_eq!(s.undo().as_deref(), Some("Motion Blur"));
+    assert_eq!((open(&s), pixel(&s, 32, 32)), (Some(Adjustment::MotionBlur), red));
+    assert!(s.adjustment_end(false));
+
+    // a blur's amount: each drag across the canvas a step
+    assert!(s.adjustment_start(Adjustment::GaussianBlur));
+    s.adjustment_amount_by(0.2);
+    s.adjustment_amount_by(0.2);
+    s.shared.lock().adjust.step_ends();
+    s.adjustment_amount_by(0.3);
+    assert_eq!(s.undo().as_deref(), Some("Gaussian Blur"));
+    assert!((s.adjustment_shown().amount - 0.4).abs() < 1e-6);
+    // kept: one step on the canvas, nothing of its own left to undo or redo
+    s.adjustment_apply();
+    assert!(!s.info().can_redo);
+    assert!(s.undo().is_some());
+    assert_eq!(open(&s), Some(Adjustment::GaussianBlur));
+    assert_eq!(pixel(&s, 32, 32), red);
+    assert!(s.adjustment_end(false));
 }
 
 /// Much of the app's work in one session, each step with a frame drawn and the GPU taking every
@@ -3320,6 +3609,46 @@ fn smudge_end(kind: PointerKind, taper: Option<([f32; 4], bool)>, tool: ToolKind
     Some((200..280).step_by(2).map(column).collect())
 }
 
+/// How many rows of column 160 a finger's stroke along y = 160 inks, its brush's size following
+/// the pressure fully: with the phone's side-bar Pressure ([`CanvasSession::set_finger_pressure`])
+/// on or off, the slider at `slider`.
+fn finger_stroke_rows(on: bool, slider: f32) -> Option<usize> {
+    let s = session(320, 320)?;
+    s.set_color(0.0, 0.0, 0.0);
+    s.set_brush_size(0.3);
+    s.studio_begin();
+    s.set_studio_setting("pressure_size".to_owned(), 1.0);
+    s.studio_end(true);
+    s.set_finger_pressure(on);
+    s.set_brush_pressure(slider);
+    s.stroke_begin(PointerKind::Finger, vec![sample(60.0, 160.0, 0.0)]);
+    s.stroke_add((1..40).map(|i| sample(60.0 + i as f32 * 5.0, 160.0, i as f64 * 15.0)).collect());
+    s.stroke_end(vec![sample(260.0, 160.0, 600.0)]);
+    let px = picture(&s);
+    Some((0..320).filter(|&y| px[(y * 320 + 160) * 4] < 128).count())
+}
+
+/// The phone's side-bar Pressure: a finger paints as pressed at the slider's value (a brush whose
+/// size follows the pressure draws thinner at 25% than at 100%), at 100% as with the setting off
+/// (full, as a finger always pressed); the slider is the tool's, starting full.
+#[test]
+fn a_finger_paints_with_the_side_bars_pressure_where_the_phone_has_one() {
+    let Some(off) = finger_stroke_rows(false, 0.25) else { return };
+    let full = finger_stroke_rows(true, 1.0).unwrap_or_default();
+    let quarter = finger_stroke_rows(true, 0.25).unwrap_or_default();
+    eprintln!("rows: off {off}, on at 100% {full}, on at 25% {quarter}");
+    assert!(off > 4 && (full as i64 - off as i64).abs() <= 1, "{off} {full}");
+    assert!((quarter as f32) < off as f32 * 0.6 && quarter > 0, "{quarter} {off}");
+    let s = CanvasSession::new(64, 64);
+    assert_eq!(s.brush_pressure(), 1.0);
+    s.set_brush_pressure(0.4);
+    assert!((s.brush_pressure() - 0.4).abs() < 1e-6);
+    s.set_tool(ToolKind::Erase);
+    assert_eq!(s.brush_pressure(), 1.0, "each tool its own");
+    s.set_brush_pressure(f32::NAN);
+    assert_eq!(s.brush_pressure(), 1.0);
+}
+
 /// A smudge's tapers are its brush's, as paint's are: with the finger's newer end taper long (0.5,
 /// thinning by 0.6 and fading by 0.5) what it drags out thins and fades over its last 16 pixels as
 /// a paint stroke's end does there (within 2 pixels across at each column), where with none it
@@ -3487,6 +3816,252 @@ fn an_old_gpu_paints_smudges_and_liquifies_as_others_do() {
         painted_most <= 1 && smudged_most <= 2 && liquified_most <= 2,
         "{painted_most} {smudged_most} {liquified_most}"
     );
+}
+
+/// A GPU held to a PowerVR Rogue GE8320's limits (as a Galaxy A04e's log gave them: textures of
+/// 8192 pixels, buffers of 2047 MB, storage bindings of 128 MB, 8 storage buffers a stage,
+/// workgroups of 512 with 16 KB shared), its texture copies drawn as on its OpenGL ES and its
+/// 32-bit and half float textures reading back as nothing as its 32-bit ones did there (see the GPU
+/// crate's `float_reads.rs`); none without a GPU.
+fn powervr_gl() -> Option<Gpu> {
+    let limits = procraft_gpu::wgpu::Limits {
+        max_texture_dimension_1d: 8192,
+        max_texture_dimension_2d: 8192,
+        max_buffer_size: 2047 << 20,
+        max_storage_buffer_binding_size: 128 << 20,
+        max_storage_buffers_per_shader_stage: 8,
+        max_compute_invocations_per_workgroup: 512,
+        max_compute_workgroup_storage_size: 16 << 10,
+        ..procraft_gpu::wgpu::Limits::downlevel_defaults()
+    };
+    let gpu = Gpu::headless_limited(limits).ok()?;
+    gpu.settle_float_reads(procraft_gpu::wgpu::TextureFormat::Rg32Float, false);
+    gpu.settle_float_reads(procraft_gpu::wgpu::TextureFormat::Rg16Float, false);
+    gpu.draw_copies(true);
+    Some(gpu)
+}
+
+/// #444: on a GPU held to a PowerVR Rogue GE8320's on its OpenGL ES (see [`powervr_gl`]), Liquify
+/// opens on a painted layer, and a finger's stroke in each of its ways (crystals' pieces thrown off
+/// as it lifts) changes the picture, as on a full GPU (within a few steps of 8 bits where an edge
+/// is pushed); kept, it stays so. No GPU error anywhere.
+#[test]
+fn liquify_moves_paint_on_a_powervr_s_limits_where_full_floats_read_as_nothing() {
+    use crate::adjust::{LiquifyBrush, LiquifyKind};
+    let (Ok(full), Some(weak)) = (Gpu::headless(), powervr_gl()) else {
+        return eprintln!("skipped: no GPU");
+    };
+    if !full.liquifies_in_floats() {
+        return eprintln!("skipped: no GPU liquifying in floats to hold it to");
+    }
+    let kinds = [
+        LiquifyKind::Push,
+        LiquifyKind::TwirlRight,
+        LiquifyKind::TwirlLeft,
+        LiquifyKind::Pinch,
+        LiquifyKind::Expand,
+        LiquifyKind::Crystals,
+        LiquifyKind::Edge,
+        LiquifyKind::Reconstruct,
+    ];
+    let pictures = [full, weak].map(|gpu| {
+        let s = session_on(gpu, 120, 120);
+        assert!(s.info().error.is_none());
+        s.set_color(0.1, 0.2, 0.9);
+        s.set_brush_size(0.3);
+        for y in [30.0, 60.0, 90.0] {
+            s.stroke_begin(PointerKind::Finger, vec![sample(15.0, y, 0.0)]);
+            s.stroke_add((1..20).map(|i| sample(15.0 + i as f32 * 5.0, y, i as f64 * 8.0)).collect());
+            s.stroke_end(vec![]);
+        }
+        let mut shown = vec![picture(&s)];
+        assert!(s.liquify_begin(), "Liquify opens");
+        for (k, kind) in kinds.into_iter().enumerate() {
+            // (crystals' pieces are a sixteenth of the brush at most: a big one throws some that move
+            // whole pixels)
+            let crystals = kind == LiquifyKind::Crystals;
+            let (size, distortion) = if crystals { (0.45, 1.0) } else { (0.15, 0.5) };
+            let brush = LiquifyBrush { kind, size, pressure: 1.0, distortion };
+            let y = 25.0 + 10.0 * k as f32;
+            s.liquify_stroke((0..=20).flat_map(|i| [30.0 + i as f32 * 2.0, y, 1.0, 8.0]).collect(), true, false, brush);
+            // lifted, what it threw off (crystals' pieces) goes on by the touch timer until it stops
+            let mut going = s.liquify_lift(0.0, brush);
+            for _ in 0..60 {
+                if !going {
+                    break;
+                }
+                going = s.liquify_tick(1.0 / 60.0, brush);
+            }
+            shown.push(picture(&s));
+        }
+        s.adjust_end(true);
+        assert_eq!(s.take_failure(), None);
+        shown.push(picture(&s));
+        shown
+    });
+    let [on_full, on_weak] = pictures;
+    let names = ["push", "twirl right", "twirl left", "pinch", "expand", "crystals", "edge", "reconstruct", "kept"];
+    for (k, name) in names.into_iter().enumerate() {
+        let (shown, full_shown) = (&on_weak[k + 1], &on_full[k + 1]);
+        let (moved_most, moved) = differ(&on_weak[k], shown);
+        let (most, n) = differ(full_shown, shown);
+        let mean =
+            full_shown.iter().zip(shown).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / shown.len() as f64;
+        eprintln!(
+            "{name}: {moved} channels changed (by {moved_most} at most); against a full GPU {most} at most, {n} \
+             differ, {mean:.3} on average"
+        );
+        if k < kinds.len() {
+            assert!(moved > 0, "{name} moved nothing");
+        }
+        // (the many small pushes crystals' pieces make add up the half floats' rounding of the sums
+        // a little apart, here and there a pushed edge a fraction of a pixel; a step that moved
+        // nothing would be its whole change apart)
+        assert!(most <= 16 && mean < 0.1, "{name}: {most} {n} {mean}");
+    }
+}
+
+/// #486, Liquify moving nothing on a phone, as a video showed it: a 720 x 1600 screen, an artwork
+/// larger than it (1800 x 2400, shown at 0.4 to fill its width) with lines drawn over colour on a
+/// layer above it, the composite made around a picture of the layers below (as on a device of
+/// little memory), the Reference window open on an imported picture, and Liquify as it opens (Push,
+/// Size 50%, Pressure Max, no distortion or momentum) pushed across the lines by a finger's
+/// touches, then again at Size 80%. On a GPU held to a PowerVR Rogue's on OpenGL ES (see
+/// [`powervr_gl`]), whose 32-bit float field read back as nothing, each push carries the lines
+/// along (a hundred pixels and more on average) to where a full GPU does, within a part of a pixel
+/// (its field kept in integers rounds as half floats do, not as the GPU's own blending: here 0.1
+/// of a pixel on average and 0.55 at most, after pushes of 175 and 370), and kept, Liquify leaves
+/// them so. No GPU error anywhere.
+#[test]
+fn liquify_moves_paint_on_a_phone_with_a_powervr_s_opengl_under_the_reference_window() {
+    use crate::adjust::LiquifyKind;
+    use crate::{Adjustment, ReferenceShows};
+    let (Some(full), Some(weak)) = (headless_gpu(), powervr_gl()) else { return };
+    if !full.liquifies_in_floats() {
+        return eprintln!("skipped: no GPU liquifying in floats to hold it to");
+    }
+    let (width, height, screen) = (1800, 2400, (720, 1600));
+    // a picture of its own for the Reference window
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(96, 64, image::Rgba([60, 120, 60, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let pictures = [full, weak].map(|gpu| {
+        let s = CanvasSession::new(width, height);
+        {
+            let mut st = s.shared.lock();
+            st.window_size = screen;
+            st.view = Some(View::fit((width, height), screen));
+            st.gpu = Some(gpu);
+            st.ensure_canvas();
+            st.canvas.as_mut().unwrap().set_cache_composites(true);
+        }
+        // a stroke from one window point to another
+        let stroke = |(x0, y0): (f32, f32), (x1, y1): (f32, f32)| {
+            s.stroke_begin(PointerKind::Finger, vec![sample(x0, y0, 0.0)]);
+            let along = |i: u32| {
+                let t = i as f32 / 24.0;
+                sample(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, f64::from(i) * 8.0)
+            };
+            s.stroke_add((1..=24).map(along).collect());
+            s.stroke_end(vec![]);
+        };
+        // colour across the middle, then lines down over it on a layer of their own
+        s.set_color(0.9, 0.85, 0.4);
+        s.set_brush_size(1.0);
+        for y in [600.0, 680.0, 760.0] {
+            stroke((80.0, y), (640.0, y));
+        }
+        s.add_layer();
+        s.set_color(0.15, 0.15, 0.2);
+        s.set_brush_size(0.3);
+        for x in [240.0, 330.0, 420.0, 510.0] {
+            stroke((x, 520.0), (x, 880.0));
+        }
+        s.set_reference_picture(png.get_ref().clone());
+        let mut window = s.reference_window();
+        window.shown = true;
+        window.shows = ReferenceShows::Image;
+        s.set_reference_window(window);
+        let mut shown = vec![picture(&s)];
+        assert!(s.adjustment_start(Adjustment::Liquify), "Liquify opens");
+        let open = s.adjustment_shown();
+        assert_eq!((open.liquify_kind, open.liquify.as_slice()), (LiquifyKind::Push, [0.5, 1.0, 0.0, 0.0].as_slice()));
+        // a finger dragged across the lines along `y` from `x0` to `x1`, as quick as in the video
+        let push = |x0: f32, x1: f32, y: f32, ms: f64| {
+            s.touch_down(1, PointerKind::Finger, vec![sample(x0, y, ms)]);
+            for i in 1..=30 {
+                let x = x0 + (x1 - x0) * i as f32 / 30.0;
+                s.touch_move(1, vec![sample(x, y, ms + f64::from(i) * 16.0)]);
+            }
+            s.touch_up(1, vec![sample(x1, y, ms + 500.0)]);
+        };
+        push(200.0, 520.0, 700.0, 1000.0);
+        shown.push(picture(&s));
+        s.adjustment_liquify_value(0, 0.8);
+        push(560.0, 260.0, 620.0, 3000.0);
+        shown.push(picture(&s));
+        assert!(s.adjustment_end(true));
+        assert_eq!(s.take_failure(), None);
+        shown.push(picture(&s));
+        shown
+    });
+    let [on_full, on_weak] = pictures;
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
+    for (k, name) in ["push at 50%", "push at 80%"].into_iter().enumerate() {
+        let (before, full, weak) = (&on_full[k], &on_full[k + 1], &on_weak[k + 1]);
+        // each line where it crosses a row it was pushed along in: how far a full GPU took it, and
+        // how far from there the other left it
+        let (mut moved, mut off) = (Vec::new(), Vec::new());
+        for y in (0..height).step_by(2) {
+            let [was, now, other] = [before, full, weak].map(|px| line_middles(px, width, y));
+            if was.len() != now.len() || now.len() != other.len() {
+                continue;
+            }
+            for ((a, b), c) in was.iter().zip(&now).zip(&other) {
+                if (b - a).abs() > 5.0 {
+                    moved.push((b - a).abs());
+                    off.push((c - b).abs());
+                }
+            }
+        }
+        let most = off.iter().copied().fold(0.0, f32::max);
+        eprintln!(
+            "{name}: {} crossings of the lines pushed {:.1} px on average by a full GPU, {:.1} at most; the other \
+             left them {:.3} px from there on average, {most:.3} at most",
+            moved.len(),
+            mean(&moved),
+            moved.iter().copied().fold(0.0, f32::max),
+            mean(&off)
+        );
+        assert!(moved.len() > 500 && mean(&moved) > 100.0, "{name}: the lines were hardly pushed");
+        assert!(mean(&off) < 0.15 && most < 0.75, "{name}: left {} px off on average, {most} at most", mean(&off));
+    }
+    // kept, the picture is the one last shown
+    assert!(differ(&on_weak[2], &on_weak[3]).0 <= 1, "kept: {:?}", differ(&on_weak[2], &on_weak[3]));
+}
+
+/// Where dark lines cross row `y` of picture `px` (`width` wide): the middle of each run of pixels
+/// darker than the colour under them, weighted by how much darker (by green, which the lines lack
+/// and white and yellow have).
+fn line_middles(px: &[u8], width: u32, y: u32) -> Vec<f32> {
+    let row = px.chunks(4).skip((y * width) as usize).take(width as usize);
+    let mut middles = Vec::new();
+    let (mut sum, mut weight) = (0.0f32, 0.0f32);
+    for (x, p) in row.enumerate() {
+        let dark = (215.0 - f32::from(p[1])).max(0.0);
+        if dark > 0.0 {
+            sum += x as f32 * dark;
+            weight += dark;
+        } else if weight > 0.0 {
+            middles.push(sum / weight);
+            (sum, weight) = (0.0, 0.0);
+        }
+    }
+    if weight > 0.0 {
+        middles.push(sum / weight);
+    }
+    middles
 }
 
 #[test]
@@ -4656,6 +5231,31 @@ fn stroke_end_cost() {
 }
 
 #[test]
+fn a_stabilised_stock_brush_requests_a_frame_while_only_its_tip_moves() {
+    let Some(s) = session(140, 140) else { return };
+    let (set, index) = library_brush(&s, |b| b.name == "Hard Brush").expect("stock Hard Brush");
+    assert!(s.select_brush(set, index));
+    s.set_brush_size(0.15);
+    s.set_color(0.0, 0.0, 0.0);
+    s.set_input_settings(1.0, 0.0, 0.0, 0.0, true, vec![]);
+
+    s.stroke_begin(PointerKind::Stylus, vec![sample(20.5, 70.5, 0.0)]);
+    assert_eq!(pixel(&s, 95, 70), [255, 255, 255, 255]);
+    {
+        let mut st = s.shared.lock();
+        assert!(st.canvas.as_ref().unwrap().shows_tip());
+        assert!(!st.stroke.as_ref().unwrap().shows_tip());
+        // The first frame has been requested. Further input must request another one.
+        st.needs_frame = false;
+    }
+    s.stroke_add(vec![sample(60.5, 70.5, 25.0), sample(100.5, 70.5, 50.0)]);
+    assert_eq!(s.shared.lock().stroke.as_ref().unwrap().stamp_count(), 0);
+    assert!(s.wants_frame());
+    assert!(pixel(&s, 95, 70)[0] < 240, "the preview follows the pen while the stroke settles");
+    s.stroke_end(vec![]);
+}
+
+#[test]
 fn a_finger_strokes_head_is_drawn_in_its_layer_under_those_above() {
     let Some(s) = session(100, 100) else { return };
     let below = s.layers()[0].id;
@@ -5080,9 +5680,133 @@ fn artworks_save_and_open() {
     // saving again over the same folder works, and a deleted layer's file goes away
     assert!(opened.delete_layer(top));
     opened.save(dir.to_string_lossy().into_owned()).unwrap();
-    assert_eq!(std::fs::read_dir(dir.join("layers")).unwrap().count(), 1);
+    // (the layer left's picture and its thumbnail beside it)
+    let mut left: Vec<String> = std::fs::read_dir(dir.join("layers"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into())
+        .collect();
+    left.sort();
+    let id = opened.layers()[0].id;
+    assert_eq!(left, [format!("{id}.png"), format!("{id}.thumb.png")]);
     assert!(CanvasSession::open(dir.join("missing").to_string_lossy().into_owned()).is_err());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `dir`'s artwork opened as the app opens it, its canvas made; how many layers it names, those
+/// of them whose file isn't there, and those that couldn't be read.
+fn named_and_missing(dir: &std::path::Path) -> (std::sync::Arc<CanvasSession>, usize, Vec<u64>, Vec<u64>) {
+    let opened = CanvasSession::open(dir.to_string_lossy().into_owned()).unwrap();
+    let ids: Vec<_> = opened.shared.lock().doc.pixel_layer_ids().collect();
+    let missing = ids.iter().filter(|id| !dir.join("layers").join(format!("{}.png", id.0)).is_file()).map(|id| id.0);
+    let missing = missing.collect();
+    {
+        let mut st = opened.shared.lock();
+        let side = st.doc.width();
+        st.window_size = (side, side);
+        st.view = Some(View::fit((side, side), (side, side)));
+        st.gpu = Some(Gpu::headless().unwrap());
+    }
+    opened.shared.make_canvas();
+    let unread = opened.shared.lock().unreadable.iter().map(|id| id.0).collect();
+    (opened, ids.len(), missing, unread)
+}
+
+/// #414's missing layer file: an artwork painted on a new layer and saved, the app ended at each
+/// step of that save in turn (a file written beside its place, one put in place), then opened
+/// again: its document names no layer whose file isn't there, nothing fails to be read, and the
+/// new layer is in it once the document saying so is in place (the earlier save until then).
+#[test]
+fn an_artwork_ended_at_any_step_of_a_save_names_no_layer_file_it_lacks() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let dir = std::env::temp_dir().join(format!("procraft-ended-save-{}", std::process::id()));
+    let path = dir.to_string_lossy().into_owned();
+    let mut steps = 0;
+    let mut layers_seen = Vec::new();
+    for step in 0.. {
+        let _ = std::fs::remove_dir_all(&dir);
+        // a stroke on the first layer, saved whole; then a new layer painted
+        let Some(s) = session(64, 64) else { return };
+        s.set_color(0.0, 0.0, 0.0);
+        s.set_brush_size(0.3);
+        s.stroke_begin(PointerKind::Finger, vec![sample(20.0, 20.0, 0.0)]);
+        s.stroke_end(vec![]);
+        s.save(path.clone()).unwrap();
+        s.add_layer();
+        s.stroke_begin(PointerKind::Finger, vec![sample(44.0, 44.0, 0.0)]);
+        s.stroke_end(vec![]);
+        crate::project::cut_short::after(Some(step));
+        let ended = catch_unwind(AssertUnwindSafe(|| s.save(path.clone()))).is_err();
+        crate::project::cut_short::after(None);
+        let (_, named, missing, unread) = named_and_missing(&dir);
+        assert!(missing.is_empty() && unread.is_empty(), "step {step}: missing {missing:?}, unread {unread:?}");
+        layers_seen.push(named);
+        if !ended {
+            steps = step;
+            break;
+        }
+    }
+    println!("a save of a new layer, ended after each of its {steps} steps: layers named {layers_seen:?}");
+    assert!(steps >= 4, "{steps}");
+    // the earlier save's one layer until the document is in place, the new one after
+    assert_eq!(layers_seen.first(), Some(&1));
+    assert_eq!(layers_seen.last(), Some(&2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #414: an artwork changed before its canvas is made (as on a slow GPU still making its
+/// pipelines, the layers panel already there), then saved: no paint is lost (a merge or a copy
+/// made then has its layers' paint), its document names no layer whose file isn't there, and
+/// opened again every layer reads.
+#[test]
+fn an_artwork_changed_before_its_canvas_is_made_loses_no_paint_nor_names_a_layer_file_it_lacks() {
+    let Some(s) = session(64, 64) else { return };
+    s.set_color(0.0, 0.0, 0.0);
+    s.set_brush_size(0.3);
+    let dot = |s: &CanvasSession, x: f32, y: f32| {
+        s.stroke_begin(PointerKind::Finger, vec![sample(x, y, 0.0)]);
+        s.stroke_end(vec![]);
+    };
+    dot(&s, 20.0, 20.0);
+    s.add_layer();
+    dot(&s, 44.0, 44.0);
+    let dir = std::env::temp_dir().join(format!("procraft-before-canvas-{}", std::process::id()));
+    let path = dir.to_string_lossy().into_owned();
+    let inked = |s: &CanvasSession| [pixel(s, 20, 20)[0] < 128, pixel(s, 44, 44)[0] < 128];
+    let mut failed = Vec::new();
+    for change in ["add", "duplicate", "merge", "mask"] {
+        let _ = std::fs::remove_dir_all(&dir);
+        s.save(path.clone()).unwrap();
+        let opened = CanvasSession::open(path.clone()).unwrap();
+        // the top layer (the one with a layer to merge into), and the other
+        let layers = opened.layers();
+        let top = layers.iter().find(|l| l.can_merge).map(|l| l.id).unwrap();
+        let bottom = layers.iter().find(|l| l.id != top).map(|l| l.id).unwrap();
+        match change {
+            "add" => {
+                opened.add_layer();
+            }
+            "duplicate" => {
+                opened.duplicate_layer(top);
+            }
+            "merge" => {
+                // (it waits for the canvas: made without the paint, the top layer's would be lost)
+                assert!(!opened.merge_down(top), "merged before the canvas was made");
+            }
+            _ => {
+                opened.add_mask(bottom);
+            }
+        }
+        opened.save(path.clone()).unwrap();
+        let (again, named, missing, unread) = named_and_missing(&dir);
+        let ink = inked(&again);
+        println!("{change}: {named} layers named, missing {missing:?}, unread {unread:?}, ink {ink:?}");
+        if ink != [true, true] || !missing.is_empty() || !unread.is_empty() {
+            failed.push(format!("{change}: ink {ink:?}, missing {missing:?}, unread {unread:?}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failed.is_empty(), "paint lost or layer files missing: {failed:?}");
 }
 
 #[test]
@@ -5585,6 +6309,104 @@ fn a_transform_moves_the_layer_as_one_undo_step() {
     assert_eq!(pixel(&s, 70, 70), [0, 0, 0, 255]);
     assert_eq!(s.transform_drag(10.0, 10.0), None);
     assert_eq!(s.view_matrix(), vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+}
+
+/// #476: the current layer moved, stretched by a corner and an edge, distorted and warped over a
+/// coloured background, with layers below and above it, then kept and undone, on a canvas with
+/// room for every layer's texture and on ones with room for two or three (the rest parked, the
+/// composite made around pictures of them, as on a tablet): the background and the other layers
+/// show at every step.
+#[test]
+fn a_layer_transformed_leaves_the_background_and_the_other_layers_showing() {
+    use crate::transform::{TransformHandle, TransformKind};
+    let side = 64u32;
+    for room in [None, Some(3u64), Some(2)] {
+        let Some(s) = session(side, side) else { return };
+        no_streamline(&s);
+        s.set_background_color(0.2, 0.5, 0.8, true);
+        s.set_brush_size(0.15);
+        let line = |rgb: [f32; 3], y: f32| {
+            s.set_color(rgb[0], rgb[1], rgb[2]);
+            s.stroke_begin(PointerKind::Finger, vec![sample(4.0, y, 0.0)]);
+            s.stroke_add((1..12).map(|k| sample(4.0 + 5.0 * k as f32, y, f64::from(k) * 8.0)).collect());
+            s.stroke_end(vec![]);
+        };
+        // below, red across the top; worked on, green across the middle; above, blue at the bottom
+        line([1.0, 0.0, 0.0], 6.0);
+        let worked = s.add_layer();
+        line([0.0, 1.0, 0.0], 32.0);
+        s.add_layer();
+        line([0.0, 0.0, 1.0], 58.0);
+        assert!(s.select_layer(worked));
+        let per = u64::from(side) * u64::from(side) * 4;
+        if let Some(layers) = room {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            canvas.set_resident_budget(layers * per);
+            canvas.render_finished(gpu, &mut st.doc);
+        }
+        let shown = |what: &str| {
+            let at = |x: u32, y: u32| pixel(&s, x, y);
+            // (the composite is made as the canvas's caches allow: the frames go on till they are)
+            for _ in 0..1000 {
+                let mut guard = s.shared.lock();
+                let st = &mut *guard;
+                let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+                canvas.render(gpu, &mut st.doc, None);
+                if !canvas.wants_render() {
+                    break;
+                }
+            }
+            let background = [51, 128, 204, 255];
+            let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2);
+            for (x, y) in [(2, 20), (61, 44), (32, 14), (32, 50)] {
+                assert!(
+                    near(at(x, y), background),
+                    "{what}, room {room:?}: the background at ({x}, {y}): {:?}",
+                    at(x, y)
+                );
+            }
+            for x in [10, 32, 54] {
+                assert!(near(at(x, 6), [255, 0, 0, 255]), "{what}, room {room:?}: red below at {x}: {:?}", at(x, 6));
+                assert!(near(at(x, 58), [0, 0, 255, 255]), "{what}, room {room:?}: blue above at {x}: {:?}", at(x, 58));
+            }
+        };
+        shown("as drawn");
+        let b = s.transform_begin().unwrap();
+        shown("begun");
+        s.transform_grab(TransformHandle::Move, 32.0, 32.0);
+        s.transform_drag(34.0, 36.0);
+        shown("moved");
+        assert!(pixel(&s, 32, 36)[1] > 200, "the green moved down: {:?}", pixel(&s, 32, 36));
+        s.transform_release();
+        let [.., x3, y3] = b.corners[..] else { panic!("{b:?}") };
+        s.transform_grab(TransformHandle::Corner { index: 3 }, x3 + 2.0, y3 + 4.0);
+        s.transform_drag(x3 - 2.0, y3 + 6.0);
+        shown("stretched by a corner");
+        s.transform_release();
+        s.transform_grab(TransformHandle::Edge { index: 1 }, b.corners[2], 32.0);
+        s.transform_drag(b.corners[2] - 6.0, 33.0);
+        shown("stretched by an edge");
+        s.transform_release();
+        s.transform_set_kind(TransformKind::Distort);
+        s.transform_grab(TransformHandle::Corner { index: 0 }, b.corners[0], b.corners[1] + 4.0);
+        s.transform_drag(b.corners[0] + 3.0, b.corners[1] + 5.0);
+        shown("distorted");
+        s.transform_release();
+        s.transform_set_kind(TransformKind::Warp);
+        s.transform_grab(TransformHandle::Mesh { index: 5 }, 0.0, 0.0);
+        s.transform_drag(1.0, 2.0);
+        shown("warped");
+        s.transform_release();
+        s.transform_end(true);
+        shown("kept");
+        s.undo();
+        shown("undone");
+        assert!(pixel(&s, 32, 32)[1] > 200, "the green back where it was: {:?}", pixel(&s, 32, 32));
+        let left_out = s.shared.lock().canvas.as_ref().map(|c| c.layers_left_out());
+        assert_eq!(left_out, Some(0), "room {room:?}: a layer shown left out of a composite");
+    }
 }
 
 /// A square outline one pixel wide (columns and rows 30 and 69, from 30 to 69) moved `dx`, `dy`
@@ -6205,6 +7027,168 @@ fn an_automatic_selection_reads_the_reference_layer_as_colordrop_does() {
     assert!(selected(50, 50) && selected(5, 5));
 }
 
+/// #480: a ring drawn with a textured pencil (6B Pencil), whose line never covers fully, and a tap
+/// inside it with Automatic selection at its usual threshold (a half). Colours are as far apart as
+/// their most different channel, as ColorDrop measures them: what is selected is the plain flood of
+/// that measure, at the threshold's share of a channel's range. Added up against twice a channel's
+/// range (as before), black ink of any cover was within a half of the clear layer: the selection
+/// ran through even a plain round brush's opaque line there, and at any threshold through a
+/// pencil's line wherever it covered less than twice as much as now. Now a line holds where it
+/// covers more than half the way round: a round brush's always, a firmly drawn pencil's where its
+/// grain leaves no gap (said, with how much of the way round it covers more than half); a pencil
+/// drawn lightly lets the selection through, as the measure says it must. Printed: each line's
+/// cover and what each measure selects.
+#[test]
+fn an_automatic_selection_stops_at_a_textured_pencil_s_line() {
+    use crate::selection::SelectionJoin;
+    const SIDE: usize = 400;
+    // the plain four-way flood from `seed` over the pixels `near` takes
+    let flood = |px: &[u8], seed: (usize, usize), near: &dyn Fn(&[u8], &[u8]) -> bool| -> Vec<bool> {
+        let at = |x: usize, y: usize| &px[(y * SIDE + x) * 4..(y * SIDE + x) * 4 + 4];
+        let target = at(seed.0, seed.1).to_vec();
+        let mut taken = vec![false; SIDE * SIDE];
+        let mut stack = vec![seed];
+        while let Some((x, y)) = stack.pop() {
+            if taken[y * SIDE + x] || !near(at(x, y), &target) {
+                continue;
+            }
+            taken[y * SIDE + x] = true;
+            for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+                if nx < SIDE && ny < SIDE {
+                    stack.push((nx, ny));
+                }
+            }
+        }
+        taken
+    };
+    let most_apart = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
+    let added_up = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(x, y)| u32::from(x.abs_diff(*y))).sum::<u32>();
+    for (brush, pressure) in [("Round Pen", 1.0), ("6B Pencil", 1.0), ("HB Pencil", 1.0), ("6B Pencil", 0.45)] {
+        let Some(s) = session(SIDE as u32, SIDE as u32) else { return };
+        let at = {
+            let st = s.shared.lock();
+            st.library.iter().enumerate().find_map(|(set, entry)| {
+                let at = entry.brushes.iter().position(|b| b.name == brush)?;
+                Some((set as u32, at as u32))
+            })
+        };
+        let (set, index) = at.unwrap_or_else(|| panic!("no {brush} in the library"));
+        assert!(s.select_brush(set, index));
+        crate::big_pictures::wait_for_big_pictures(std::time::Duration::from_secs(60));
+        s.set_brush_size(0.3);
+        s.set_color(0.0, 0.0, 0.0);
+        let ring: Vec<PenSample> = (0..=180)
+            .map(|i| {
+                let t = i as f32 / 180.0 * std::f32::consts::TAU;
+                PenSample { pressure, ..sample(200.0 + 120.0 * t.cos(), 200.0 + 110.0 * t.sin(), f64::from(i) * 8.0) }
+            })
+            .collect();
+        s.stroke_begin(PointerKind::Stylus, ring[..1].to_vec());
+        s.stroke_add(ring[1..].to_vec());
+        s.stroke_end(vec![]);
+        let px = {
+            let mut st = s.shared.lock();
+            let layer = st.doc.current();
+            st.layer_pixels(layer).expect("the layer's pixels")
+        };
+        s.select_by_colour(200.0, 200.0, 0.5, SelectionJoin::Add, false);
+        let mask = s.shared.lock().selection.clone().expect("a selection");
+        let selected: Vec<bool> = mask.data.iter().map(|&v| v > 127).collect();
+        // the plain floods of each measure at a half: a channel's range times it (127), or twice
+        // that added up (255)
+        let now = flood(&px, (200, 200), &|p, t| most_apart(p, t) <= 127);
+        let before = flood(&px, (200, 200), &|p, t| added_up(p, t) <= 255);
+        assert!(selected == now, "{brush} at {pressure}: not the plain flood of the measure");
+        // how much of the way round the line covers more than half: the most cover along each of
+        // 720 rays from the middle out across it
+        let dark = (0..720)
+            .filter(|&k| {
+                let t = k as f32 / 720.0 * std::f32::consts::TAU;
+                (60..190).any(|r| {
+                    let (x, y) = ((200.0 + r as f32 * t.cos()) as usize, (200.0 + r as f32 * 0.92 * t.sin()) as usize);
+                    px.get((y * SIDE + x) * 4 + 3).is_some_and(|&a| a > 127)
+                })
+            })
+            .count() as f32
+            / 720.0;
+        let (leaks, leaked) = (now[5 * SIDE + 5], before[5 * SIDE + 5]);
+        let count = |m: &[bool]| m.iter().filter(|&&v| v).count();
+        // the highest cut (of `most`) at which the line still holds the selection, by a measure
+        let holds_to = |apart: &dyn Fn(&[u8], &[u8]) -> u32, most: u32| -> Option<u32> {
+            let leaks = |cut: u32| flood(&px, (200, 200), &|p, t| apart(p, t) <= cut)[5 * SIDE + 5];
+            if leaks(0) {
+                return None;
+            }
+            let (mut lo, mut hi) = (0u32, most);
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if leaks(mid) { hi = mid - 1 } else { lo = mid }
+            }
+            Some(lo)
+        };
+        let held = holds_to(&|a, b| u32::from(most_apart(a, b)), 255).map_or(0.0, |c| f64::from(c) / 255.0);
+        let held_before = holds_to(&added_up, 510).map_or(0.0, |c| f64::from(c) / 510.0);
+        println!(
+            "{brush} at pressure {pressure}: holds the selection at thresholds up to {:.0}% (as before, up to {:.0}%)",
+            held * 100.0,
+            held_before * 100.0
+        );
+        // black ink differs from clear in its cover alone: a line holds at twice the threshold it did
+        assert!(held >= held_before, "{brush} at {pressure}: holds to {held:.3}, before {held_before:.3}");
+        println!(
+            "{brush} at pressure {pressure}: covers more than half on {:.1}% of the way round; selected {} px \
+             (leaks: {leaks}), as before {} px (leaked: {leaked})",
+            dark * 100.0,
+            count(&now),
+            count(&before)
+        );
+        assert!(now[200 * SIDE + 200] && now[200 * SIDE + 260], "{brush} at {pressure}: inside selected");
+        match (brush, pressure) {
+            ("Round Pen", _) => {
+                assert!(!leaks, "a round brush's line holds the selection");
+                assert!(leaked, "as before, opaque black counted as near the clear layer");
+                // about the ring's inside (π·120·110 ≈ 41,500 px, less the line's inner half)
+                assert!((30_000..42_000).contains(&count(&now)), "{} px", count(&now));
+            }
+            (_, p) if p >= 1.0 && dark >= 0.999 => assert!(!leaks, "{brush}: a firm line covering all the way round"),
+            _ => {}
+        }
+    }
+}
+
+/// The Recent set is read for the app's thread at once while a frame holds the canvas (as last
+/// read), and afresh once it is free: a tablet's app thread waited 2.3 s for it behind a frame.
+#[test]
+fn the_recent_set_is_read_at_once_while_a_frame_holds_the_canvas() {
+    use std::time::{Duration, Instant};
+    let s = CanvasSession::new(64, 64);
+    let library = s.brush_library();
+    let set = library.iter().position(|set| set.brushes.len() > 1).expect("a set");
+    s.shared.lock().note_recent((set, 0));
+    let before = s.recent_brushes();
+    assert_eq!(before.first().map(|b| (b.set as usize, b.index)), Some((set, 0)), "{before:?}");
+    let (held, go) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+    let holder = {
+        let (s, held) = (std::sync::Arc::clone(&s), held.0);
+        std::thread::spawn(move || {
+            let _st = s.shared.lock();
+            let _ = held.send(());
+            let _ = go.1.recv_timeout(Duration::from_secs(5));
+        })
+    };
+    held.1.recv_timeout(Duration::from_secs(5)).expect("the other thread holds the canvas");
+    let t = Instant::now();
+    let busy = s.recent_brushes();
+    let quick = t.elapsed();
+    let _ = go.0.send(());
+    holder.join().expect("the holder ends");
+    assert_eq!(busy, before);
+    assert!(quick < Duration::from_millis(200), "{quick:?}");
+    // free again: read afresh
+    s.shared.lock().note_recent((set, 1));
+    assert_eq!(s.recent_brushes().first().map(|b| (b.set as usize, b.index)), Some((set, 1)));
+}
+
 /// A ring on the bottom layer, made the reference (returned), and an empty layer above it, current.
 fn ring_under_an_empty_layer(s: &CanvasSession) -> u64 {
     s.set_brush_size(0.05);
@@ -6224,61 +7208,104 @@ fn ring_under_an_empty_layer(s: &CanvasSession) -> u64 {
     bottom
 }
 
-/// While the selection tool is open, the paths of the shapes joined to the selection show dashed
-/// (canvas pixels: a rectangle's four corners, an ellipse's 128 points), those taken away too;
-/// inverting and feathering keep them; an undo, closing the tool or deselecting takes them away.
-/// The feather's line shows from a drag of its slider until it is let go.
+/// While the selection tool is open, a freehand shape joined to the selection waits to be
+/// settled, its path shown dashed (canvas pixels), so a second and a third show theirs beside it;
+/// a rectangle or ellipse settles at once and shows none. Add or Remove settles the shapes waiting
+/// (joined again the other way, as one undo step, if they joined the other way), and so do another
+/// way of selecting, a rectangle, saving, feathering, inverting, an undo, closing the tool and
+/// deselecting: their paths go. The feather's line shows from a drag of its slider until let go.
 #[test]
-fn the_shapes_joined_while_the_tool_is_open_show_their_paths() {
-    use crate::SelectionJoin;
+fn freehand_shapes_show_their_paths_until_add_or_remove_settles_them() {
+    use crate::SelectionJoin::{Add, Remove};
+    use crate::touch::{SelectKind, SelectTouch};
     let Some(s) = session(100, 100) else { return };
-    let how = crate::touch::SelectTouch {
-        kind: crate::touch::SelectKind::Rectangle,
-        join: SelectionJoin::Add,
-        threshold: 0.5,
-    };
-    s.set_touch_selecting(Some(how));
+    let tool = |kind, join| SelectTouch { kind, join, threshold: 0.5 };
+    s.set_touch_selecting(Some(tool(SelectKind::Freehand, Add)));
+    let square = |x0: f32, y0: f32, x1: f32, y1: f32| vec![x0, y0, x1, y0, x1, y1, x0, y1];
     let near = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(p, q)| (p - q).abs() < 0.01);
-    s.select_shape(false, 10.0, 10.0, 40.0, 40.0, SelectionJoin::Add);
-    let paths = s.selection_outlines();
-    assert_eq!(paths.len(), 1);
-    assert!(near(&paths[0], &[10.0, 10.0, 40.0, 10.0, 40.0, 40.0, 10.0, 40.0]), "{:?}", paths[0]);
-    s.select_shape(true, 50.0, 50.0, 90.0, 90.0, SelectionJoin::Add);
-    s.select_shape(false, 20.0, 20.0, 30.0, 30.0, SelectionJoin::Remove);
-    let lengths: Vec<usize> = s.selection_outlines().iter().map(Vec::len).collect();
-    assert_eq!(lengths, vec![8, 256, 8]);
-    // inverted and feathered: kept; the feather's line from a drag until let go
-    s.select_invert();
-    s.select_feather(0.1);
-    assert!(s.shared.lock().feather_edge);
-    s.select_feather_let_go();
-    assert!(!s.shared.lock().feather_edge);
-    s.select_feather(0.2);
-    s.select_feather_done();
-    assert!(!s.shared.lock().feather_edge);
-    assert_eq!(s.selection_outlines().len(), 3);
-    // undone: what is selected is the history's, the paths go
+    let paths = |s: &CanvasSession| s.selection_outlines().len();
+    // two overlapping, each its own path; Add settles them as they joined (no step), paths gone
+    s.select_polygon(square(10.0, 10.0, 40.0, 40.0), Add);
+    let shown = s.selection_outlines();
+    assert_eq!(shown.len(), 1);
+    assert!(near(&shown[0], &square(10.0, 10.0, 40.0, 40.0)), "{:?}", shown[0]);
+    s.select_polygon(square(30.0, 30.0, 60.0, 60.0), Add);
+    assert_eq!(paths(&s), 2);
+    let steps = s.shared.lock().canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made);
+    assert!(s.settle_selection_shapes(Add));
+    assert_eq!(paths(&s), 0, "settled: the paths go");
+    assert!(selected(&s, 20, 20) && selected(&s, 50, 50), "the selection as it was");
+    assert_eq!(s.shared.lock().canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made), steps, "no step");
+    assert!(!s.settle_selection_shapes(Add), "nothing waits");
+    // one more, added; Remove takes it away instead, as one step; undone, it is added again
+    s.select_polygon(square(45.0, 45.0, 70.0, 70.0), Add);
+    assert!(selected(&s, 65, 65));
+    assert!(s.settle_selection_shapes(Remove));
+    assert_eq!(paths(&s), 0);
+    assert!(!selected(&s, 65, 65) && !selected(&s, 50, 50), "taken away instead");
+    assert!(selected(&s, 20, 20) && selected(&s, 40, 40), "the rest kept");
     s.undo();
-    assert!(s.selection_outlines().is_empty());
-    // closing the tool takes them away; open again, deselecting does
-    s.select_shape(false, 10.0, 10.0, 40.0, 40.0, SelectionJoin::Add);
-    assert_eq!(s.selection_outlines().len(), 1);
-    s.set_touch_selecting(None);
-    assert!(s.selection_outlines().is_empty());
-    s.set_touch_selecting(Some(how));
-    s.select_shape(false, 60.0, 10.0, 90.0, 40.0, SelectionJoin::Add);
-    assert_eq!(s.selection_outlines().len(), 1);
-    s.select_none();
-    assert!(s.selection_outlines().is_empty());
-    // closed as the apps close it (before their touches are told): gone, and not back when it opens
-    s.select_shape(false, 60.0, 10.0, 90.0, 40.0, SelectionJoin::Add);
-    assert_eq!(s.selection_outlines().len(), 1);
-    s.select_feather(0.1);
-    assert!(s.shared.lock().feather_edge);
-    s.close_selection_tool(false);
-    assert!(s.selection_outlines().is_empty());
-    assert!(!s.shared.lock().feather_edge, "the feather's line goes with the tool");
+    assert!(selected(&s, 65, 65) && selected(&s, 50, 50), "undone: added again");
+    assert_eq!(paths(&s), 0);
+    // taken away while the tool says Remove, then settled by Add: added instead
+    s.set_touch_selecting(Some(tool(SelectKind::Freehand, Remove)));
+    s.select_polygon(square(10.0, 10.0, 20.0, 20.0), Remove);
+    assert!(!selected(&s, 15, 15));
+    assert_eq!(paths(&s), 1);
+    assert!(s.settle_selection_shapes(Add));
+    assert!(selected(&s, 15, 15), "added instead");
+    s.set_touch_selecting(Some(tool(SelectKind::Freehand, Add)));
+    // a rectangle or ellipse shows no path, and settles the shapes waiting
+    s.select_polygon(square(80.0, 10.0, 90.0, 20.0), Add);
+    assert_eq!(paths(&s), 1);
+    s.select_shape(false, 80.0, 80.0, 90.0, 90.0, Add);
+    assert_eq!(paths(&s), 0);
+    s.select_shape(true, 70.0, 80.0, 79.0, 90.0, Add);
+    assert_eq!(paths(&s), 0);
+    // another way of selecting, saving, feathering and inverting settle them
+    let settles = |what: &dyn Fn()| {
+        s.set_touch_selecting(Some(tool(SelectKind::Freehand, Add)));
+        s.select_polygon(square(80.0, 30.0, 90.0, 40.0), Add);
+        assert_eq!(paths(&s), 1);
+        what();
+        paths(&s) == 0
+    };
+    assert!(settles(&|| s.set_touch_selecting(Some(tool(SelectKind::Ellipse, Add)))), "another way");
+    assert!(
+        settles(&|| {
+            s.save_selection();
+        }),
+        "saved"
+    );
+    assert!(settles(&|| s.select_invert()), "inverted");
+    assert!(
+        settles(&|| {
+            s.select_feather(0.1);
+            assert!(s.shared.lock().feather_edge);
+            s.select_feather_let_go();
+            assert!(!s.shared.lock().feather_edge);
+            s.select_feather_done();
+        }),
+        "feathered"
+    );
+    assert!(
+        settles(&|| {
+            s.undo();
+        }),
+        "undone"
+    );
+    assert!(
+        settles(&|| {
+            s.close_selection_tool(false);
+        }),
+        "the tool closed"
+    );
     assert!(s.has_selection());
+    assert!(settles(&|| s.select_none()), "deselected");
+    // the tool closed: a shape joined then waits for nothing and shows no path
+    s.set_touch_selecting(None);
+    s.select_polygon(square(10.0, 60.0, 30.0, 80.0), Add);
+    assert_eq!(paths(&s), 0);
 }
 
 /// Whether the selection takes canvas pixel (`x`, `y`).
@@ -6903,6 +7930,78 @@ fn adjustments_change_the_layer_as_one_undo_step() {
     assert_eq!(pixel(&s, 50, 50), [255, 0, 0, 255]);
 }
 
+/// Noise changes a grey layer over the whole of its range (#531): none at no amount; at half and
+/// at the full amount a change anyone sees, more at the full; and so at every scale up to the
+/// largest, where the whole canvas lies within one lump of it, in each kind, added or mixed in, one
+/// noise or one a channel. The layer stays covered, and clouds over many lumps keep it about as grey
+/// (nothing clear or black from a broken value). Printed: the mean change of a pixel (0..255) at
+/// half and at the full amount.
+#[test]
+fn noise_changes_the_picture_over_its_whole_range() {
+    use crate::adjust::NoiseKind;
+    let side = 1024;
+    let Some(s) = session(side, 256) else { return };
+    let layer = s.layers()[0].id;
+    s.set_color(0.5, 0.5, 0.5);
+    assert!(s.fill_layer(layer));
+    let read = |s: &CanvasSession| {
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        canvas.render(gpu, &mut st.doc, None);
+        assert_eq!(gpu.errors(), 0, "GPU validation errors");
+        canvas.read_composite(gpu).unwrap()
+    };
+    let grey = read(&s);
+    // the mean change of a pixel's colour from the grey, and what is wrong with the picture
+    let change = |px: &[u8]| {
+        let (px, was) = (px.as_chunks::<4>().0, grey.as_chunks::<4>().0);
+        let moved = px.iter().zip(was).flat_map(|(p, w)| (0..3).map(move |c| p[c].abs_diff(w[c]) as f32)).sum::<f32>()
+            / (px.len() * 3) as f32;
+        let uncovered = px.iter().filter(|p| p[3] != 255).count();
+        let mean =
+            px.iter().map(|p| f32::from(p[0]) + f32::from(p[1]) + f32::from(p[2])).sum::<f32>() / (px.len() * 3) as f32;
+        (moved, uncovered, mean)
+    };
+    assert!(s.adjust_begin());
+    let mut wrong = Vec::new();
+    println!("kind     added  multi  scale  turbulence  half  full");
+    for kind in [NoiseKind::Clouds, NoiseKind::Billows, NoiseKind::Ridges] {
+        for (added, multi) in [(true, false), (false, false), (true, true)] {
+            for (scale, turbulence) in [(0.0, 0.7), (0.5, 0.7), (0.9, 0.7), (1.0, 0.7), (1.0, 0.0), (1.0, 1.0)] {
+                let at = |amount: f32| {
+                    s.adjust_noise(kind, amount, scale, 0.0, turbulence, multi, added);
+                    change(&read(&s))
+                };
+                let what = format!("{kind:?} added {added} multi {multi} scale {scale} turbulence {turbulence}");
+                if at(0.0).0 != 0.0 {
+                    wrong.push(format!("{what}: changed at no amount"));
+                }
+                let (half, full) = (at(0.5), at(1.0));
+                println!("{kind:?} {added:6} {multi:6} {scale:6.1} {turbulence:11.1} {:5.1} {:5.1}", half.0, full.0);
+                if half.0 < 4.0 {
+                    wrong.push(format!("{what}: half the amount changes a pixel by {} on average", half.0));
+                }
+                // the full amount half as strong again, or (with most pixels already black or
+                // white) a fifth of the way on to all of them, within half a level
+                if full.0 + 0.5 < (half.0 * 1.5).min(half.0 + (128.0 - half.0) * 0.2) {
+                    wrong.push(format!("{what}: the full amount ({}) little more than half ({})", full.0, half.0));
+                }
+                // (clouds lighten as much as they darken, over many lumps; billows darken and
+                // ridges lighten, and at the largest scales the canvas takes one lump's shade)
+                let even = kind == NoiseKind::Clouds && scale <= 0.5;
+                for (name, (_, uncovered, mean)) in [("half", half), ("full", full)] {
+                    if uncovered > 0 || (even && (mean - 128.0).abs() > 32.0) {
+                        wrong.push(format!("{what} at {name}: {uncovered} pixels uncovered, mean {mean}"));
+                    }
+                }
+            }
+        }
+    }
+    s.adjust_end(false);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_discarded_adjustment_is_no_step_and_keeps_redo() {
     let Some(s) = session(100, 200) else { return };
@@ -7267,6 +8366,194 @@ fn an_adjustment_painted_on_and_clone() {
     assert!(pixel(&s, 70, 60)[1] > both[1] && pixel(&s, 70, 60)[1] < 255, "{:?}", pixel(&s, 70, 60));
 }
 
+/// Painting an adjustment on paints one mask for all its strokes: the sliders moved after two
+/// strokes painted at different values change both alike, undo and redo take back and bring back a
+/// stroke at a time with the adjustment still open, and it ends kept as one step or put back whole.
+#[test]
+fn every_stroke_painting_an_adjustment_on_follows_its_sliders() {
+    use crate::adjust_menu::Adjustment;
+    let Some(s) = session(100, 100) else { return };
+    s.set_brush_size(0.4);
+    s.set_color(1.0, 0.0, 0.0);
+    let dab = |x: f32| {
+        s.stroke_begin(PointerKind::Finger, vec![sample(x, 50.0, 0.0)]);
+        s.stroke_end(vec![]);
+    };
+    dab(30.0);
+    dab(70.0);
+    let red = [255, 0, 0, 255];
+    let both = |s: &CanvasSession| (pixel(s, 30, 50), pixel(s, 70, 50));
+    assert!(s.adjustment_start(Adjustment::Hsb));
+    s.adjustment_pencil(true);
+    // the first stroke at a sixth of a turn, the second at a third
+    s.adjustment_hsb(0.5 + 1.0 / 6.0, 0.5, 0.5);
+    dab(30.0);
+    let sixth = pixel(&s, 30, 50);
+    s.adjustment_hsb(0.5 + 1.0 / 3.0, 0.5, 0.5);
+    dab(70.0);
+    let (first, second) = both(&s);
+    println!("red {red:?}, a sixth of a turn {sixth:?}; then a third: first stroke {first:?}, second {second:?}");
+    assert_ne!(sixth, red, "the first stroke changed nothing");
+    assert_ne!(second, sixth, "the hue moved nothing");
+    // both show the hue as it is now, the first stroke too
+    assert_eq!(first, second, "the first stroke kept the hue it was painted at");
+    // and follow it on
+    s.adjustment_hsb(0.5 - 1.0 / 3.0, 0.5, 0.5);
+    let (first, back) = both(&s);
+    println!("a third of a turn back: first stroke {first:?}, second {back:?}");
+    assert_ne!(back, second);
+    assert_eq!(first, back, "the first stroke didn't follow the hue");
+    // undo takes back the last stroke only, and the adjustment stays open; redo brings it back
+    s.undo();
+    assert_eq!(both(&s), (back, red));
+    assert!(s.is_adjusting());
+    s.redo();
+    assert_eq!(both(&s), (back, back));
+    // both undone, the step before the adjustment is undone next (the red at 70), it still open
+    s.undo();
+    s.undo();
+    assert_eq!(both(&s), (red, red));
+    s.undo();
+    assert_eq!(both(&s), (red, [255, 255, 255, 255]));
+    assert!(s.is_adjusting());
+    s.redo();
+    assert_eq!(both(&s), (red, red));
+    // two strokes again, kept: one step
+    dab(30.0);
+    dab(70.0);
+    assert_eq!(both(&s), (back, back));
+    s.adjustment_end(true);
+    assert_eq!(both(&s), (back, back));
+    s.undo();
+    assert_eq!(both(&s), (red, red), "keeping it wasn't one step");
+    s.redo();
+    assert_eq!(both(&s), (back, back));
+    // cancelled, every stroke goes
+    assert!(s.adjustment_start(Adjustment::Hsb));
+    s.adjustment_pencil(true);
+    s.adjustment_hsb(0.5 + 1.0 / 6.0, 0.5, 0.5);
+    dab(30.0);
+    dab(70.0);
+    assert_ne!(both(&s), (back, back));
+    s.adjustment_end(false);
+    assert_eq!(both(&s), (back, back), "cancelling left strokes painted on");
+}
+
+/// Painting an adjustment on, Preview held shows the layer as it was under every stroke, through an
+/// undo and a redo of one too; let go, the adjustment again; Apply while it is held keeps the
+/// adjustment over every stroke, as one step.
+#[test]
+fn preview_held_while_painting_an_adjustment_on_shows_the_layer_as_it_was() {
+    use crate::adjust_menu::Adjustment;
+    let Some(s) = session(100, 100) else { return };
+    s.set_brush_size(0.4);
+    s.set_color(1.0, 0.0, 0.0);
+    let dab = |x: f32| {
+        s.stroke_begin(PointerKind::Finger, vec![sample(x, 50.0, 0.0)]);
+        s.stroke_end(vec![]);
+    };
+    dab(30.0);
+    dab(70.0);
+    let red = [255, 0, 0, 255];
+    let both = |s: &CanvasSession| (pixel(s, 30, 50), pixel(s, 70, 50));
+    assert!(s.adjustment_start(Adjustment::Hsb));
+    s.adjustment_pencil(true);
+    s.adjustment_hsb(0.5 + 1.0 / 3.0, 0.5, 0.5);
+    dab(30.0);
+    dab(70.0);
+    let (turned, _) = both(&s);
+    assert_ne!(turned, red);
+    assert_eq!(both(&s), (turned, turned));
+    s.adjustment_preview(true);
+    assert_eq!(both(&s), (red, red));
+    s.undo();
+    assert_eq!(both(&s), (red, red), "an undo showed the adjustment with Preview held");
+    s.redo();
+    assert_eq!(both(&s), (red, red), "a redo showed the adjustment with Preview held");
+    s.adjustment_preview(false);
+    assert_eq!(both(&s), (turned, turned));
+    s.adjustment_preview(true);
+    s.adjustment_apply();
+    assert!(!s.adjustment_shown().preview);
+    assert_eq!(both(&s), (turned, turned), "Apply with Preview held kept the layer as it was");
+    // (open again on what it kept, nothing changed: put back, it leaves that as it is)
+    s.adjustment_end(false);
+    assert_eq!(both(&s), (turned, turned));
+    s.undo();
+    assert_eq!(both(&s), (red, red));
+}
+
+/// Painting an adjustment on, each stroke's step keeps the mask only where the stroke reached (on a
+/// 64 pixel grid), not the canvas's whole mask; no more steps than the history holds are kept, and
+/// the strokes whose steps were let go stay painted on as undo takes back the rest. A stroke taken
+/// back as it is drawn (a second finger landing) comes off the mask alone.
+#[test]
+fn painting_an_adjustment_on_keeps_only_what_each_stroke_reached_to_undo_it() {
+    use crate::adjust_menu::Adjustment;
+    // the canvas four times the window; dabs wide enough that their middles are full (a dab a few
+    // pixels across, its edge read as a disc picture's is, falls a level short of it there)
+    let Some(s) = session(2048, 512) else { return };
+    s.set_brush_size(0.25);
+    s.set_color(1.0, 0.0, 0.0);
+    let dab = |x: f32| {
+        s.stroke_begin(PointerKind::Finger, vec![sample(x, 256.0, 0.0)]);
+        s.stroke_end(vec![]);
+    };
+    let spots = [50.0, 150.0, 250.0, 350.0, 450.0];
+    for x in spots {
+        dab(x);
+    }
+    let red = [255, 0, 0, 255];
+    let at = |s: &CanvasSession, x: f32| pixel(s, (x * 4.0) as u32, 1024);
+    assert!(spots.iter().all(|&x| at(&s, x) == red));
+    assert!(s.adjustment_start(Adjustment::Hsb));
+    s.adjustment_pencil(true);
+    s.adjustment_hsb(0.5 + 1.0 / 3.0, 0.5, 0.5);
+    dab(spots[0]);
+    let turned = at(&s, spots[0]);
+    assert_ne!(turned, red);
+    let (reached, bytes) = {
+        let st = s.shared.lock();
+        let canvas = st.canvas.as_ref().unwrap();
+        (canvas.last_stroke().unwrap().0, canvas.pencil_history_bytes())
+    };
+    // what the stroke reached grown out to the grid, at most 8 bytes a pixel (half floats)
+    let grid = |lo: i32, hi: i32| (hi + 63).div_euclid(64) * 64 - lo.div_euclid(64) * 64;
+    let most = grid(reached.x0, reached.x1) as u64 * grid(reached.y0, reached.y1) as u64 * 8;
+    let mask = 2048 * 2048 * 8;
+    println!("reached {reached:?}: its step keeps {bytes} bytes, at most {most}; the whole mask {mask}");
+    assert!(bytes > 0 && bytes <= most, "{bytes} kept for a stroke reaching {reached:?}");
+    assert!(bytes * 64 < mask, "{bytes} of {mask}");
+    // a stroke taken back as it goes leaves the mask as it was
+    s.stroke_begin(PointerKind::Finger, vec![sample(spots[1], 256.0, 0.0)]);
+    s.stroke_cancel();
+    assert_eq!((at(&s, spots[0]), at(&s, spots[1])), (turned, red));
+    // the history holding three steps: two strokes' let go, the newest three undone one by one
+    s.shared.lock().canvas.as_mut().unwrap().keep_steps(3);
+    for &x in &spots[1..] {
+        dab(x);
+    }
+    assert!(spots.iter().all(|&x| at(&s, x) == turned));
+    assert_eq!(s.shared.lock().canvas.as_ref().unwrap().pencil_steps(), (3, 0));
+    let kept = s.shared.lock().canvas.as_ref().unwrap().pencil_history_bytes();
+    println!("five strokes, three steps kept: {kept} bytes");
+    assert!(kept <= 3 * most, "{kept}");
+    for (n, &x) in spots.iter().enumerate().rev().take(3) {
+        s.undo();
+        assert_eq!(at(&s, x), red, "stroke {n} not undone");
+    }
+    // the two let go stay, and undo leaves them (and what came before) as they are
+    s.undo();
+    let shown: Vec<_> = spots.iter().map(|&x| at(&s, x)).collect();
+    assert_eq!(shown, [turned, turned, red, red, red]);
+    assert!(s.is_adjusting());
+    s.redo();
+    assert_eq!(at(&s, spots[2]), turned);
+    s.adjustment_end(true);
+    let shown: Vec<_> = spots.iter().map(|&x| at(&s, x)).collect();
+    assert_eq!(shown, [turned, turned, turned, red, red]);
+}
+
 #[test]
 fn newspaper_halftone_is_grey() {
     let Some(s) = session(100, 100) else { return };
@@ -7557,18 +8844,29 @@ fn a_held_stroke_snaps_to_a_shape_and_is_edited() {
     s.stroke_end(vec![]);
     // still open, and undo is there for it
     assert!(s.info().can_undo);
-    // shown as a circle, then a handle dragged
+    // shown as a circle, then a handle dragged: the opposite handle stays where it was and the
+    // other axis keeps its length, so the circle becomes an ellipse
     let circle = s.quickshape_choose(QuickShapeKind::Circle).unwrap();
     assert_eq!(circle.kind, QuickShapeKind::Circle);
     let moved = s.quickshape_move_handle(0, 190.0, 100.0).unwrap();
     assert!((moved.handles[0] - 190.0).abs() < 1.0, "{:?}", moved.handles);
+    assert_eq!(moved.kind, QuickShapeKind::Ellipse);
+    let (fixed_x, fixed_y) = (circle.handles[4], circle.handles[5]);
+    assert!(
+        (moved.handles[4] - fixed_x).abs() < 0.5 && (moved.handles[5] - fixed_y).abs() < 0.5,
+        "{:?}",
+        moved.handles
+    );
     s.quickshape_done();
     assert!(s.quickshape_info().is_none());
-    // the circle's edge is painted, its middle is not
-    assert_eq!(pixel(&s, 10, 100)[0], 0);
-    assert_eq!(pixel(&s, 100, 100), [255, 255, 255, 255]);
-    s.undo();
+    // the ellipse's edge is painted where the opposite handle stayed, its middle is not, and it
+    // reaches no further left than that (grown about its centre, it reached x = 10)
+    let (edge, middle) = (fixed_x.round() as u32, ((fixed_x + 190.0) / 2.0).round() as u32);
+    assert_eq!(pixel(&s, edge, 100)[0], 0);
+    assert_eq!(pixel(&s, middle, 100), [255, 255, 255, 255]);
     assert_eq!(pixel(&s, 10, 100), [255, 255, 255, 255]);
+    s.undo();
+    assert_eq!(pixel(&s, edge, 100), [255, 255, 255, 255]);
     // a scribble too short to be anything does not snap
     s.stroke_begin(PointerKind::Finger, vec![sample(10.0, 10.0, 0.0)]);
     assert!(s.quickshape_hold().is_none());
@@ -7751,7 +9049,7 @@ fn a_long_wet_stroke_made_a_shape_is_laid_quickly_and_never_breaks() {
         for k in 0..6 {
             let t = std::time::Instant::now();
             s.quickshape_move(400.0, 400.0, 400.0 + k as f32 * 3.0, 400.0 + k as f32 * 2.0);
-            s.shared.lock().draw_moved_shape();
+            s.shared.lock().draw_shape_now();
             finish(&s);
             moves.push(t.elapsed().as_secs_f64() * 1000.0);
         }
@@ -7759,7 +9057,7 @@ fn a_long_wet_stroke_made_a_shape_is_laid_quickly_and_never_breaks() {
         let (hx, hy) = (info.handles[0], info.handles[1]);
         for k in 1..info.handles.len() / 2 {
             s.quickshape_move_handle(k as u32, hx, hy);
-            s.shared.lock().draw_moved_shape();
+            s.shared.lock().draw_shape_now();
             finish(&s);
         }
         s.quickshape_done();
@@ -7893,14 +9191,16 @@ fn a_shape_still_held_follows_the_pen_and_a_finger_snaps_it() {
     let moved = s.quickshape_info().unwrap();
     assert!((moved.handles[2] - 80.0).abs() < 1.0 && (moved.handles[3] - 160.0).abs() < 1.0, "{:?}", moved.handles);
     assert!((moved.handles[0] - 20.0).abs() < 1.0 && (moved.handles[1] - 100.0).abs() < 1.0);
-    // a finger down: the angle in 15 degree steps (45 already is one)
+    // a finger tapped: the angle in 15 degree steps (45 already is one), and still once it lifts
     assert!((angle(&s.quickshape_finger(true).unwrap()) - 45.0).abs() < 0.5);
+    assert!((angle(&s.quickshape_finger(false).unwrap()) - 45.0).abs() < 0.5);
     s.stroke_add(vec![sample(150.0, 130.0, 450.0)]);
     assert!((angle(&s.quickshape_info().unwrap()) - 15.0).abs() < 0.5);
-    // lifted: back to following the pen freely (about 13 degrees)
-    let free = s.quickshape_finger(false).unwrap();
+    // tapped again: back to following the pen freely (about 13 degrees)
+    let free = s.quickshape_finger(true).unwrap();
     assert!((free.handles[2] - 150.0).abs() < 1.0 && (free.handles[3] - 130.0).abs() < 1.0, "{:?}", free.handles);
-    // down again, and the pen lifts first: the stepped line is kept
+    s.quickshape_finger(false);
+    // tapped once more, and the pen lifts: the stepped line is kept
     let on = s.quickshape_finger(true).unwrap();
     assert!((angle(&on) - 15.0).abs() < 0.5);
     s.stroke_end(vec![]);
@@ -7909,19 +9209,23 @@ fn a_shape_still_held_follows_the_pen_and_a_finger_snaps_it() {
     assert_eq!(s.quickshape_info().unwrap().handles, on.handles);
     assert_eq!(s.quickshape_finger(false).unwrap().handles, on.handles);
     s.quickshape_done();
-    // a held ellipse near round is a circle while a finger is down
+    // a held ellipse near round (its long axis less than half as long again as its short) is a
+    // circle once a finger taps, an ellipse again at the next tap, as the tester's video shows
     let pts: Vec<PenSample> = (0..=60)
         .map(|i| {
             let t = i as f32 / 60.0 * std::f32::consts::TAU;
-            sample(100.0 + 60.0 * t.cos() + 2.0 * (7.0 * t).sin(), 100.0 + 40.0 * t.sin(), f64::from(i) * 8.0)
+            sample(100.0 + 60.0 * t.cos() + 2.0 * (7.0 * t).sin(), 100.0 + 45.0 * t.sin(), f64::from(i) * 8.0)
         })
         .collect();
     s.stroke_begin(PointerKind::Finger, pts[..1].to_vec());
     s.stroke_add(pts[1..].to_vec());
     assert_eq!(s.quickshape_hold().unwrap().kind, QuickShapeKind::Ellipse);
     assert_eq!(s.quickshape_finger(true).unwrap().kind, QuickShapeKind::Circle);
+    assert_eq!(s.quickshape_finger(false).unwrap().kind, QuickShapeKind::Circle);
+    assert_eq!(s.quickshape_finger(true).unwrap().kind, QuickShapeKind::Ellipse);
     assert_eq!(s.quickshape_finger(false).unwrap().kind, QuickShapeKind::Ellipse);
     assert_eq!(s.quickshape_finger(true).unwrap().kind, QuickShapeKind::Circle);
+    s.quickshape_finger(false);
     s.stroke_end(vec![]);
     assert_eq!(s.quickshape_info().unwrap().kind, QuickShapeKind::Circle);
     s.quickshape_done();
@@ -8356,7 +9660,7 @@ fn panels_opened_while_recording_add_no_frame() {
 /// The graphics device lost as a frame is read back (or before): no frame, and nothing panics,
 /// whether the read was started before the loss or after it.
 /// A window `side` pixels square to draw frames into, as the apps draw them.
-fn window_view(s: &CanvasSession, side: u32) -> procraft_gpu::wgpu::TextureView {
+pub(crate) fn window_view(s: &CanvasSession, side: u32) -> procraft_gpu::wgpu::TextureView {
     use procraft_gpu::wgpu;
     let gpu = s.shared.lock().gpu.clone().unwrap();
     gpu.device
@@ -8574,10 +9878,469 @@ fn the_reference_windows_read_of_the_canvas_leaves_a_strokes_end_to_the_frames()
     assert_eq!(gpu.errors(), 0);
 }
 
+/// Watches `s`'s canvas from a thread of its own until `done`: how long each take of it waited, at
+/// most (a touch on the app's thread waits so).
+fn watch_waits(
+    s: &std::sync::Arc<CanvasSession>,
+    done: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<std::time::Duration> {
+    let (s, done) = (std::sync::Arc::clone(s), std::sync::Arc::clone(done));
+    std::thread::spawn(move || {
+        let mut most = std::time::Duration::ZERO;
+        while !done.load(std::sync::atomic::Ordering::Relaxed) {
+            let asked = std::time::Instant::now();
+            drop(s.shared.lock());
+            most = most.max(asked.elapsed());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        most
+    })
+}
+
+/// The Layers panel's reads after a stroke whose end the frames lay a share at a time (its layers'
+/// versions, then the stroke's layer's thumbnail, each from a thread of the app's own) wait for
+/// the frames with the canvas let go, rather than laying the rest at once in their hold of it: a
+/// heavy brush's end so laid held the canvas 13 s on a tester's phone, and the app's thread, waiting
+/// on it, was ended as not responding. They then read the stroke with its end. The picture the
+/// artwork closes with, asked for on the app's own thread, is taken as it shows, the end left to
+/// the frames. Printed: the longest a take of the canvas waited meanwhile, and how many frames
+/// laid the end.
+#[test]
+fn the_layers_panels_reads_leave_a_strokes_end_to_the_frames() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let Some(s) = session(512, 512) else { return };
+    let Some((set, index)) = library_brush(&s, |b| b.name == "Easterly") else { return };
+    assert!(s.select_brush(set, index));
+    s.set_brush_size(1.0);
+    // (the reads wait for the frames however slow a busy machine makes them: what they do when
+    // the wait runs out is `reads_beside_frames_still_laying_give_the_picture_as_it_showed_or_none`)
+    s.shared.set_read_wait(Duration::from_secs(120));
+    // the end laid whole again (as one its end taper reaches back over is), a piece at each frame
+    s.shared.lock().canvas.as_mut().unwrap().set_relay_at_once(Duration::ZERO);
+    s.shared.lock().canvas.as_mut().unwrap().lay_ends_whole(true);
+    let gpu = s.shared.lock().gpu.clone().unwrap();
+    let view = window_view(&s, 512);
+    let frame = || {
+        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        s.draw(&view, format, (512, 512), procraft_engine::profile::Profile::Srgb, Instant::now());
+        gpu.flush();
+    };
+    let lays = || s.shared.lock().canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames);
+    let unshown = || s.shared.lock().canvas.as_deref().map_or(0, procraft_gpu::Canvas::laid_unshown);
+    let stroke = |y: f32, from: f64| {
+        s.stroke_begin(PointerKind::Stylus, vec![sample(40.0, y, from)]);
+        for i in 1..60 {
+            let x = 40.0 + i as f32 * 7.0;
+            s.stroke_add(vec![PenSample {
+                pressure: 0.5,
+                ..sample(x, y + (x / 40.0).sin() * 60.0, from + i as f64 * 8.0)
+            }]);
+            if i % 2 == 0 {
+                frame();
+            }
+        }
+        s.stroke_end(vec![]);
+        frame();
+    };
+    stroke(200.0, 0.0);
+    assert!(lays(), "the stroke's end is laid over frames");
+    let current = s.layers().into_iter().find(|l| l.current).unwrap().id;
+    let laid_at_once = unshown();
+    // the picture the artwork closes with, asked for on the app's own thread: as it shows, at once,
+    // the end left to the frames
+    let closing = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.canvas_thumbnail(64))
+    };
+    assert!(closing.join().unwrap().is_some(), "a closing picture");
+    assert!(lays(), "the closing picture laid the stroke's end at once");
+    assert_eq!(unshown(), laid_at_once, "laid at once by the closing picture");
+    let reader = {
+        let s = Arc::clone(&s);
+        std::thread::Builder::new()
+            .name("layers reader".into())
+            .spawn(move || (s.layer_versions(), s.layer_thumbnail(current, 64)))
+            .unwrap()
+    };
+    // once the reads have taken the canvas (nothing else takes it meanwhile, no frame drawn): they
+    // left the end to the frames, whatever the machine's load (counted, not timed)
+    while s.shared.holder.thread().as_deref() != Some("layers reader") && !reader.is_finished() {
+        std::thread::yield_now();
+    }
+    assert!(lays(), "the reads left the stroke's end to the frames");
+    assert_eq!(unshown(), laid_at_once, "laid at once by the reads");
+    let done = Arc::new(AtomicBool::new(false));
+    let watcher = watch_waits(&s, &done);
+    let mut frames = 0;
+    while lays() && frames < 1000 {
+        frame();
+        frames += 1;
+    }
+    let (versions, thumbnail) = reader.join().unwrap();
+    done.store(true, Ordering::Relaxed);
+    let waited = watcher.join().unwrap();
+    println!(
+        "the stroke's end laid over {frames} frames, then read; a take of the canvas waited {:.1} ms at most meanwhile",
+        waited.as_secs_f64() * 1000.0
+    );
+    assert!(frames > 1, "laid over {frames} frames");
+    assert_eq!(unshown(), laid_at_once, "laid at once by the reads");
+    // what they read is the stroke with its end: as the canvas reads now
+    assert_eq!(versions, s.layer_versions());
+    assert_eq!(thumbnail.map(|t| t.rgba), s.layer_thumbnail(current, 64).map(|t| t.rgba));
+
+    assert_eq!(gpu.errors(), 0);
+}
+
+/// Heavy strokes on a GPU as slow as a phone's (the system's software GPU; `HOLDS_GPU=hw` for the
+/// PC's own), the canvas drawn on its own thread as the apps draw it (each frame's GPU work waited
+/// for), the Layers panel open: after each stroke its layers' versions and the stroke's layer's
+/// thumbnail are read from a thread of their own, as the app reads them, while a stand-in for the
+/// app's thread takes the canvas every few milliseconds. Printed: the longest a frame held the
+/// canvas, the longest the app's thread waited for it, and how long the reads took. `HOLDS_BRUSH`
+/// names the brush (Shorewalker: wet paint with a second), `HOLDS_SECONDS` each stroke's length
+/// (1.5), `HOLDS_STROKES` how many (3), `HOLDS_CANVAS` its side (1024). Run with `--ignored
+/// --nocapture`, alone.
+#[test]
+#[ignore]
+fn heavy_strokes_with_the_layers_panel_open_on_a_slow_gpu() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let env = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_owned());
+    let gpu = if env("HOLDS_GPU", "software") == "hw" { Gpu::headless() } else { Gpu::headless_software_old() };
+    let Ok(gpu) = gpu else { return eprintln!("skipped: no such GPU") };
+    let side: u32 = env("HOLDS_CANVAS", "1024").parse().unwrap_or(1024);
+    let seconds: f64 = env("HOLDS_SECONDS", "1.5").parse().unwrap_or(1.5);
+    let strokes: usize = env("HOLDS_STROKES", "3").parse().unwrap_or(3);
+    let name = env("HOLDS_BRUSH", "Shorewalker");
+    let s = session_on(gpu.clone(), side, side);
+    let Some((set, index)) = library_brush(&s, |b| b.name == name) else { return eprintln!("no brush {name}") };
+    assert!(s.select_brush(set, index));
+    s.set_brush_size(1.0);
+    let stop = Arc::new(AtomicBool::new(false));
+    // the frames, each one's hold of the canvas
+    let frames = {
+        let (s, stop, gpu) = (Arc::clone(&s), Arc::clone(&stop), gpu.clone());
+        std::thread::spawn(move || {
+            let view = window_view(&s, side);
+            let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
+            let mut held = Duration::ZERO;
+            let mut count = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                let started = Instant::now();
+                s.draw(&view, format, (side, side), procraft_engine::profile::Profile::Srgb, started);
+                held = held.max(started.elapsed());
+                gpu.flush();
+                count += 1;
+                std::thread::sleep(Duration::from_millis(8).saturating_sub(started.elapsed()));
+            }
+            (held, count)
+        })
+    };
+    // the app's thread, as a touch or the interface's call takes the canvas
+    let app = {
+        let (s, stop) = (Arc::clone(&s), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut most = Duration::ZERO;
+            while !stop.load(Ordering::Relaxed) {
+                let asked = Instant::now();
+                drop(s.shared.lock());
+                most = most.max(asked.elapsed());
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            most
+        })
+    };
+    let current = s.layers().into_iter().find(|l| l.current).unwrap().id;
+    let mut reads = Vec::new();
+    let begun = Instant::now();
+    for k in 0..strokes {
+        let events = (seconds * 240.0) as usize;
+        let t0 = begun.elapsed().as_secs_f64() * 1000.0;
+        let at = |e: usize| {
+            let t = e as f32 * 4.17 / 1000.0;
+            let along = (t * 1500.0) % (2.0 * (side as f32 - 200.0));
+            let x = 100.0 + if along < side as f32 - 200.0 { along } else { 2.0 * (side as f32 - 200.0) - along };
+            PenSample {
+                pressure: 0.4 + 0.5 * (t * 9.0).sin().abs(),
+                ..sample(
+                    x,
+                    side as f32 / 2.0 + (t * 7.0 + k as f32).sin() * side as f32 / 3.0,
+                    t0 + f64::from(t) * 1000.0,
+                )
+            }
+        };
+        let started = Instant::now();
+        s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+        for e in 1..=events {
+            s.stroke_add(vec![at(e)]);
+            let due = started + Duration::from_secs_f64(e as f64 * 4.17 / 1000.0);
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+        s.stroke_end(vec![]);
+        // the Layers panel's reads as the stroke ends
+        let reader = {
+            let s = Arc::clone(&s);
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let _ = s.layer_versions();
+                let _ = s.layer_thumbnail(current, 64);
+                started.elapsed()
+            })
+        };
+        reads.push(reader.join().unwrap());
+    }
+    // all laid
+    let lifted = Instant::now();
+    while s.shared.lock().canvas.as_deref().is_some_and(|c| c.wants_render() || c.lays_over_frames())
+        && lifted.elapsed() < Duration::from_secs(120)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    stop.store(true, Ordering::Relaxed);
+    let ((held, count), waited) = (frames.join().unwrap(), app.join().unwrap());
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    println!(
+        "{:?} {name}, {strokes} strokes of {seconds} s on {side}²: a frame held the canvas {:.0} ms at most ({count} frames); \
+         the app's thread waited {:.0} ms at most; the reads took {} ms; all laid {:.0} ms after the last",
+        gpu.adapter.get_info().backend,
+        ms(held),
+        ms(waited),
+        reads.iter().map(|d| format!("{:.0}", ms(*d))).collect::<Vec<_>>().join(", "),
+        ms(lifted.elapsed())
+    );
+    assert_eq!(gpu.errors(), 0);
+}
+
+/// Queues work for `s`'s GPU that takes it a while (the canvas composited again over and over),
+/// sent and not waited for, as a weak GPU still drawing the frames before is: how long it took,
+/// once it is done.
+fn keep_gpu_busy(s: &CanvasSession, renders: usize) -> std::sync::mpsc::Receiver<std::time::Instant> {
+    let mut guard = s.shared.lock();
+    let st = &mut *guard;
+    let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+    for _ in 0..renders {
+        canvas.invalidate();
+        canvas.render(gpu, &mut st.doc, None);
+    }
+    let (done, finished) = std::sync::mpsc::channel();
+    gpu.queue.on_submitted_work_done(move || {
+        let _ = done.send(std::time::Instant::now());
+    });
+    finished
+}
+
+/// The eyedropper's read and a layer's thumbnail, with the GPU still busy with what came before
+/// (a weak GPU's frames), hold the canvas only to start their copies and wait for them with it let
+/// go: the eyedropper read its window back in its hold, the frames and touches waiting behind it
+/// as long as the GPU took. Since the queue keeps the GPU within so many submissions of what is
+/// sent, the read's own submissions waited in its hold for the older half of the backlog (here, of
+/// the renders keeping the GPU busy): that wait is now made before the canvas is taken. Each read is
+/// made once first, so that what its first makes (its target's pipelines, the CPU's work, a while on
+/// a loaded machine) isn't taken for a wait. Bound: a take of the canvas meanwhile waits at most
+/// half as long as the read takes (when the GPU's work takes long enough to tell: 20 ms or more).
+/// Printed: both times for each read.
+#[test]
+fn reads_wait_for_the_gpus_copy_with_the_canvas_let_go() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let Some(s) = session(4096, 1024) else { return };
+    // something painted, to read
+    s.stroke_begin(PointerKind::Stylus, vec![sample(100.0, 100.0, 0.0)]);
+    s.stroke_add(vec![sample(900.0, 900.0, 50.0)]);
+    s.stroke_end(vec![sample(900.0, 900.0, 60.0)]);
+    let current = s.layers().into_iter().find(|l| l.current).unwrap().id;
+    // as many renders as take the GPU about a third of a second
+    let gpu = s.shared.lock().gpu.clone().unwrap();
+    let mut renders = 8;
+    loop {
+        let started = Instant::now();
+        let finished = keep_gpu_busy(&s, renders);
+        let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::wait_indefinitely());
+        let took = finished.recv().map_or(Duration::ZERO, |at| at - started);
+        if took >= Duration::from_millis(300) || renders >= 4096 {
+            println!("{renders} renders keep the GPU busy {:.0} ms", took.as_secs_f64() * 1000.0);
+            break;
+        }
+        renders *= 2;
+    }
+    type Read = Box<dyn Fn(&CanvasSession) -> bool + Send + Sync>;
+    let reads: [(&str, Read); 2] = [
+        ("the eyedropper's read", Box::new(|s| s.pick(500.0, 500.0, 64).is_some())),
+        ("a layer's thumbnail", Box::new(move |s| s.layer_thumbnail(current, 64).is_some())),
+    ];
+    for (name, read) in reads {
+        assert!(read(&s), "{name} read nothing");
+        let read = Arc::new(read);
+        let _ = keep_gpu_busy(&s, renders);
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = watch_waits(&s, &done);
+        // (the GPU's work polled for meanwhile, as the render thread's looks at it do)
+        let reader = {
+            let (s, read) = (Arc::clone(&s), Arc::clone(&read));
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let ok = read(&s);
+                (ok, started.elapsed())
+            })
+        };
+        while !reader.is_finished() {
+            let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::Poll);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (ok, took) = reader.join().unwrap();
+        done.store(true, Ordering::Relaxed);
+        let waited = watcher.join().unwrap();
+        println!(
+            "{name}: took {:.1} ms, a take of the canvas waited {:.1} ms at most meanwhile",
+            took.as_secs_f64() * 1000.0,
+            waited.as_secs_f64() * 1000.0
+        );
+        assert!(ok, "{name} read nothing");
+        if took >= Duration::from_millis(20) {
+            assert!(waited * 2 <= took, "{name} held the canvas through the GPU's wait: {waited:?} of {took:?}");
+        }
+    }
+    assert_eq!(gpu.errors(), 0);
+}
+
+/// Reads beside frames that are still laying a stroke's end when their wait runs out (frames held
+/// up, here never drawn again, as a GPU far behind; the wait made short so that it runs out at
+/// once) never give a picture that didn't show: a layer's thumbnail and a frame's picture are none
+/// (the layer half laid again; the app keeps the one it has), the closing picture and the Reference
+/// window's are the canvas as it last showed, and nothing is laid at once. A canvas whose composite
+/// was never made (made anew after its device was lost, its first frame to come) gives none, never
+/// its blank. Before, the layer was read half laid, and the blank composite read as a picture.
+#[test]
+fn reads_beside_frames_still_laying_give_the_picture_as_it_showed_or_none() {
+    use std::time::{Duration, Instant};
+    let Some(s) = session(256, 256) else { return };
+    let Some((set, index)) = library_brush(&s, |b| b.name == "Easterly") else { return };
+    assert!(s.select_brush(set, index));
+    s.set_brush_size(1.0);
+    s.shared.set_read_wait(Duration::from_millis(30));
+    // the end laid whole again (as one its end taper reaches back over is), a piece at each frame
+    s.shared.lock().canvas.as_mut().unwrap().set_relay_at_once(Duration::ZERO);
+    s.shared.lock().canvas.as_mut().unwrap().lay_ends_whole(true);
+    let gpu = s.shared.lock().gpu.clone().unwrap();
+    let view = window_view(&s, 256);
+    let frame = || {
+        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        s.draw(&view, format, (256, 256), procraft_engine::profile::Profile::Srgb, Instant::now());
+        gpu.flush();
+    };
+    let lays = || s.shared.lock().canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames);
+    let unshown = || s.shared.lock().canvas.as_deref().map_or(0, procraft_gpu::Canvas::laid_unshown);
+    let stroke = |y: f32, from: f64| {
+        s.stroke_begin(PointerKind::Stylus, vec![sample(20.0, y, from)]);
+        for i in 1..30 {
+            let x = 20.0 + i as f32 * 7.0;
+            s.stroke_add(vec![PenSample {
+                pressure: 0.5,
+                ..sample(x, y + (x / 30.0).sin() * 20.0, from + i as f64 * 8.0)
+            }]);
+            if i % 2 == 0 {
+                frame();
+            }
+        }
+        s.stroke_end(vec![]);
+        frame();
+    };
+    // a stroke laid whole by the frames, then another whose end they are still laying
+    stroke(70.0, 0.0);
+    let mut frames = 0;
+    while lays() && frames < 1000 {
+        frame();
+        frames += 1;
+    }
+    stroke(170.0, 1000.0);
+    assert!(lays(), "the second stroke's end is laid over frames");
+    // the frames are another thread's, drawn a moment ago and no more
+    let other = std::thread::spawn(|| std::thread::current().id()).join().unwrap();
+    let fresh = || {
+        let mut st = s.shared.lock();
+        st.frame_thread = Some(other);
+        st.frame_drawn_at = Some(Instant::now());
+    };
+    fresh();
+    let shown = {
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        canvas.start_composite_thumbnail_as_laid(gpu, 64).pixels().unwrap().rgba
+    };
+    assert!(shown.chunks(4).any(|p| p[0] < 200), "the first stroke shows");
+    let current = s.layers().into_iter().find(|l| l.current).unwrap().id;
+    let laid_at_once = unshown();
+    fresh();
+    let versions = s.layer_versions();
+    assert!(versions.iter().any(|v| v.id == current));
+    fresh();
+    assert_eq!(s.layer_thumbnail(current, 64).map(|t| t.rgba.len()), None, "a layer's thumbnail half laid");
+    fresh();
+    assert_eq!(s.frame_thumbnail(current, 64).map(|t| t.rgba.len()), None, "a frame's picture half laid");
+    fresh();
+    assert_eq!(s.canvas_thumbnail(64).map(|t| t.rgba), Some(shown.clone()), "the closing picture as it showed");
+    fresh();
+    assert_eq!(s.reference_canvas(64).map(|t| t.rgba), Some(shown), "the reference picture as it showed");
+    assert!(lays(), "the reads laid the end at once");
+    assert_eq!(unshown(), laid_at_once, "laid at once by the reads");
+
+    // a canvas whose composite was never made, its work queued, frames drawn on another thread
+    let Some(t) = session(256, 256) else { return };
+    t.shared.set_read_wait(Duration::from_millis(30));
+    t.stroke_begin(PointerKind::Stylus, vec![sample(20.0, 60.0, 0.0)]);
+    t.stroke_add(vec![sample(200.0, 60.0, 50.0)]);
+    t.stroke_end(vec![sample(220.0, 60.0, 60.0)]);
+    let blank = || {
+        let mut st = t.shared.lock();
+        st.frame_thread = Some(other);
+        st.frame_drawn_at = Some(Instant::now());
+        assert!(st.paced_work_waiting(), "work waits for the frames");
+        assert!(!st.composite_shown(), "the composite was never made");
+    };
+    blank();
+    assert_eq!(t.canvas_thumbnail(64).map(|p| p.rgba.len()), None, "a closing picture of a blank composite");
+    blank();
+    assert_eq!(t.reference_canvas(64).map(|p| p.rgba.len()), None, "a reference picture of a blank composite");
+    assert_eq!(gpu.errors(), 0);
+}
+
+/// The eyedropper with no frames being drawn reads the canvas with all that waits laid, however
+/// slow the machine: its own render, timed as a frame's, laid only the first lot of a stroke where
+/// recording it took long (a busy machine; here it is given no time at all), and the colour read
+/// was the paper's white where the rest of the stroke was still to come, then black at the next
+/// pick at the same spot (as a test saw on a loaded machine).
+#[test]
+fn the_eyedropper_reads_the_whole_stroke_however_long_its_recording_takes() {
+    let Some(s) = session(200, 200) else { return };
+    s.shared.lock().canvas.as_mut().unwrap().set_record_most(std::time::Duration::ZERO);
+    s.set_color(0.0, 0.0, 0.0);
+    s.stroke_begin(PointerKind::Stylus, vec![sample(20.0, 50.0, 0.0)]);
+    for k in 0..6 {
+        let from = 20.0 + k as f32 * 30.0;
+        s.stroke_add((1..=5).map(|i| sample(from + i as f32 * 6.0, 50.0, f64::from(k * 5 + i) * 8.0)).collect());
+    }
+    s.stroke_end(vec![sample(200.0, 50.0, 260.0)]);
+    let first = s.pick(160.0, 50.0, 21).unwrap().rgb;
+    let again = s.pick(160.0, 50.0, 21).unwrap().rgb;
+    assert_eq!(first, again, "the same spot read twice");
+    assert_eq!(first, Some(0), "the stroke's black there");
+}
+
 /// A time-lapse frame asked for while the frames lay one stroke's end, the pen already on the
-/// next, is taken once that end is laid: the open stroke's work, which comes as the pen moves,
-/// isn't waited for (a read waited for that stroke to end, up to three seconds, and then took part
-/// of it). Bound: kept within a second, while the next stroke is still being drawn (for 2.5 s).
+/// next, is taken by the frame that lays the last of that end: the open stroke's work, which comes
+/// as the pen moves, isn't waited for (a read waited for that stroke to end, up to three seconds,
+/// and then took part of it), nor is the frame taken before that end is laid. Counted in frames,
+/// not time: laid a piece a frame here, the end's pieces are as small as the GPU's pace seen, which
+/// a busy machine slows (with frames of 16 ms it took 79 frames, 1.75 s, against 35 frames and a
+/// quarter of a second on a quiet one, and a check run beside a build failed a bound of a second).
+/// Bound: taken by the frame that lays the end, or the one after, and kept, the next stroke still
+/// being drawn.
 #[test]
 fn a_time_lapse_frame_waits_for_an_ended_strokes_end_not_the_stroke_begun_after_it() {
     use std::time::{Duration, Instant};
@@ -8617,13 +10380,23 @@ fn a_time_lapse_frame_waits_for_an_ended_strokes_end_not_the_stroke_begun_after_
     let lapse = crate::TimeLapse::new(dir.to_string_lossy().into_owned());
     assert!(s.record_time_lapse(std::sync::Arc::clone(&lapse)));
     let started = Instant::now();
-    let (mut events, mut kept_at) = (0, None);
-    while started.elapsed() < Duration::from_millis(2500) {
+    let (mut frames, mut end_laid, mut taken, mut kept_at) = (0, None, None, None);
+    // the pen goes on as each frame is drawn (the open stroke always has work queued) until the
+    // frame is kept, for a while at most
+    while kept_at.is_none() && started.elapsed() < Duration::from_secs(30) {
         frame();
-        // the pen goes on as each frame is drawn: the open stroke always has work queued
-        events += 1;
-        s.stroke_add(vec![at(events, 350.0)]);
-        if kept_at.is_none() && lapse.count() > 0 {
+        frames += 1;
+        {
+            let st = s.shared.lock();
+            if end_laid.is_none() && !st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames) {
+                end_laid = Some(frames);
+            }
+            if taken.is_none() && st.lapse_wanted.is_none() {
+                taken = Some(frames);
+            }
+        }
+        s.stroke_add(vec![at(frames, 350.0)]);
+        if lapse.count() > 0 {
             kept_at = Some(started.elapsed());
         }
         std::thread::sleep(Duration::from_millis(4));
@@ -8633,10 +10406,148 @@ fn a_time_lapse_frame_waits_for_an_ended_strokes_end_not_the_stroke_begun_after_
         frame();
     }
     let _ = std::fs::remove_dir_all(&dir);
-    println!("the time-lapse frame kept after {kept_at:?} of the next stroke's 2.5 s ({events} pen events)");
-    let kept_at = kept_at.expect("the frame kept while the next stroke was being drawn");
-    assert!(kept_at < Duration::from_secs(1), "{kept_at:?}");
+    println!(
+        "the end laid by the next stroke's frame {end_laid:?}, the time-lapse frame taken by frame {taken:?} and \
+         kept after {kept_at:?} ({frames} frames)"
+    );
+    let end_laid = end_laid.expect("the end laid while the next stroke was being drawn");
+    let taken = taken.expect("the frame taken while the next stroke was being drawn");
+    assert!(kept_at.is_some(), "the frame kept while the next stroke was being drawn");
+    assert!(taken >= end_laid, "taken by frame {taken}, before the end was laid (frame {end_laid})");
+    assert!(taken <= end_laid + 1, "taken by frame {taken}, the end laid by frame {end_laid}");
     assert_eq!(gpu.errors(), 0);
+}
+
+/// A time-lapse frame asked for as a stroke ends whose parts hold back what their end tapers
+/// change (see `StrokeBuilder::hold_end`), the pen already on the next, shows that stroke's whole
+/// end, its held stamps among it, as it is once all is laid; and is taken by the frame that lays
+/// it, the next stroke still being drawn. Its end laid only as the rest of it (its held stamps,
+/// staying in their tip until then, laid for good as it ends), and laid whole again a piece a
+/// frame. A dual brush built up by its rule (Ironwood) given a thinning end taper, 60 px across;
+/// the frame's rows above the next stroke against a frame taken once both strokes are laid.
+#[test]
+fn a_time_lapse_frame_shows_a_held_end_whole_and_never_waits_for_the_next_stroke() {
+    use std::time::{Duration, Instant};
+    for whole in [false, true] {
+        let Some(s) = session(512, 512) else { return };
+        let Some((set, index)) = library_brush(&s, |b| b.name == "Ironwood") else { return };
+        assert!(s.select_brush(set, index));
+        {
+            let mut st = s.shared.lock();
+            let Some(brush) = st.brush_mut(ToolKind::Paint) else { return };
+            let taper = procraft_engine::brush::Taper { start: 0.0, end: 0.2, size: 0.6, opacity: 0.0 };
+            let given = |part: &mut procraft_engine::brush::Brush| {
+                part.pen_taper = taper.clone();
+                part.set_setting("pen_taper_pressure", 0.0);
+            };
+            given(brush);
+            if let Some(second) = brush.secondary.as_deref_mut() {
+                given(second);
+            }
+            st.load_brush_pictures();
+        }
+        crate::big_pictures::wait_for_big_pictures(Duration::from_secs(60));
+        let brush = s.shared.lock().brush(ToolKind::Paint).clone();
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            if brush.diameter(mid) < 60.0 { lo = mid } else { hi = mid }
+        }
+        s.set_brush_size(hi);
+        s.set_color(0.2, 0.3, 0.8);
+        {
+            let mut st = s.shared.lock();
+            let c = st.canvas.as_mut().unwrap();
+            c.set_relay_at_once(Duration::ZERO);
+            c.lay_ends_whole(whole);
+        }
+        let gpu = s.shared.lock().gpu.clone().unwrap();
+        let view = window_view(&s, 512);
+        let frame = || {
+            let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
+            s.draw(&view, format, (512, 512), procraft_engine::profile::Profile::Srgb, Instant::now());
+            gpu.flush();
+        };
+        let lays = || s.shared.lock().canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames);
+        let at = |i: usize, y: f32| {
+            let x = 60.0 + (i % 56) as f32 * 7.0;
+            PenSample { pressure: 0.6, ..sample(x, y + (x / 50.0).sin() * 30.0, i as f64 * 8.0) }
+        };
+        s.stroke_begin(PointerKind::Stylus, vec![at(0, 110.0)]);
+        let holds = s.shared.lock().canvas.as_deref().is_some_and(|c| c.holds_end(false) && c.holds_end(true));
+        if !holds {
+            return eprintln!("skipped: no end held back on this GPU");
+        }
+        for i in 1..56 {
+            s.stroke_add(vec![at(i, 110.0)]);
+            if i % 2 == 0 {
+                frame();
+            }
+        }
+        s.stroke_end(vec![]);
+        // the next stroke begun at once, below it, a time-lapse frame asked for meanwhile
+        s.stroke_begin(PointerKind::Stylus, vec![at(0, 400.0)]);
+        let dir = std::env::temp_dir().join(format!("procraft-lapse-held-{whole}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lapse = crate::TimeLapse::new(dir.to_string_lossy().into_owned());
+        assert!(s.record_time_lapse(std::sync::Arc::clone(&lapse)));
+        let started = Instant::now();
+        let (mut frames, mut end_laid, mut taken) = (0, None, None);
+        while lapse.count() == 0 && started.elapsed() < Duration::from_secs(30) {
+            frame();
+            frames += 1;
+            {
+                let st = s.shared.lock();
+                if end_laid.is_none() && !st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames) {
+                    end_laid = Some(frames);
+                }
+                if taken.is_none() && st.lapse_wanted.is_none() {
+                    taken = Some(frames);
+                }
+            }
+            s.stroke_add(vec![at(frames, 400.0)]);
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let kept = lapse.count();
+        s.stroke_end(vec![]);
+        while lays() {
+            frame();
+        }
+        frame();
+        // once all is laid, a frame of a time-lapse of its own
+        let later = std::env::temp_dir().join(format!("procraft-lapse-held-{whole}-laid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&later);
+        let laid = crate::TimeLapse::new(later.to_string_lossy().into_owned());
+        assert!(s.record_time_lapse(std::sync::Arc::clone(&laid)));
+        let again = Instant::now();
+        while laid.count() == 0 && again.elapsed() < Duration::from_secs(30) {
+            frame();
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let (asked, done) = (lapse.frame(0), laid.frame(0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&later);
+        println!(
+            "laid {}: the end laid by the next stroke's frame {end_laid:?}, the time-lapse frame taken by frame \
+             {taken:?} ({frames} frames)",
+            if whole { "whole again" } else { "as the rest" }
+        );
+        assert_eq!(kept, 1, "the frame kept while the next stroke was being drawn");
+        let (end_laid, taken) = (end_laid.expect("the end laid"), taken.expect("the frame taken"));
+        assert!(taken >= end_laid, "taken by frame {taken}, before the end was laid (frame {end_laid})");
+        assert!(taken <= end_laid + 1, "taken by frame {taken}, the end laid by frame {end_laid}");
+        let (asked, done) = (asked.expect("the frame asked for"), done.expect("the frame once all was laid"));
+        assert_eq!((asked.width, asked.height), (done.width, done.height));
+        // the rows the first stroke reaches and the next doesn't (it lies below 330 px)
+        let rows = (asked.width * 4) as usize * (224 * asked.height / 512) as usize;
+        let (a, d) = (&asked.rgba[..rows], &done.rgba[..rows]);
+        let inked = d.as_chunks::<4>().0.iter().filter(|p| p[..3].iter().any(|&v| v < 200)).count();
+        let apart = a.iter().zip(d).filter(|(x, y)| x != y).count();
+        println!("  the first stroke's rows: {inked} pixels inked, {apart} channels apart from once all was laid");
+        assert!(inked > 1000, "the first stroke shows ({inked} pixels inked)");
+        assert_eq!(apart, 0, "the frame asked for shows the first stroke as it is once all is laid");
+        assert_eq!(gpu.errors(), 0);
+    }
 }
 
 /// A time-lapse frame asked for while frames were being drawn, and not taken when they stopped
@@ -9057,6 +10968,108 @@ fn drawing_assist_is_a_step_and_a_mask_follows_its_layer() {
     assert!(assisted(layer) && assisted(mask));
     assert_eq!(s.undo().as_deref(), Some("Drawing Assist on"));
     assert!(!assisted(layer) && !assisted(mask));
+}
+
+/// #331: Drawing Assist is the layer's own. With symmetry assisting the first layer, a new layer
+/// starts without it (the guide still on and shown), so its strokes aren't mirrored, until it is
+/// turned on for that layer too; the first layer keeps it all along.
+#[test]
+fn a_new_layer_starts_without_drawing_assist_until_it_is_turned_on_for_it() {
+    use crate::guide::{GuideType, SymmetryType};
+    let Some(s) = session(100, 100) else { return };
+    s.set_color(0.0, 0.0, 0.0);
+    s.set_brush_size(0.3);
+    let first = s.layers()[0].id;
+    s.set_guide_on(true);
+    s.set_guide_kind(GuideType::Symmetry);
+    s.set_guide_symmetry(SymmetryType::Vertical, false);
+    s.set_guide_assisted(true);
+    let assisted = |id| s.layers().iter().find(|l| l.id == id).is_some_and(|l| l.assisted);
+    let dot = |x: f32, y: f32| {
+        s.stroke_begin(PointerKind::Finger, vec![sample(x, y, 0.0)]);
+        s.stroke_end(vec![]);
+    };
+    dot(20.0, 20.0);
+    assert!(pixel(&s, 80, 20)[0] < 128, "mirrored on the first layer");
+    let new = s.add_layer();
+    assert!(!assisted(new) && assisted(first));
+    assert!(s.guide().on && !s.guide().assisted, "the guide stays on, not assisting the new layer");
+    dot(20.0, 50.0);
+    assert!(pixel(&s, 20, 50)[0] < 128 && pixel(&s, 80, 50)[0] > 128, "not mirrored on the new layer");
+    s.set_guide_assisted(true);
+    assert!(assisted(new) && assisted(first));
+    dot(20.0, 80.0);
+    assert!(pixel(&s, 80, 80)[0] < 128, "mirrored once it is turned on for the new layer");
+}
+
+/// "Symmetry not working at all" (a radial guide set up, a stroke not mirrored): as the
+/// reference's guide editor does, Symmetry chosen there (or shown as it opens) turns its Assisted
+/// Drawing on for the current layer, given at Done, so strokes are mirrored without the switch
+/// touched, a slightly turned guide too. Cancel, the switch turned off, or another kind chosen
+/// leave the layer as it was; a text layer never gets it.
+#[test]
+fn symmetry_chosen_in_the_guide_editor_assists_the_current_layer_at_done() {
+    use crate::guide::{GuideType, SymmetryType};
+    let Some(s) = session(100, 100) else { return };
+    s.set_color(0.0, 0.0, 0.0);
+    s.set_brush_size(0.3);
+    let assisted = |id| s.layers().iter().find(|l| l.id == id).is_some_and(|l| l.assisted);
+    let dot = |x: f32, y: f32| {
+        s.stroke_begin(PointerKind::Finger, vec![sample(x, y, 0.0)]);
+        s.stroke_end(vec![]);
+    };
+    // the guide editor opened on a grid, Symmetry chosen, radial: on in the editor, the layer's at Done
+    let first = s.layers()[0].id;
+    s.set_guide_on(true);
+    assert!(!s.guide_edit_begin().assisted);
+    assert!(s.set_guide_kind(GuideType::Symmetry).assisted);
+    s.set_guide_symmetry(SymmetryType::Radial, false);
+    assert!(!assisted(first), "given at Done");
+    s.shared.lock().doc.guide.angle = 0.8f32.to_radians();
+    assert!(s.guide_edit_end(true).assisted && assisted(first));
+    // a quarter turn round the centre is one of radial's eight parts, however the guide is turned
+    dot(20.0, 20.0);
+    assert!(pixel(&s, 80, 20)[0] < 128 && pixel(&s, 80, 80)[0] < 128, "mirrored");
+    assert_eq!(s.undo().as_deref(), Some("Paint stroke"));
+    assert_eq!(s.undo().as_deref(), Some("Drawing Assist on"));
+    assert!(!assisted(first));
+    s.redo();
+    // a new layer: the editor opened on Symmetry shows it on; Cancel leaves the layer without it
+    let new = s.add_layer();
+    assert!(!s.guide().assisted);
+    assert!(s.guide_edit_begin().assisted);
+    assert!(!s.guide_edit_end(false).assisted && !assisted(new));
+    // opened again and Done: the new layer has it too
+    s.guide_edit_begin();
+    s.guide_edit_end(true);
+    assert!(assisted(new) && assisted(first));
+    dot(20.0, 50.0);
+    assert!(pixel(&s, 80, 50)[0] < 128, "mirrored on the new layer");
+    // the switch turned off in the editor is what Done gives
+    let off = s.add_layer();
+    s.guide_edit_begin();
+    assert!(!s.set_guide_assisted(false).assisted);
+    s.guide_edit_end(true);
+    assert!(!assisted(off));
+    // another kind chosen puts back the layer's own, on or off
+    let grid = s.add_layer();
+    s.guide_edit_begin();
+    assert!(!s.set_guide_kind(GuideType::Grid).assisted);
+    s.guide_edit_end(true);
+    assert!(!assisted(grid));
+    assert!(s.select_layer(first));
+    s.guide_edit_begin();
+    assert!(s.guide().assisted);
+    s.guide_edit_end(true);
+    assert!(assisted(first));
+    // a text layer never has it
+    s.set_guide_kind(GuideType::Symmetry);
+    let text = s.text_begin(None, text_info("Hi")).expect("a text layer");
+    s.text_end(true);
+    assert!(s.layers().iter().any(|l| l.id == text && l.current && l.text));
+    assert!(!s.guide_edit_begin().assisted);
+    s.guide_edit_end(true);
+    assert!(!assisted(text));
 }
 
 #[test]
@@ -9782,12 +11795,356 @@ fn a_group_frame_shows_the_layers_showing_in_it() {
     // and nothing showing is no picture
     s.set_layer_visible(first, false);
     assert!(s.frame_thumbnail(group, 40).is_none());
+    assert_eq!(s.frame_picture(group, 40), crate::FramePicture::Blank, "told apart from none yet");
+}
+
+#[test]
+fn an_animation_opened_says_its_frames_pictures_are_not_ready_until_its_canvas_is_then_gives_them() {
+    // #445: the timeline asked for its frames' pictures as the artwork opened, before its canvas
+    // was made, took the answer for none and stayed blank until the layers next changed
+    let Some(s) = four_frames(false, false) else { return };
+    let dir = std::env::temp_dir().join(format!("procraft-frames-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    s.save(dir.to_string_lossy().into_owned()).unwrap();
+    let opened = CanvasSession::open(dir.to_string_lossy().into_owned()).unwrap();
+    let frames = opened.animation_frames();
+    assert_eq!(frames.len(), 4);
+    for &f in &frames {
+        assert_eq!(opened.frame_picture(f, 40), crate::FramePicture::NotYet, "no canvas yet: not yet, not blank");
+    }
+    // the canvas made (as the screen shows it): each frame's picture, its dot in it
+    {
+        let gpu = s.shared.lock().gpu.clone().unwrap();
+        let mut st = opened.shared.lock();
+        st.window_size = (120, 120);
+        st.view = Some(View::fit((120, 120), (120, 120)));
+        st.gpu = Some(gpu);
+        st.ensure_canvas();
+    }
+    for (k, &f) in frames.iter().enumerate() {
+        let crate::FramePicture::Shown { picture } = opened.frame_picture(f, 40) else {
+            panic!("frame {k} has a picture once the canvas is made");
+        };
+        assert_eq!((picture.width, picture.height), (40, 40));
+        assert!(picture.rgba.chunks(4).any(|p| p[3] > 100), "frame {k}'s dot");
+    }
+    drop(opened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn playing_keeps_the_beat_however_late_a_frame_came() {
+    // #445: each frame was shown a frame's time after the one before had shown, so every late one
+    // put the rest off: at 24 a second, a frame 10 ms late made the next 52 ms after its due time
+    let frame = 1000.0 / 24.0;
+    assert!((crate::animation_next_due(0.0, 0.0, 24) - frame).abs() < 1e-9, "on time: a frame on");
+    assert!((crate::animation_next_due(0.0, 10.0, 24) - frame).abs() < 1e-9, "10 ms late: still on the beat");
+    assert!((crate::animation_next_due(0.0, 40.0, 24) - frame).abs() < 1e-9, "nearly a frame late: on the beat");
+    // a whole frame behind: from now, skipping rather than rushing frames to catch up
+    assert!((crate::animation_next_due(0.0, 50.0, 24) - (50.0 + frame)).abs() < 1e-9);
+    assert!((crate::animation_next_due(0.0, 0.0, 0) - 1000.0).abs() < 1e-9, "a rate of none plays one a second");
+    // a hundred frames each shown up to 30 ms late, at 24 a second: on the beat to the end
+    let (mut due, mut drift) = (0.0, 0.0_f64);
+    for k in 0..100_u32 {
+        let late = f64::from((k * 7919) % 31);
+        let shown = due + late;
+        due = crate::animation_next_due(due, shown, 24);
+        drift = drift.max((due - f64::from(k + 1) * frame).abs());
+    }
+    assert!(drift < 1e-6, "off the beat by {drift} ms after 100 frames");
+}
+
+/// An animation of `frames` frames, each a group of `per` layers with strokes of their own, on a
+/// `side` canvas with the composite's caches on (as on a tablet, which keeps layers to a budget),
+/// Animation Assist on with a background and a foreground frame if `framed`.
+fn grouped_animation(side: u32, frames: u32, per: u32, framed: bool) -> Option<std::sync::Arc<CanvasSession>> {
+    let s = session(side, 1600)?;
+    s.set_brush_size(0.6);
+    for k in 0..frames {
+        let mut ids = Vec::new();
+        for j in 0..per {
+            if k + j > 0 {
+                s.add_layer();
+            }
+            s.set_color((k * per + j) as f32 / (frames * per) as f32, 0.4, 0.8);
+            let x = 150.0 + 90.0 * k as f32 + 20.0 * j as f32;
+            s.stroke_begin(PointerKind::Finger, vec![sample(x, 150.0, 0.0)]);
+            s.stroke_add(
+                (1..30)
+                    .map(|i| sample(x + (i % 4) as f32 * 30.0, 150.0 + i as f32 * 40.0, f64::from(i) * 8.0))
+                    .collect(),
+            );
+            s.stroke_end(vec![]);
+            ids.push(s.layers().iter().find(|l| l.current).unwrap().id);
+        }
+        // the frame's layers as a group, the next frame's layers added above it
+        for id in &ids[..ids.len() - 1] {
+            s.pick_layer(*id);
+        }
+        let group = s.group_picked();
+        assert_ne!(group, 0);
+        assert!(s.select_layer(group));
+    }
+    assert_eq!(procraft_engine::animation::frames(&s.shared.lock().doc).len(), frames as usize);
+    assert!(s.set_animation_assist(true));
+    if framed {
+        let mut a = s.animation_settings().unwrap();
+        a.background = true;
+        a.foreground = true;
+        s.set_animation_settings(a);
+    }
+    s.shared.lock().canvas.as_mut().unwrap().set_resident_budget(8 << 30);
+    Some(s)
+}
+
+/// While an animation with a background and a foreground frame plays, the picture of what frames
+/// each played frame (the background, its frame, the foreground frame) is made once and kept from
+/// frame to frame, and each frame shows exactly as it does composited whole without it.
+#[test]
+fn playing_between_a_background_and_a_foreground_frame_keeps_their_picture() {
+    let Some(s) = grouped_animation(512, 6, 2, true) else { return };
+    let sequence = s.animation_sequence();
+    let places = s.animation_played_places();
+    assert!(places.len() >= 3, "{places:?}");
+    let mut kept = Vec::new();
+    for &slot in &places {
+        s.set_play_frame(Some(sequence[slot as usize]));
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        canvas.render_finished(gpu, &mut st.doc);
+        assert!(canvas.composites_cached(), "playing frame {slot} without the picture of what frames it");
+        let cached = canvas.read_composite(gpu).unwrap();
+        // the same frame composited whole, without caches
+        canvas.set_cache_composites(false);
+        canvas.invalidate();
+        canvas.render_finished(gpu, &mut st.doc);
+        let whole = canvas.read_composite(gpu).unwrap();
+        canvas.set_cache_composites(true);
+        canvas.invalidate();
+        canvas.render_finished(gpu, &mut st.doc);
+        assert_eq!(gpu.errors(), 0, "GPU validation errors");
+        // (as the composite made around pictures is anywhere: within 2 a channel, see
+        // `the_composite_made_around_pictures_of_the_other_layers_is_the_whole_one`)
+        let off = cached.iter().zip(&whole).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+        let most = cached.iter().zip(&whole).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        let first = cached.iter().zip(&whole).position(|(a, b)| a.abs_diff(*b) > 2).unwrap_or(0) / 4;
+        assert_eq!(off, 0, "frame {slot} shows otherwise around the kept picture: by up to {most}, first at {first}");
+        kept.push(cached);
+    }
+    // each played frame shows something of its own
+    assert!(kept.windows(2).all(|w| w[0] != w[1]));
+    s.set_play_frame(None);
+}
+
+/// Played between a background and a foreground frame on a budget that keeps only some of the
+/// layers on the GPU (a tablet's), each frame shows as it does composited whole, and no more
+/// layers are kept than fit: of the frames between, only the played one's are brought back (not
+/// every frame's at every frame).
+#[test]
+fn playing_framed_frames_on_a_budget_brings_back_only_the_one_played() {
+    let Some(s) = grouped_animation(512, 10, 2, true) else { return };
+    let ids: Vec<procraft_engine::document::LayerId> = s.shared.lock().doc.pixel_layer_ids().collect();
+    assert_eq!(ids.len(), 20);
+    let most = {
+        let mut guard = s.shared.lock();
+        let canvas = guard.canvas.as_mut().unwrap();
+        // room for eight of its twenty layers, past what the history takes
+        let per = 512 * 512 * 4;
+        let history = canvas.history_bytes() / per * per;
+        canvas.set_resident_budget(history + 8 * per);
+        canvas.most_resident()
+    };
+    assert_eq!(most, 8);
+    let sequence = s.animation_sequence();
+    let places = s.animation_played_places();
+    assert_eq!(places.len(), 8, "{places:?}");
+    let mut shown = Vec::new();
+    for round in 0..2 {
+        for (k, &slot) in places.iter().enumerate() {
+            s.set_play_frame(Some(sequence[slot as usize]));
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            canvas.render_finished(gpu, &mut st.doc);
+            // (the layers not needed parked, as the frames drawn meanwhile do a few at a time)
+            for _ in 0..1000 {
+                if !canvas.wants_frame() {
+                    break;
+                }
+                canvas.settings_dragged(None);
+                canvas.render(gpu, &mut st.doc, None);
+            }
+            assert!(canvas.composites_cached(), "playing frame {slot} without the picture of what frames it");
+            let on_gpu = ids.iter().filter(|id| canvas.layer_on_gpu(**id)).count();
+            assert!(on_gpu <= most, "{on_gpu} layers on the GPU playing frame {slot}, room for {most}");
+            let cached = canvas.read_composite(gpu).unwrap();
+            if round == 0 {
+                // the same frame composited whole, without caches
+                canvas.set_cache_composites(false);
+                canvas.invalidate();
+                canvas.render_finished(gpu, &mut st.doc);
+                let whole = canvas.read_composite(gpu).unwrap();
+                canvas.set_cache_composites(true);
+                canvas.invalidate();
+                canvas.render_finished(gpu, &mut st.doc);
+                let off = cached.iter().zip(&whole).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+                assert_eq!(off, 0, "frame {slot} shows otherwise around the kept picture");
+                shown.push(cached);
+            } else {
+                assert!(shown.get(k) == Some(&cached), "frame {slot} shows otherwise played again");
+            }
+            assert_eq!(gpu.errors(), 0, "GPU validation errors");
+        }
+    }
+    assert!(shown.windows(2).all(|w| w[0] != w[1]));
+    s.set_play_frame(None);
+}
+
+/// What playing an animation costs a frame: frames each a group of four layers, on a 2048 canvas
+/// drawn to a 1600 window, plain and between a background and a foreground frame. Prints the median
+/// and longest frame, a still frame for comparison, and the first frame after playing stops.
+#[test]
+#[ignore = "measures; run alone with --ignored --nocapture"]
+fn playing_grouped_frames_costs() {
+    use std::time::{Duration, Instant};
+    for framed in [false, true] {
+        const FRAMES: u32 = 12;
+        const PER: u32 = 4;
+        let Some(s) = grouped_animation(2048, FRAMES, PER, framed) else { return };
+        let gpu = s.shared.lock().gpu.clone().unwrap();
+        let view = window_view(&s, 1600);
+        let draw = || {
+            let started = Instant::now();
+            s.draw(
+                &view,
+                procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
+                (1600, 1600),
+                procraft_engine::profile::Profile::Srgb,
+                started,
+            );
+            let (done, drawn) = std::sync::mpsc::channel();
+            gpu.queue.on_submitted_work_done(move || {
+                let _ = done.send(());
+            });
+            while drawn.try_recv().is_err() {
+                let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::Poll);
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            started.elapsed()
+        };
+        for _ in 0..3 {
+            draw();
+        }
+        let still = (0..10).map(|_| draw()).max().unwrap_or_default();
+        let sequence = s.animation_sequence();
+        let mut times = Vec::new();
+        for round in 0..4 {
+            for slot in s.animation_played_places() {
+                let started = Instant::now();
+                s.set_play_frame(Some(sequence[slot as usize]));
+                draw();
+                if round > 0 {
+                    times.push(started.elapsed());
+                }
+            }
+        }
+        s.set_play_frame(None);
+        let after_stop = draw();
+        times.sort();
+        let (median, longest) = (times[times.len() / 2], times[times.len() - 1]);
+        println!(
+            "playing {FRAMES} frames of {PER} grouped layers on a 2048 canvas{}: median {:.2} ms, longest {:.2} ms; \
+             still {:.2} ms; first frame after stopping {:.2} ms",
+            if framed { " between a background and a foreground frame" } else { "" },
+            median.as_secs_f64() * 1e3,
+            longest.as_secs_f64() * 1e3,
+            still.as_secs_f64() * 1e3,
+            after_stop.as_secs_f64() * 1e3,
+        );
+    }
+}
+
+#[test]
+fn playing_an_animation_draws_each_frame_within_its_time() {
+    // #445: how long the canvas takes to show each frame as an animation plays (its frame changed,
+    // then drawn to the window as the apps draw it), against a frame's time at 24 a second
+    use std::time::{Duration, Instant};
+    let Some(s) = session(2048, 1600) else { return };
+    s.set_brush_size(0.6);
+    const FRAMES: u32 = 12;
+    for k in 0..FRAMES {
+        if k > 0 {
+            s.add_layer();
+        }
+        s.set_color(k as f32 / FRAMES as f32, 0.3, 1.0 - k as f32 / FRAMES as f32);
+        let x = 200.0 + 100.0 * k as f32;
+        s.stroke_begin(PointerKind::Finger, vec![sample(x, 200.0, 0.0)]);
+        s.stroke_add(
+            (1..40).map(|i| sample(x + (i % 5) as f32 * 40.0, 200.0 + i as f32 * 30.0, f64::from(i) * 8.0)).collect(),
+        );
+        s.stroke_end(vec![]);
+    }
+    assert!(s.set_animation_assist(true));
+    let gpu = s.shared.lock().gpu.clone().unwrap();
+    let view = window_view(&s, 1600);
+    let draw = || {
+        let started = Instant::now();
+        s.draw(
+            &view,
+            procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
+            (1600, 1600),
+            procraft_engine::profile::Profile::Srgb,
+            started,
+        );
+        let (done, drawn) = std::sync::mpsc::channel();
+        gpu.queue.on_submitted_work_done(move || {
+            let _ = done.send(());
+        });
+        while drawn.try_recv().is_err() {
+            let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::Poll);
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        started.elapsed()
+    };
+    // (the first frames make what the canvas keeps)
+    for _ in 0..3 {
+        draw();
+    }
+    let still = (0..10).map(|_| draw()).max().unwrap_or_default();
+    let sequence = s.animation_sequence();
+    let mut times = Vec::new();
+    for round in 0..3 {
+        for slot in s.animation_played_places() {
+            let started = Instant::now();
+            s.set_play_frame(Some(sequence[slot as usize]));
+            draw();
+            if round > 0 {
+                times.push(started.elapsed());
+            }
+        }
+    }
+    s.set_play_frame(None);
+    times.sort();
+    let (median, longest) = (times[times.len() / 2], times[times.len() - 1]);
+    let budget = Duration::from_secs_f64(1.0 / 24.0);
+    println!(
+        "playing {FRAMES} frames of a 2048 canvas on this GPU: median {:.2} ms, longest {:.2} ms a frame \
+         (a still frame {:.2} ms; a frame's time at 24 a second {:.1} ms)",
+        median.as_secs_f64() * 1000.0,
+        longest.as_secs_f64() * 1000.0,
+        still.as_secs_f64() * 1000.0,
+        budget.as_secs_f64() * 1000.0
+    );
+    assert!(longest < budget, "a frame took {longest:?}, over a frame's time {budget:?}");
 }
 
 #[test]
 fn the_studio_edits_either_part_of_a_dual_brush_and_a_cancel_puts_back_both() {
     let Some(s) = session(64, 64) else { return };
     let at = s.current_brush();
+    // (its set's brushes the user's own: ones the app comes with don't combine)
+    s.shared.lock().library[at.set as usize].origins.fill(None);
     assert!(s.combine_brushes(at.set, at.index, if at.index == 0 { 1 } else { 0 }));
     s.studio_begin();
     assert!(s.studio_is_dual());
@@ -10064,6 +12421,42 @@ fn layers_export_as_animations() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// An onion skin's colour takes the place of its frame's own, as covering as they were (as the
+/// reference shows it: a red one turns a blue stroke red, not the magenta a screen gives); black,
+/// the colours' start, leaves the frame in its own colours.
+#[test]
+fn an_onion_skin_s_colour_takes_the_place_of_its_frame_s_colours() {
+    let Some(s) = session(40, 40) else { return };
+    s.set_brush_size(0.6);
+    s.set_color(0.0, 0.0, 1.0);
+    s.stroke_begin(PointerKind::Finger, vec![sample(20.0, 20.0, 0.0)]);
+    s.stroke_end(vec![]);
+    s.add_layer();
+    assert!(s.set_animation_assist(true));
+    assert_eq!(s.current_frame(), Some(1));
+    let shown = |before: [f32; 3], opacity: f32| {
+        let mut settings = s.animation_settings().unwrap();
+        (settings.before, settings.onion_opacity) = (before.to_vec(), opacity);
+        s.set_animation_settings(settings);
+        let mut st = s.shared.lock();
+        let st = &mut *st;
+        let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        canvas.render(gpu, &mut st.doc, None);
+        let rgba = canvas.read_composite(gpu).unwrap();
+        let i = (20 * 40 + 20) * 4;
+        [rgba[i], rgba[i + 1], rgba[i + 2]]
+    };
+    let own = shown([0.0; 3], 1.0);
+    let red = shown([1.0, 0.0, 0.0], 1.0);
+    // at 60% (shown at 36%), over the white below
+    let faint = shown([1.0, 0.0, 0.0], 0.6);
+    eprintln!("the blue dot's onion: black {own:?}, red {red:?}, red at 60% {faint:?}");
+    assert!(own[0] < 40 && own[1] < 40 && own[2] > 215, "black: its own blue {own:?}");
+    assert!(red[0] > 215 && red[1] < 40 && red[2] < 40, "red: red, not magenta {red:?}");
+    assert!(faint[0] > 245 && faint[1].abs_diff(faint[2]) <= 2, "red at 36% over white: pink {faint:?}");
+    assert!((150..=180).contains(&faint[1]), "as faint as the frame's own would be {faint:?}");
+}
+
 #[test]
 fn animation_assist_shows_onion_skins_and_plays() {
     let Some(s) = session(40, 40) else { return };
@@ -10155,6 +12548,50 @@ fn with_frame(still: [bool; 4], k: usize) -> [bool; 4] {
 
 /// The dots each place of [`four_frames`] shows, place after place.
 type PlacesDots = Vec<[bool; 4]>;
+
+#[test]
+fn a_gif_keeps_the_pixels_its_alpha_threshold_lets_through() {
+    use crate::animation::gif_alpha_cut;
+    // half at 0.5 (a GIF's own cut), any coverage at 0, only whole at 1
+    assert_eq!(gif_alpha_cut(0.5), 128);
+    assert_eq!(gif_alpha_cut(0.0), 1);
+    assert_eq!(gif_alpha_cut(1.0), 255);
+    assert_eq!(gif_alpha_cut(-3.0), 1);
+    assert_eq!(gif_alpha_cut(f32::NAN), 128);
+    let Some(s) = four_frames(false, false) else { return };
+    // each frame's dot 40% opaque on a transparent background
+    for id in s.animation_frames() {
+        assert!(s.set_layer_opacity(id, 0.4, true));
+    }
+    let dir = std::env::temp_dir().join(format!("procraft-gif-cut-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    // whether each frame's dot is kept whole (else left clear), as the GIF reads back
+    let kept = |name: &str| {
+        let mut dots = Vec::new();
+        procraft_engine::gif::frames(&std::fs::read(dir.join(name)).unwrap(), |rgba, _| {
+            let (x, y) = FRAME_DOTS[dots.len() % 4];
+            dots.push(rgba[((y * 120 + x) * 4 + 3) as usize] == 255);
+            true
+        });
+        dots
+    };
+    for per_frame in [true, false] {
+        s.export_gif_threshold(path("low.gif"), 0, 15.0, false, per_frame, true, 0.25).unwrap();
+        assert_eq!(kept("low.gif"), vec![true; 4], "40% passes a 25% threshold");
+        s.export_gif_threshold(path("high.gif"), 0, 15.0, false, per_frame, true, 0.75).unwrap();
+        assert_eq!(kept("high.gif"), vec![false; 4], "40% doesn't pass a 75% threshold");
+    }
+    // at half, the file the plain export writes, byte for byte
+    s.export_gif_threshold(path("half.gif"), 0, 15.0, true, false, true, 0.5).unwrap();
+    s.export_gif(path("plain.gif"), 0, 15.0, true, false, true).unwrap();
+    assert_eq!(std::fs::read(dir.join("half.gif")).unwrap(), std::fs::read(dir.join("plain.gif")).unwrap());
+    // with the background in, the threshold changes nothing: every pixel is whole
+    s.export_gif_threshold(path("back.gif"), 0, 15.0, false, false, false, 0.75).unwrap();
+    s.export_gif(path("back-plain.gif"), 0, 15.0, false, false, false).unwrap();
+    assert_eq!(std::fs::read(dir.join("back.gif")).unwrap(), std::fs::read(dir.join("back-plain.gif")).unwrap());
+    std::fs::remove_dir_all(&dir).ok();
+}
 
 /// Plays `s` through on the canvas (as the apps do), and writes it as a GIF and an animated PNG:
 /// the dots each place shows, from the canvas, the frames, the GIF and the PNG's frame count.
@@ -10273,17 +12710,105 @@ fn layers_at_a_point_are_listed_top_first() {
     assert_eq!(s.layers_at(10.0, 10.0), vec![bottom]);
 }
 
+/// #435, Brush scaling (dynamic brush scaling): relative to the canvas, the default, a brush is as
+/// many canvas pixels across at any zoom. Relative to the screen its size is in points on the
+/// screen: at each zoom the canvas pixels a point covers times that (so exactly the canvas's size
+/// where a canvas pixel is a point, twice the actual size's zoom on a screen of two pixels a point),
+/// one size on the screen at any zoom, as the size slider's preview shows it (its size on the
+/// canvas times the zoom). The slider's percentage is the same either way.
 #[test]
-fn brushes_can_keep_their_size_on_the_screen() {
-    let Some(s) = session(100, 100) else { return };
-    let on_canvas = s.info().brush_diameter;
-    // zoomed in twice: relative to the canvas the brush stays; relative to the screen it halves
-    s.view_gesture(50.0, 50.0, 0.0, 0.0, 2.0, 0.0);
-    assert!((s.info().brush_diameter - on_canvas).abs() < 1e-3);
-    s.set_brush_scaling(true);
-    assert!((s.info().brush_diameter - on_canvas / 2.0).abs() < 1e-2, "{} vs {}", s.info().brush_diameter, on_canvas);
+fn brush_scaling_keeps_a_brush_s_size_on_the_canvas_or_in_points_on_the_screen() {
+    let Some(s) = session(400, 400) else { return };
+    let per_point = s.shared.lock().display_scale;
+    s.set_brush_size(0.3);
+    let (canvas_size, size) = (s.info().brush_diameter, s.info().size);
+    assert!(canvas_size > 1.0);
+    let mut zooms = Vec::new();
+    for zoom in [0.25f32, 0.5, 1.0, 2.0, 4.0, 8.0] {
+        s.view_gesture(200.0, 200.0, 0.0, 0.0, zoom / s.info().zoom, 0.0);
+        let z = s.info().zoom;
+        zooms.push(z);
+        s.set_brush_scaling(false);
+        let on_canvas = s.info().brush_diameter;
+        s.set_brush_scaling(true);
+        let on_screen = s.info().brush_diameter;
+        let want = canvas_size * per_point / z;
+        eprintln!(
+            "zoom {z:.3}: {on_canvas:.3} canvas pixels relative to the canvas, {on_screen:.3} relative to the screen              ({:.3} points on the screen)",
+            on_screen * z / per_point
+        );
+        assert!((on_canvas - canvas_size).abs() < 1e-3, "{on_canvas} {canvas_size}");
+        assert!((on_screen - want).abs() < 1e-3 * want, "{on_screen} {want}");
+        // the preview: the canvas-relative size's points, whatever the zoom
+        assert!((on_screen * z - canvas_size * per_point).abs() < 1e-3 * canvas_size * per_point);
+        assert_eq!(s.info().size, size);
+    }
+    // (it went through zooms in and out, and one where a canvas pixel is a point)
+    assert!(zooms.windows(2).all(|w| w[1] > w[0] * 1.5), "{zooms:?}");
+    assert!(zooms.iter().any(|z| (z / per_point - 1.0).abs() < 1e-3), "{zooms:?}");
     s.set_brush_scaling(false);
-    assert!((s.info().brush_diameter - on_canvas).abs() < 1e-3);
+    assert!((s.info().brush_diameter - canvas_size).abs() < 1e-3);
+}
+
+/// #435: a stroke laid with brush sizes relative to the screen is as wide as told on the canvas:
+/// where a canvas pixel is a point as wide as relative to the canvas, half as wide at twice that
+/// zoom, twice at half (the ink across a pen line of the Dip Pen, its hard tip's growth of the line
+/// aside); relative to the canvas, as wide at every zoom.
+#[test]
+fn a_stroke_relative_to_the_screen_is_as_wide_on_the_canvas_as_the_zoom_makes_it() {
+    // the ink across a pen line in canvas pixels of full paint, zoomed `zoom` times from 1 window
+    // pixel a canvas pixel, relative to the screen or not
+    let ink = |on_screen: bool, zoom: f32| {
+        let s = session(400, 400)?;
+        let dip = s.shared.lock().library.iter().enumerate().find_map(|(set, brushes)| {
+            brushes.brushes.iter().position(|b| b.name == "Dip Pen").map(|i| (set as u32, i as u32))
+        });
+        let (set, index) = dip.unwrap();
+        assert!(s.select_brush(set, index));
+        s.set_brush_size(0.45);
+        s.set_brush_scaling(on_screen);
+        s.view_gesture(200.0, 200.0, 0.0, 0.0, zoom / s.info().zoom, 0.0);
+        let z = s.info().zoom;
+        assert!((z - zoom).abs() < 1e-3, "{z} {zoom}");
+        let at = |i: usize| {
+            let x = 200.0 + (155.0 + i as f32 * 0.9 - 200.0) * zoom;
+            PenSample { pressure: 1.0, ..sample(x, 200.0, i as f64 * 8.0) }
+        };
+        s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+        for i in 1..100 {
+            s.stroke_add(vec![at(i)]);
+        }
+        s.stroke_end(vec![at(100)]);
+        let _ = pixel(&s, 0, 0);
+        let px = {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            st.canvas.as_mut().unwrap().read_composite(st.gpu.as_ref().unwrap()).unwrap()
+        };
+        let column =
+            |x: u32| (150..250u32).map(|y| 1.0 - f32::from(px[((y * 400 + x) * 4) as usize]) / 255.0).sum::<f32>();
+        Some(((195..205).map(column).sum::<f32>() / 10.0, s.info().brush_diameter))
+    };
+    let Some((canvas, size)) = ink(false, 2.0) else { return };
+    for zoom in [1.0, 4.0] {
+        let (ink, _) = ink(false, zoom).unwrap();
+        assert!((ink - canvas).abs() < 0.05, "relative to the canvas at {zoom}: {ink} {canvas}");
+    }
+    let [(half, half_size), (same, same_size), (twice, twice_size)] =
+        [4.0, 2.0, 1.0].map(|zoom| ink(true, zoom).unwrap());
+    eprintln!(
+        "relative to the canvas {canvas:.2} ({size:.2} across); to the screen: zoom 4 {half:.2} ({half_size:.2}),          2 {same:.2} ({same_size:.2}), 1 {twice:.2} ({twice_size:.2})"
+    );
+    assert!((same_size - size).abs() < 1e-3 && (half_size - size / 2.0).abs() < 1e-3);
+    assert!((twice_size - size * 2.0).abs() < 1e-3);
+    assert!((same - canvas).abs() < 0.05, "{same} {canvas}");
+    // the ink past the size across at each zoom: the hard tip's growth of its line, the same
+    // whatever its size (about a pixel and a half), so the line is as much narrower or wider as
+    // its size is
+    let grown = canvas - size;
+    for (ink, across) in [(half, half_size), (twice, twice_size)] {
+        assert!((ink - across - grown).abs() < 0.3, "{ink} {across} {grown}");
+    }
 }
 
 #[test]
@@ -10345,6 +12870,8 @@ fn two_brushes_combine_into_a_dual_brush_and_come_apart_again() {
     let before = s.brush_library();
     // in the set of ours from before, whose brushes are no dual brushes
     let l = before.len() as u32 - 1;
+    // (its brushes the user's own: ones the app comes with don't combine)
+    s.shared.lock().library[l as usize].origins.fill(None);
     let names: Vec<String> = before[l as usize].brushes.iter().map(|b| b.name.clone()).collect();
     // the tool on the brush that joins: it then uses the dual brush, in the first's place
     assert!(s.select_brush(l, 3));
@@ -10728,7 +13255,9 @@ fn brushes_dropped_on_another_set_are_copied_there_and_along_their_own_moved() {
     assert!(s.drop_brushes(stock, vec![3, 1], own, 0));
     assert_eq!(names(stock as usize), from);
     assert_eq!(names(own as usize), [from[1].clone(), from[3].clone()]);
-    let origin = |i: usize| stock_origins.get(i).copied().flatten();
+    // (copies: the user's own to combine, their origins the brushes')
+    let origin =
+        |i: usize| stock_origins.get(i).copied().flatten().map(|o| crate::brush_library::Origin { copy: true, ..o });
     assert_eq!(origins(own), [origin(1), origin(3)]);
     assert_eq!(origins(stock), stock_origins);
     let c = s.current_brush();
@@ -10861,6 +13390,263 @@ fn brushes_let_go_on_a_brush_move_along_their_set_and_are_copied_into_another() 
     assert_eq!(s.brush_library(), kept);
 }
 
+/// Every brush of the library named apart (its set's place and its own, as the library first
+/// was), so that where each went shows by its name.
+fn name_every_brush_apart(s: &CanvasSession) {
+    for (set, l) in s.brush_library().iter().enumerate() {
+        assert!(s.rename_brush_set(set as u32, format!("set {set}")));
+        for i in 0..l.brushes.len() {
+            assert!(s.rename_brush(set as u32, i as u32, format!("{set}.{i}")));
+        }
+    }
+}
+
+/// The names of the library's sets and of each one's brushes.
+fn library_names(s: &CanvasSession) -> Vec<(String, Vec<String>)> {
+    s.brush_library().iter().map(|l| (l.name.clone(), l.brushes.iter().map(|b| b.name.clone()).collect())).collect()
+}
+
+/// The device test's run (a report: the brush in use jumped to a set's first brush after a move
+/// along a set, a new set and a copy): the brush in use stays the brush it was, and so does each
+/// set's last choice, through all three; a set opened under a dragged brush (as a tap on it) makes
+/// its own choice the brush in use, and a set never chosen in its first brush, as the original's
+/// sets do.
+#[test]
+fn the_brush_in_use_stays_through_a_move_a_new_set_and_a_copy() {
+    use crate::BrushDropOver as Over;
+    let s = CanvasSession::new(64, 64);
+    name_every_brush_apart(&s);
+    let library = s.brush_library();
+    let stock = library.iter().position(|l| l.brushes.len() >= 6).unwrap() as u32;
+    let other = library.iter().enumerate().position(|(i, l)| i as u32 != stock && l.brushes.len() >= 3).unwrap() as u32;
+    let name = |set: u32, index: u32| s.brush_library()[set as usize].brushes[index as usize].name.clone();
+    let set_of = |set_name: &str| s.brush_library().iter().position(|l| l.name == set_name).unwrap() as u32;
+    let current = || s.current_brush().name;
+    let choice = |set_name: &str| s.brush_set_choice(set_of(set_name)).map(|b| b.name);
+    // a brush chosen in the other set, then the brush in use (the "Nori" of the run) in the stock set
+    let (stock_name, other_name) = (format!("set {stock}"), format!("set {other}"));
+    assert!(s.select_brush(other, 1));
+    assert!(s.select_brush(stock, 2));
+    let nori = name(stock, 2);
+    let other_choice = name(other, 1);
+    assert_eq!(current(), nori);
+    // a move along its set: the brush above it put below it, then it to the top
+    assert!(s.drop_brushes_over(stock, vec![1], Over::OnBrush { set: stock, index: 4, lower: true }));
+    assert_eq!(current(), nori);
+    assert!(s.drop_brushes_over(stock, vec![1], Over::OnBrush { set: stock, index: 0, lower: false }));
+    assert_eq!(name(stock, 0), nori);
+    assert_eq!(current(), nori);
+    // a new set, at the top: every set a place down
+    assert_eq!(s.new_brush_set(), 0);
+    assert!(s.rename_brush_set(0, "new".into()));
+    assert_eq!(current(), nori);
+    assert_eq!(choice(&stock_name), Some(nori.clone()));
+    assert_eq!(choice(&other_name), Some(other_choice.clone()));
+    // copies: the brush in use onto the new set's row, another onto the other set's row, the brush
+    // in use onto a brush of the other set
+    let (stock, other) = (set_of(&stock_name), set_of(&other_name));
+    assert!(s.drop_brushes_over(stock, vec![0], Over::OnSet { set: 0 }));
+    assert_eq!(name(0, 0), nori);
+    assert!(s.drop_brushes_over(stock, vec![3], Over::OnSet { set: other }));
+    assert!(s.drop_brushes_over(stock, vec![0], Over::OnBrush { set: other, index: 1, lower: false }));
+    let c = s.current_brush();
+    assert_eq!((c.set, c.index, c.name.as_str()), (stock, 0, nori.as_str()), "on the brush it was, not a copy");
+    assert_eq!(choice(&stock_name), Some(nori.clone()));
+    assert_eq!(choice(&other_name), Some(other_choice.clone()));
+    // the new set, never chosen in, would give its first brush (the copy) if opened
+    assert_eq!(s.brush_set_choice(0).map(|b| (b.index, b.name)), Some((0, nori.clone())));
+    // a set opened under the drag: its choice becomes the brush in use, the set left keeping its own
+    let b = s.brush_set_choice(other).unwrap();
+    assert!(s.select_brush(b.set, b.index));
+    assert_eq!(current(), other_choice);
+    assert_eq!(choice(&stock_name), Some(nori));
+}
+
+/// Drops of every kind (along a set, onto another set's row or among its brushes, several at
+/// once) with new sets between them, 1500 at random: the library ends as the drops say, the brush
+/// in use and each set's choice stay on the brushes they named, and the places a drop reports for
+/// the sample strokes kept give each picture to its own brush (a copy its original's).
+#[test]
+fn drops_and_new_sets_any_way_leave_the_brush_in_use_and_every_choice_on_their_brushes() {
+    use crate::{BrushDropOver as Over, BrushPlace};
+    let s = CanvasSession::new(64, 64);
+    name_every_brush_apart(&s);
+    let mut model = library_names(&s);
+    let sets = model.len() as u32;
+    assert!(sets >= 6);
+    // the brush in use, and each set's choice, by name
+    let mut state = 0x6dau32;
+    let mut next = |n: u32| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 8) % n.max(1)
+    };
+    let mut choices: Vec<(String, String)> = Vec::new();
+    let choose = |s: &CanvasSession, choices: &mut Vec<(String, String)>, set: u32, index: u32| {
+        let before = s.current_brush();
+        let library = s.brush_library();
+        let set_name = |i: u32| library[i as usize].name.clone();
+        let before_set = set_name(before.set);
+        choices.retain(|(set, _)| *set != before_set);
+        choices.push((before_set, before.name));
+        assert!(s.select_brush(set, index));
+        let now = set_name(set);
+        choices.retain(|(set, _)| *set != now);
+        choices.push((now, library[set as usize].brushes[index as usize].name.clone()));
+    };
+    for set in [1, 3, 2] {
+        choose(&s, &mut choices, set, 1);
+    }
+    let mut made = 0;
+    for round in 0..1500 {
+        let sets = model.len() as u32;
+        match next(10) {
+            // a new set, at the top
+            0 => {
+                assert_eq!(s.new_brush_set(), 0);
+                made += 1;
+                let name = format!("new {made}");
+                assert!(s.rename_brush_set(0, name.clone()));
+                model.insert(0, (name, Vec::new()));
+            }
+            // a set opened (tapped, or a dragged brush resting on it): its choice the brush in use
+            1 => {
+                let set = next(sets);
+                if let Some(b) = s.brush_set_choice(set) {
+                    choose(&s, &mut choices, b.set, b.index);
+                }
+            }
+            // one or two brushes of a set dropped somewhere
+            _ => {
+                let from = next(sets);
+                let held = model[from as usize].1.len() as u32;
+                if held == 0 {
+                    continue;
+                }
+                let mut indices = vec![next(held)];
+                if held > 2 && next(3) == 0 {
+                    indices.push(next(held));
+                }
+                let to = next(sets);
+                let count = model[to as usize].1.len() as u32;
+                let over = match next(3) {
+                    0 => Over::OnSet { set: to },
+                    1 if count > 0 => Over::OnBrush { set: to, index: next(count), lower: next(2) == 1 },
+                    _ => Over::InList { set: to, count },
+                };
+                let Some(place) = crate::brush_drop_place(from, indices.clone(), over) else {
+                    assert!(!s.drop_brushes_over(from, indices, over), "round {round}");
+                    continue;
+                };
+                // every place kept, as an app holding every sample stroke
+                let kept: Vec<BrushPlace> = model
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(set, (_, b))| {
+                        (0..b.len()).map(move |index| BrushPlace { set: set as u32, index: index as u32 })
+                    })
+                    .collect();
+                let before = model.clone();
+                let changes = s.drop_brushes_over_keeping(from, indices.clone(), over, kept.clone()).unwrap();
+                let mut going: Vec<usize> = indices.iter().map(|&i| i as usize).collect();
+                going.sort_unstable();
+                going.dedup();
+                let names: Vec<String> = going.iter().map(|&i| model[from as usize].1[i].clone()).collect();
+                if place.copies {
+                    for (k, n) in names.iter().enumerate() {
+                        model[place.set as usize].1.insert(place.index as usize + k, n.clone());
+                    }
+                } else {
+                    for &i in going.iter().rev() {
+                        model[from as usize].1.remove(i);
+                    }
+                    for (k, n) in names.iter().enumerate() {
+                        model[place.set as usize].1.insert(place.index as usize + k, n.clone());
+                    }
+                }
+                assert_eq!(library_names(&s), model, "round {round}: the library as the drop says");
+                // each picture to its brush: every kept place once, and a copy's from its original
+                let named =
+                    |m: &Vec<(String, Vec<String>)>, p: BrushPlace| m[p.set as usize].1[p.index as usize].clone();
+                assert_eq!(changes.len(), kept.len() + if place.copies { going.len() } else { 0 });
+                for c in &changes {
+                    assert_eq!(named(&before, c.was), named(&model, c.now), "round {round}: {c:?}");
+                }
+                // copies named apart, so that names still tell brushes apart
+                if place.copies {
+                    for k in 0..going.len() {
+                        made += 1;
+                        let at = place.index as usize + k;
+                        let name = format!("copy {made}");
+                        assert!(s.rename_brush(place.set, at as u32, name.clone()));
+                        model[place.set as usize].1[at] = name;
+                    }
+                }
+            }
+        }
+        assert_eq!(library_names(&s), model, "round {round}");
+        // the brush in use is the one last chosen (a set opened chooses its own)
+        let now = s.current_brush();
+        assert_eq!(model[now.set as usize].1[now.index as usize], now.name);
+        assert_eq!(
+            Some(&now.name),
+            choices.last().map(|(_, b)| b),
+            "round {round}: the brush in use moved off its brush"
+        );
+        // each set's choice is where it was
+        for (set_name, brush) in &choices {
+            let set = model.iter().position(|(n, _)| n == set_name).unwrap() as u32;
+            assert_eq!(
+                s.brush_set_choice(set).map(|b| b.name).as_ref(),
+                Some(brush),
+                "round {round}: {set_name}'s choice"
+            );
+        }
+    }
+    assert!(made > 50);
+}
+
+/// A drop tells an app where each sample stroke it holds now belongs: along a set, each with its
+/// brush; a copy, its original's too; a place with no brush (a stroke held from before) nowhere,
+/// so it can't land on another brush's row.
+#[test]
+fn a_drop_tells_where_each_sample_stroke_held_now_belongs() {
+    use crate::{BrushDropOver as Over, BrushPlace as At, BrushPlaceChange as Change};
+    let s = CanvasSession::new(64, 64);
+    let library = s.brush_library();
+    let stock = library.iter().position(|l| l.brushes.len() >= 4).unwrap() as u32;
+    let other = library.iter().enumerate().position(|(i, l)| i as u32 != stock && l.brushes.len() >= 2).unwrap() as u32;
+    let at = |set, index| At { set, index };
+    let held = library[stock as usize].brushes.len() as u32;
+    // brush 0 below brush 2 of its set; held: 0 to 3, and one past the set's end
+    let kept = vec![at(stock, 0), at(stock, 1), at(stock, 2), at(stock, 3), at(stock, held)];
+    let moved =
+        s.drop_brushes_over_keeping(stock, vec![0], Over::OnBrush { set: stock, index: 2, lower: true }, kept).unwrap();
+    let change = |was, now| Change { was, now };
+    assert_eq!(
+        moved,
+        [
+            change(at(stock, 0), at(stock, 2)),
+            change(at(stock, 1), at(stock, 0)),
+            change(at(stock, 2), at(stock, 1)),
+            change(at(stock, 3), at(stock, 3)),
+        ]
+    );
+    // brush 1 copied onto the other set's row: its top; the other set's own a place down
+    let kept = vec![at(stock, 1), at(other, 0), at(other, 1)];
+    let copied = s.drop_brushes_over_keeping(stock, vec![1], Over::OnSet { set: other }, kept).unwrap();
+    assert_eq!(
+        copied,
+        [
+            change(at(stock, 1), at(stock, 1)),
+            change(at(other, 0), at(other, 1)),
+            change(at(other, 1), at(other, 2)),
+            change(at(stock, 1), at(other, 0)),
+        ]
+    );
+    // nothing moved: none
+    assert_eq!(s.drop_brushes_over_keeping(stock, vec![0], Over::OnSet { set: stock }, vec![at(stock, 0)]), None);
+}
+
 /// Brush `index` of `set` as a brush file, as Share makes it.
 fn brushfile_of(s: &CanvasSession, set: u32, index: u32) -> Vec<u8> {
     s.brush_as_file(set, index).expect("a brush file")
@@ -10935,6 +13721,52 @@ fn set_current_brush(s: &CanvasSession, key: &str, value: f32) {
     st.library[set].brushes[index].set_setting(key, value);
 }
 
+/// While the canvas's background is hidden (the surround showing through it, its edge lost), a line
+/// a point wide goes round it (#421): near black round the dark interface's canvas, white round the
+/// light one's; none while the background shows.
+#[test]
+fn the_canvas_has_a_line_round_it_while_its_background_is_hidden() {
+    use procraft_engine::geom::Vec2;
+    let s = CanvasSession::new(64, 64);
+    let border = |s: &CanvasSession| {
+        let st = s.shared.lock();
+        let grid = st.surround_grid(Vec2::ZERO);
+        assert_eq!(grid.border, st.canvas_border());
+        grid.border.map(|b| (b.color, b.width / st.display_scale))
+    };
+    assert_eq!(border(&s), None);
+    assert!(s.set_background_visible(false));
+    assert_eq!(border(&s), Some(([0.1, 0.1, 0.1], 1.0)));
+    s.set_light_interface(true);
+    assert_eq!(border(&s), Some(([1.0, 1.0, 1.0], 1.0)));
+    assert!(s.set_background_visible(true));
+    assert_eq!(border(&s), None);
+}
+
+/// Hovering, the brush cursor and its fill show only once the pen has hovered a moment, fading in;
+/// each time it comes back (lifted from a stroke, or into reach again) from none, so a pen lifted
+/// between strokes leaves nothing over the picture (#424); and fainter high above the glass. It
+/// turns as it did.
+#[test]
+fn the_hovering_cursor_fades_in_after_a_moment_each_time_the_pen_comes_back() {
+    let s = CanvasSession::new(64, 64);
+    let hover = |i: i32, from: f64, height: Option<f32>| {
+        s.cursor_hover_at(100.0 + i as f32, 100.0, None, from + f64::from(i) / 120.0, height)
+    };
+    let shown: Vec<_> = (0..40).map(|i| hover(i, 5.0, None)).collect();
+    assert!(shown[..=12].iter().all(|h| h.outline < 1e-3 && h.fill < 1e-3), "{shown:?}");
+    assert!(shown[39].outline >= 0.999 && shown[39].fill >= 0.999, "{shown:?}");
+    // turned as the hover alone turns it
+    assert_eq!(shown[39].turn, s.cursor_turn());
+    // lifted to paint, or out of reach: none again as it comes back
+    s.cursor_hover_gone();
+    let back = hover(0, 6.0, None);
+    assert_eq!((back.outline, back.fill), (0.0, 0.0));
+    // high up (nine tenths of the reach): fainter
+    let high = (1..40).fold(0.0, |_, i| hover(i, 6.0, Some(0.9)).outline);
+    assert!((high - 0.3).abs() < 1e-3, "{high}");
+}
+
 /// Hovering, the brush cursor's outline turns as a stamp laid there would: a brush that follows the
 /// stroke with the way the pointer goes (as a still dab lies before it has gone anywhere), one that
 /// holds still not at all, one turned by the pen as the pen leans.
@@ -10968,18 +13800,19 @@ fn the_brush_cursor_turns_with_the_way_the_pointer_hovers_for_a_brush_that_follo
     // a brush holding still: not at all
     set_current_brush(&s, "shape_rotation", 0.0);
     assert!(s.cursor_hovers(10.0, 30.0, None).abs() < 1e-5);
-    // turned by the pen: as it leans, whichever way the pen goes, followed or not
+    // turned by the pen: as it leans (from pointing right, as its stamps turn), whichever way the
+    // pen goes, followed or not
     set_current_brush(&s, "input_style", 1.0);
     let pen = Some(CursorPen { azimuth: 0.7, roll: 0.3 });
     for follow in [0.0, 1.0] {
         set_current_brush(&s, "shape_rotation", follow);
         let leant = s.cursor_hovers(10.0, 50.0 + follow * 20.0, pen);
-        assert!((leant - 0.7).abs() < 1e-5, "following {follow}: {leant}");
+        assert!((leant - (0.7 - FRAC_PI_2)).abs() < 1e-5, "following {follow}: {leant}");
     }
     // and by its barrel as well
     set_current_brush(&s, "input_style", 2.0);
     let rolled = s.cursor_hovers(10.0, 90.0, pen);
-    assert!((rolled - 1.0).abs() < 1e-5, "{rolled}");
+    assert!((rolled - (1.0 - FRAC_PI_2)).abs() < 1e-5, "{rolled}");
 }
 
 /// While a stroke is painted the brush cursor's outline turns as its newest stamp: with the
@@ -11033,7 +13866,8 @@ fn the_brush_cursor_turns_as_the_newest_stamp_while_a_stroke_is_painted() {
         s.stroke_add(vec![leaning(100.0 + i as f32 * 8.0, f64::from(i) * 8.0)]);
     }
     let leant = s.cursor_turn();
-    assert!((leant - (0.7 + view_turn)).abs() < 1e-4, "{leant}");
+    // (from pointing right, as its stamps turn)
+    assert!((leant - (0.7 - FRAC_PI_2 + view_turn)).abs() < 1e-4, "{leant}");
     s.stroke_cancel();
     assert_eq!(s.cursor_turn(), hovered);
 }
@@ -11232,6 +14066,221 @@ fn a_held_lasso_stays_as_drawn() {
     let _ = s.touch_up(1, pen(at(40), 2700.0));
     assert_eq!(s.freehand_path(), drawn, "lifted, the path stays open as drawn");
     assert!(!s.has_selection());
+}
+
+/// #310: undo with a freehand selection still being drawn takes back its last step, a stretch
+/// drawn or a point tapped, one at a time, the rest of the path still open and the artwork's own
+/// steps left alone; two fingers tapped undo as the button does. Redo puts the steps back until a
+/// new one lets go of them. Undone past its first step, undo goes on to the stroke before it.
+#[test]
+fn undo_takes_back_an_open_lasso_a_stretch_or_point_at_a_time() {
+    use crate::TouchCommand;
+    let Some(s) = session(300, 300) else { return };
+    // a stroke before the selection, to tell the artwork's own undo by
+    s.set_color(0.0, 0.0, 0.0);
+    s.set_brush_size(0.3);
+    s.stroke_begin(PointerKind::Finger, vec![sample(20.0, 280.0, 0.0)]);
+    s.stroke_add((1..=10).map(|i| sample(20.0 + i as f32 * 4.0, 280.0, i as f64 * 16.0)).collect());
+    s.stroke_end(vec![sample(60.0, 280.0, 176.0)]);
+    let ink = |s: &CanvasSession| pixel(s, 40, 280)[0] < 128;
+    assert!(ink(&s), "the stroke painted");
+    s.set_touch_selecting(Some(crate::touch::SelectTouch {
+        kind: crate::touch::SelectKind::Freehand,
+        join: crate::SelectionJoin::Add,
+        threshold: 0.5,
+    }));
+    let pen = |x: f32, y: f32, ms: f64| vec![sample(x, y, ms)];
+    // a stretch dragged with the pen from (x0, y) to (x1, y), lifted, from `ms`
+    let stretch = |x0: f32, x1: f32, y: f32, ms: f64| {
+        let _ = s.touch_down(1, PointerKind::Stylus, pen(x0, y, ms));
+        for i in 1..=20 {
+            let _ = s.touch_move(1, pen(x0 + (x1 - x0) * i as f32 / 20.0, y, ms + i as f64 * 16.0));
+        }
+        let _ = s.touch_up(1, pen(x1, y, ms + 336.0));
+    };
+    // a point tapped at (x, y)
+    let point = |x: f32, y: f32, ms: f64| {
+        let _ = s.touch_down(1, PointerKind::Stylus, pen(x, y, ms));
+        let _ = s.touch_up(1, pen(x, y, ms + 40.0));
+    };
+    // two fingers tapped where nothing is drawn
+    let two_fingers = |ms: f64| -> Vec<TouchCommand> {
+        let mut out = s.touch_down(7, PointerKind::Finger, vec![sample(150.0, 150.0, ms)]);
+        out.extend(s.touch_down(8, PointerKind::Finger, vec![sample(190.0, 150.0, ms + 15.0)]));
+        out.extend(s.touch_up(7, vec![sample(150.0, 150.0, ms + 90.0)]));
+        out.extend(s.touch_up(8, vec![sample(190.0, 150.0, ms + 91.0)]));
+        out
+    };
+    let points = |s: &CanvasSession| s.freehand_path().len() / 2;
+    stretch(50.0, 250.0, 50.0, 1000.0);
+    let first = points(&s);
+    assert!(first >= 10, "{first}");
+    point(250.0, 250.0, 2000.0);
+    assert_eq!(points(&s), first + 1);
+    stretch(250.0, 50.0, 250.0, 3000.0);
+    let drawn = s.freehand_path();
+    assert!(drawn.len() / 2 > first + 10, "{}", drawn.len() / 2);
+    assert!(!s.has_selection());
+    let info = s.info();
+    assert!(info.can_undo && !info.can_redo);
+    // the last stretch goes, then the point, by two fingers as by the button; the stroke stays
+    let out = two_fingers(4000.0);
+    assert_eq!(out.iter().filter(|o| **o == TouchCommand::Undo).count(), 1, "{out:?}");
+    assert_eq!(s.freehand_path(), drawn, "the tap itself changed the path");
+    assert_eq!(s.undo().as_deref(), Some("draw selection"));
+    assert_eq!(points(&s), first + 1, "the last stretch is taken back whole");
+    assert!(ink(&s) && s.info().can_redo, "the stroke under the selection was undone");
+    assert_eq!(s.undo().as_deref(), Some("draw polygon"));
+    assert_eq!(points(&s), first);
+    // redo puts them back, as they were
+    assert_eq!(s.redo().as_deref(), Some("draw polygon"));
+    assert_eq!(s.redo().as_deref(), Some("draw selection"));
+    assert_eq!(s.freehand_path(), drawn);
+    assert!(!s.info().can_redo);
+    // taken back to the first stretch, and a new one drawn: nothing left to redo
+    s.undo();
+    s.undo();
+    stretch(250.0, 150.0, 200.0, 5000.0);
+    assert!(points(&s) > first);
+    assert!(!s.info().can_redo, "a new stretch lets go of the steps taken back");
+    let path = s.freehand_path();
+    s.redo();
+    assert_eq!(s.freehand_path(), path, "redo put back a step let go of");
+    // past its first step the path is gone, and undo goes on to the stroke before it
+    assert_eq!(s.undo().as_deref(), Some("draw selection"));
+    assert_eq!(s.undo().as_deref(), Some("draw selection"));
+    assert_eq!(points(&s), 0);
+    assert!(ink(&s) && !s.has_selection());
+    s.undo();
+    assert!(!ink(&s), "the stroke before the selection is undone once the path is");
+    // a path closed into a selection opens again by undo, as it was (see the test after this)
+    stretch(50.0, 250.0, 50.0, 6000.0);
+    point(250.0, 250.0, 7000.0);
+    let closing = s.freehand_path();
+    s.close_freehand();
+    assert!(s.has_selection() && points(&s) == 0);
+    assert!(!s.info().can_redo);
+    assert_eq!(s.undo().as_deref(), Some("close selection"), "the selection made is undone as one step");
+    assert!(!s.has_selection());
+    assert_eq!(s.freehand_path(), closing);
+    s.set_touch_selecting(None);
+}
+
+/// The tester's video of the reference: with points of a lasso tapped, the hovering pen pulls a
+/// line from the last point to its tip (the next side), and the selection tool shows its own mark
+/// under the pen, not the brush's outline. A mouse or a pen without hover's events gives its place
+/// the same way. Touching, the line goes; closed, there's none.
+#[test]
+fn a_hovering_pen_pulls_a_lasso_s_next_side_and_shows_the_selection_mark() {
+    use crate::touch::PenHover;
+    let Some(s) = session(300, 300) else { return };
+    let hover = |x: f32, y: f32, ms: f64| Some(PenHover { x, y, height: 0.3, time_ms: ms });
+    // the brush's outline shows over the canvas until the tool opens
+    s.touch_pen_hover(hover(100.0, 100.0, 0.0));
+    assert!(s.pen_hover_cursor().is_some() && !s.select_hover_mark());
+    s.set_touch_selecting(Some(crate::touch::SelectTouch {
+        kind: crate::touch::SelectKind::Freehand,
+        join: crate::SelectionJoin::Add,
+        threshold: 0.5,
+    }));
+    assert!(s.pen_hover_cursor().is_none() && s.select_hover_mark());
+    // no path yet: nothing to pull
+    assert!(s.touch_pen_hover(hover(60.0, 60.0, 10.0)).is_empty());
+    assert!(s.freehand_path().is_empty());
+    for (k, (x, y)) in [(50.0f32, 50.0f32), (250.0, 60.0)].into_iter().enumerate() {
+        let ms = 100.0 + 300.0 * k as f64;
+        let _ = s.touch_down(1, PointerKind::Stylus, vec![sample(x, y, ms)]);
+        let _ = s.touch_up(1, vec![sample(x, y, ms + 40.0)]);
+    }
+    let tapped = s.freehand_path();
+    assert_eq!(tapped.len(), 4);
+    // hovering: the path runs on to the pen, and the app is told to draw it again
+    let out = s.touch_pen_hover(hover(200.0, 240.0, 800.0));
+    assert!(out.contains(&crate::TouchCommand::FreehandChanged), "{out:?}");
+    let pulled = s.freehand_path();
+    assert_eq!(pulled.len(), 6);
+    assert_eq!(&pulled[..4], &tapped[..]);
+    assert_eq!(&pulled[4..], &[200.0, 240.0]);
+    // gone from over the glass: the line goes
+    assert!(s.touch_pen_hover(None).contains(&crate::TouchCommand::FreehandChanged));
+    assert_eq!(s.freehand_path(), tapped);
+    // a pointer's place given by the app pulls it the same way
+    assert!(s.set_select_hover(120.0, 200.0, true));
+    assert_eq!(&s.freehand_path()[4..], &[120.0, 200.0]);
+    assert!(!s.set_select_hover(120.0, 200.0, true), "unchanged");
+    // touching, the path is what is drawn
+    let _ = s.touch_down(1, PointerKind::Stylus, vec![sample(150.0, 250.0, 1200.0)]);
+    assert_eq!(s.freehand_path(), tapped);
+    let _ = s.touch_up(1, vec![sample(150.0, 250.0, 1240.0)]);
+    // closed by its first point: no line
+    let _ = s.touch_down(1, PointerKind::Stylus, vec![sample(50.0, 50.0, 1600.0)]);
+    let _ = s.touch_up(1, vec![sample(50.0, 50.0, 1640.0)]);
+    assert!(s.has_selection());
+    assert!(s.freehand_path().is_empty());
+    // the tool closed: the mark goes, the outline is back
+    s.set_touch_selecting(None);
+    assert!(!s.select_hover_mark());
+    assert!(!s.set_select_hover(10.0, 10.0, true));
+}
+
+/// The tester's video of the reference: a star's points tapped one by one and the path closed by
+/// tapping its first point, then two-finger taps: the first takes the selection back and the path
+/// is open again with every point; each after takes back a point. Redo puts the points back and,
+/// with all of them back, closes it into the selection again. Before, the first undo took the
+/// whole selection back and the path was gone.
+#[test]
+fn undo_opens_a_closed_lasso_again_and_takes_its_points_back_one_at_a_time() {
+    let Some(s) = session(300, 300) else { return };
+    s.set_touch_selecting(Some(crate::touch::SelectTouch {
+        kind: crate::touch::SelectKind::Freehand,
+        join: crate::SelectionJoin::Add,
+        threshold: 0.5,
+    }));
+    let star: Vec<(f32, f32)> = (0..10)
+        .map(|i| {
+            let a = i as f32 * std::f32::consts::TAU / 10.0 - std::f32::consts::FRAC_PI_2;
+            let r = if i % 2 == 0 { 120.0 } else { 50.0 };
+            (150.0 + r * a.cos(), 150.0 + r * a.sin())
+        })
+        .collect();
+    let mut ms = 0.0;
+    let mut tap = |x: f32, y: f32| {
+        ms += 300.0;
+        let _ = s.touch_down(1, PointerKind::Stylus, vec![sample(x, y, ms)]);
+        let _ = s.touch_up(1, vec![sample(x, y, ms + 40.0)]);
+    };
+    for &(x, y) in &star {
+        tap(x, y);
+    }
+    let points = |s: &CanvasSession| s.freehand_path().len() / 2;
+    assert_eq!(points(&s), 10);
+    let open = s.freehand_path();
+    // its first point tapped: closed
+    tap(star[0].0, star[0].1);
+    assert!(s.has_selection() && points(&s) == 0);
+    let selected = s.shared.lock().selection.clone();
+    // undone ("close selection"): no selection, the path open again as it was
+    assert_eq!(s.undo().as_deref(), Some("close selection"));
+    assert!(!s.has_selection());
+    assert_eq!(s.freehand_path(), open);
+    // then a point at a time
+    for left in (7..10).rev() {
+        assert_eq!(s.undo().as_deref(), Some("draw polygon"));
+        assert_eq!(points(&s), left);
+    }
+    // redone: the points back, then closed again into the same selection
+    for back in 8..=10 {
+        assert_eq!(s.redo().as_deref(), Some("draw polygon"));
+        assert_eq!(points(&s), back);
+    }
+    assert_eq!(s.redo().as_deref(), Some("close selection"));
+    assert!(s.has_selection() && points(&s) == 0);
+    assert_eq!(s.shared.lock().selection.clone(), selected);
+    assert!(!s.info().can_redo);
+    // and open again by another undo
+    s.undo();
+    assert_eq!(s.freehand_path(), open);
+    s.set_touch_selecting(None);
 }
 
 #[test]
@@ -11556,6 +14605,80 @@ fn frosted_panels_come_six_numbers_each() {
     assert!(s.shared.lock().backdrop_windows.is_empty());
 }
 
+/// The brush cursor's outline an interface tells as a finger moves: kept as loops of points
+/// (a pair cut short and a loop with a value not finite left out), drawn by the window's frames
+/// with each pixel 1 - v² of what the frame shows there, and gone again without a trace.
+#[test]
+fn the_brush_cursor_s_outline_is_drawn_by_the_window_s_frames() {
+    use procraft_gpu::wgpu;
+    let side = 64;
+    let Some(s) = session(side, side) else { return };
+    s.set_cursor_outline(
+        vec![vec![8.0, 8.0, 56.0, 8.0, 56.0, 56.0, 8.0, 56.0, 3.0], vec![1.0, f32::NAN, 3.0, 4.0]],
+        2.0,
+    );
+    let square = vec![vec![[8.0, 8.0], [56.0, 8.0], [56.0, 56.0], [8.0, 56.0]]];
+    assert_eq!(s.shared.lock().cursor_outline, (square, 2.0));
+    s.set_cursor_outline(Vec::new(), 2.0);
+    assert!(s.shared.lock().cursor_outline.0.is_empty());
+    // a frame of the canvas (white) filling the window, with a dark band across it
+    let gpu = s.shared.lock().gpu.clone().unwrap();
+    {
+        let mut st = s.shared.lock();
+        st.view = Some(View::fit((side, side), (side, side)));
+        let layer = st.doc.current();
+        let mut rgba = vec![255u8; (side * side * 4) as usize];
+        for px in rgba.chunks_mut(4).skip((side * 40) as usize).take((side * 8) as usize) {
+            px.copy_from_slice(&[26, 26, 26, 255]);
+        }
+        st.canvas.as_mut().unwrap().upload_layer(&gpu, layer, &rgba).unwrap();
+    }
+    let window = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("window"),
+        size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = window.create_view(&Default::default());
+    let started = std::time::Instant::now();
+    let frame = || {
+        s.draw(&view, wgpu::TextureFormat::Rgba8Unorm, (side, side), procraft_engine::profile::Profile::Srgb, started);
+        assert_eq!(gpu.errors(), 0, "GPU errors");
+        procraft_gpu::read_texture(&gpu, &window, side, side).unwrap()
+    };
+    let at = |px: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * side + x) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    };
+    // (once its caches are made and the artwork shows)
+    for _ in 0..3 {
+        frame();
+    }
+    let before = frame();
+    // down the middle, 2 pixels wide: over the white and over the dark band
+    s.set_cursor_outline(vec![vec![32.0, 0.0, 32.0, 64.0]], 2.0);
+    let with = frame();
+    for y in [10, 44] {
+        for x in [31, 32] {
+            let (got, under) = (at(&with, x, y), at(&before, x, y));
+            for k in 0..3 {
+                let v = f32::from(under[k]) / 255.0;
+                let want = ((1.0 - v * v) * 255.0).round() as u8;
+                assert!(got[k].abs_diff(want) <= 2, "at ({x}, {y}): {got:?} over {under:?}");
+            }
+        }
+        assert_eq!(at(&with, 29, y), at(&before, 29, y), "beside the line");
+    }
+    assert!(at(&with, 32, 44)[0] >= 250, "white over the dark band: {:?}", at(&with, 32, 44));
+    // taken away as the finger lifts: the frame as it was
+    s.set_cursor_outline(Vec::new(), 0.0);
+    assert!(frame() == before, "the frame after the outline went differs from the one before it");
+}
+
 #[test]
 fn sets_kept_under_the_old_icon_numbering_get_their_icons_back() {
     let Some(s) = session(100, 100) else { return };
@@ -11855,13 +14978,14 @@ fn saving_while_idle_writes_only_what_changed() {
     assert!(s.save_if_idle(path.clone()).unwrap());
     // a new layer: the first one's file isn't written again
     let first = s.layers()[0].id;
-    let file = dir.join("layers").read_dir().unwrap().flatten().next().unwrap().path();
+    let file = dir.join("layers").join(format!("{first}.png"));
     let written = std::fs::metadata(&file).unwrap().modified().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(20));
     s.add_layer();
     assert!(s.save_if_idle(path.clone()).unwrap());
     assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), written);
-    assert_eq!(dir.join("layers").read_dir().unwrap().count(), 2);
+    // (each layer's picture and its thumbnail)
+    assert_eq!(dir.join("layers").read_dir().unwrap().count(), 4);
     // a layer whose file has gone is written again, though it hasn't changed
     std::fs::remove_file(&file).unwrap();
     assert!(s.save_if_idle(path.clone()).unwrap());
@@ -12031,7 +15155,8 @@ fn a_save_made_while_painting_goes_on_is_one_moment_and_opens_whole() {
             .iter()
             .map(|&id| {
                 let file = dir.join("layers").join(format!("{id}.png"));
-                let rgba = crate::project::read_png(&file, 256, 256).unwrap();
+                // (opened as the app opens it: a layer's file leaves its clear bottom out)
+                let rgba = crate::project::layer_png(&std::fs::read(&file).unwrap(), 256, 256).unwrap();
                 (0..ROWS).take_while(|&r| rgba[((row(r) * 256 + 128) * 4 + 3) as usize] > 0).count()
             })
             .collect();
@@ -13010,10 +16135,25 @@ fn the_brushes_are_kept_in_their_folder_and_an_earlier_version_s_taken_in() {
     let s = CanvasSession::new(64, 64);
     assert!(!s.open_brushes(d.clone()));
     assert!(dir.join("seen.txt").exists());
-    // a brush chosen and kept, alone, then with the library: a new session opens on it
+    // a brush chosen and kept with no library kept yet: the library is kept whole with it (choices
+    // alone would be passed over as the next session opens), and a new session opens on it
     assert!(s.select_brush(0, 3));
     assert!(s.keep_brush_choices(d.clone()));
-    assert!(!dir.join("library.json").exists());
+    assert!(dir.join("library.json").exists());
+    let first = CanvasSession::new(64, 64);
+    assert!(first.open_brushes(d.clone()));
+    assert_eq!((first.current_brush().set, first.current_brush().index), (0, 3));
+    // the next choice kept alone: the library's file isn't written again
+    let library_written = std::fs::metadata(dir.join("library.json")).unwrap().modified().unwrap();
+    let library_text = std::fs::read(dir.join("library.json")).unwrap();
+    assert!(s.select_brush(0, 2));
+    assert!(s.keep_brush_choices(d.clone()));
+    assert_eq!(std::fs::metadata(dir.join("library.json")).unwrap().modified().unwrap(), library_written);
+    assert_eq!(std::fs::read(dir.join("library.json")).unwrap(), library_text);
+    let second = CanvasSession::new(64, 64);
+    assert!(second.open_brushes(d.clone()));
+    assert_eq!((second.current_brush().set, second.current_brush().index), (0, 2));
+    assert!(s.select_brush(0, 3));
     assert!(s.keep_brushes(d.clone()));
     let t = CanvasSession::new(64, 64);
     assert!(t.open_brushes(d.clone()));
@@ -14914,6 +18054,144 @@ fn the_clone_source_starts_in_the_middle_is_dragged_and_follows_the_brush() {
     assert_eq!(s.adjustment_shown().clone_puck, None);
 }
 
+/// A brush whose file keeps the phone's Pressure slider starts it there for each tool (full where
+/// it keeps none), and a Pressure moved goes out with the brush shared.
+#[test]
+fn a_brushs_own_pressure_starts_its_slider_and_goes_out_with_it() {
+    let mut brush = procraft_engine::brush::Brush::round_pen();
+    assert_eq!(crate::starting_sliders_of(&brush, ToolKind::Paint).pressure, 1.0);
+    brush.pressures = [Some(0.75), None, Some(0.5)];
+    let starts =
+        [ToolKind::Paint, ToolKind::Smudge, ToolKind::Erase].map(|t| crate::starting_sliders_of(&brush, t).pressure);
+    assert_eq!(starts, [0.75, 1.0, 0.5]);
+    let Some(s) = session(64, 64) else { return };
+    let mut st = s.shared.lock();
+    let (set, index) = (0, 0);
+    let plain = st.library[set].brushes[index].clone();
+    // not moved: none kept (full); moved, kept for that tool
+    assert_eq!(st.with_sliders(&plain, set, index).pressures, plain.pressures);
+    st.sliders.insert((ToolKind::Paint, set, index), crate::Sliders { pressure: 0.4, ..crate::DEFAULT_SLIDERS });
+    assert_eq!(st.with_sliders(&plain, set, index).pressures[0], Some(0.4));
+}
+
+/// Clone's source held on, still, for 1.3 s locks where the app asks for it (the phone's), and
+/// only there: by default (the tablet's, which shows no lock) a hold of any length leaves it free,
+/// the source staying where it was.
+#[test]
+fn the_clone_source_held_on_locks_only_where_the_app_asks_for_it() {
+    use crate::adjust_menu::Adjustment;
+    let Some(s) = session(200, 200) else { return };
+    let locked = || s.adjustment_shown().clone_locked;
+    let puck = || s.adjustment_shown().clone_puck.unwrap_or_default();
+    s.stroke_begin(PointerKind::Finger, vec![sample(60.0, 100.0, 0.0)]);
+    s.stroke_end(vec![]);
+    assert!(s.adjustment_start(Adjustment::Clone));
+    let at = puck();
+    // the default: held on for 1.3 s, 2 s, 5 s, still free, and not moved
+    s.touch_down(1, PointerKind::Finger, vec![sample(102.0, 100.0, 1000.0)]);
+    for tick in [2300.0, 3000.0, 6000.0] {
+        s.touch_tick(tick);
+        assert!(!locked(), "locked at {tick} ms by default");
+    }
+    s.touch_up(1, vec![sample(102.0, 100.0, 6100.0)]);
+    assert!(!locked());
+    assert_eq!(puck(), at);
+    // asked for: a second free, 1.3 s locked
+    s.set_clone_hold_lock(true);
+    s.touch_down(1, PointerKind::Finger, vec![sample(102.0, 100.0, 7000.0)]);
+    s.touch_tick(8000.0);
+    assert!(!locked());
+    s.touch_tick(8300.0);
+    assert!(locked());
+    s.touch_up(1, vec![sample(102.0, 100.0, 8400.0)]);
+    assert!(locked());
+    // turned off again, a hold no longer lets it go
+    s.set_clone_hold_lock(false);
+    s.touch_down(1, PointerKind::Finger, vec![sample(102.0, 100.0, 9000.0)]);
+    s.touch_tick(11000.0);
+    s.touch_up(1, vec![sample(102.0, 100.0, 11100.0)]);
+    assert!(locked());
+    assert!(!s.adjustment_clone_lock(false));
+    assert!(!locked());
+}
+
+/// Clone's source held on, still, for 1.3 s locks (held again, it lets go) where the app asks for
+/// it: locked, each stroke copies from where it was locked, the source staying put; free, a stroke
+/// keeps the last distance. A drag doesn't lock it, and a locked source dragged stays locked where put.
+#[test]
+fn the_clone_source_held_on_locks_so_each_stroke_copies_from_there() {
+    use crate::adjust_menu::Adjustment;
+    let Some(s) = session(200, 200) else { return };
+    s.set_clone_hold_lock(true);
+    let near = |x: f32, y: f32| {
+        let p = s.adjustment_shown().clone_puck.unwrap_or_default();
+        assert!(p.len() == 2 && (p[0] - x).abs() < 0.01 && (p[1] - y).abs() < 0.01, "{p:?} not ({x}, {y})");
+    };
+    let locked = || s.adjustment_shown().clone_locked;
+    // where the stroke under way copies from at its start (canvas pixels)
+    let source = |x: f32, y: f32| {
+        let o = s.shared.lock().clone_source;
+        assert!(o.is_some_and(|o| (o.x - x).abs() < 0.01 && (o.y - y).abs() < 0.01), "{o:?} not ({x}, {y})");
+    };
+    // a stroke: down, checked as it starts, along, and up
+    let stroke = |from: (f32, f32), to: (f32, f32), at: f64, starts: &dyn Fn()| {
+        s.touch_down(1, PointerKind::Finger, vec![sample(from.0, from.1, at)]);
+        starts();
+        s.touch_move(1, vec![sample((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0, at + 20.0)]);
+        s.touch_move(1, vec![sample(to.0, to.1, at + 40.0)]);
+        s.touch_up(1, vec![sample(to.0, to.1, at + 50.0)]);
+    };
+    s.stroke_begin(PointerKind::Finger, vec![sample(60.0, 100.0, 0.0)]);
+    s.stroke_end(vec![]);
+    assert!(s.adjustment_start(Adjustment::Clone));
+    near(100.0, 100.0);
+    assert!(!locked());
+    // held a second: still free; 1.3 s: locked, where it was
+    s.touch_down(1, PointerKind::Finger, vec![sample(102.0, 100.0, 1000.0)]);
+    s.touch_tick(2000.0);
+    assert!(!locked());
+    s.touch_tick(2300.0);
+    assert!(locked());
+    s.touch_up(1, vec![sample(102.0, 100.0, 2400.0)]);
+    near(100.0, 100.0);
+    // a stroke copies from the lock, the source staying put
+    stroke((180.0, 180.0), (140.0, 190.0), 3000.0, &|| source(100.0, 100.0));
+    near(100.0, 100.0);
+    // the next, wherever it starts, from the lock again
+    stroke((20.0, 190.0), (60.0, 180.0), 4000.0, &|| source(100.0, 100.0));
+    near(100.0, 100.0);
+    // held again: free, a stroke copying from where the source is and it following the brush
+    s.touch_down(1, PointerKind::Finger, vec![sample(100.0, 100.0, 5000.0)]);
+    s.touch_tick(6400.0);
+    s.touch_up(1, vec![sample(100.0, 100.0, 6500.0)]);
+    assert!(!locked());
+    stroke((180.0, 180.0), (140.0, 190.0), 7000.0, &|| source(100.0, 100.0));
+    near(60.0, 110.0);
+    // and the next keeps that distance
+    stroke((190.0, 120.0), (150.0, 140.0), 7500.0, &|| ());
+    near(70.0, 60.0);
+    s.undo();
+    near(60.0, 110.0);
+    // a drag, held as long, doesn't lock it
+    s.touch_down(1, PointerKind::Finger, vec![sample(60.0, 110.0, 8000.0)]);
+    s.touch_move(1, vec![sample(120.0, 80.0, 8100.0)]);
+    s.touch_tick(9500.0);
+    s.touch_up(1, vec![sample(120.0, 80.0, 9600.0)]);
+    assert!(!locked());
+    near(120.0, 80.0);
+    // locked, then dragged: locked where it is put
+    assert!(s.adjustment_clone_lock(true));
+    s.touch_down(1, PointerKind::Finger, vec![sample(120.0, 80.0, 10000.0)]);
+    s.touch_move(1, vec![sample(60.0, 60.0, 10100.0)]);
+    s.touch_up(1, vec![sample(60.0, 60.0, 10200.0)]);
+    assert!(locked());
+    stroke((160.0, 160.0), (120.0, 170.0), 11000.0, &|| source(60.0, 60.0));
+    near(60.0, 60.0);
+    // closing Clone lets it go
+    assert!(s.adjustment_end(true));
+    assert!(!locked());
+}
+
 /// Text as the tests draw it: Inter, black, at the canvas's top left.
 fn text_info(text: &str) -> crate::TextInfo {
     crate::TextInfo {
@@ -15012,6 +18290,43 @@ fn text_drawn_into_its_layer_a_part_at_a_time_is_as_drawn_whole() {
 }
 
 #[test]
+fn text_of_many_lines_at_the_widest_leading_keeps_a_box_its_lines_allow_and_draws_within_the_canvas() {
+    use procraft_engine::document::{TEXT_OFFSET_MOST_PX, text_offset_most};
+    crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+    let lines = 400usize;
+    let words: String = (0..lines).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+    // a 1-point size (1.83 pixels at 132 dpi) with leading asked far past the most: kept to it
+    let size = 132.0f32 / 72.0;
+    let info = crate::TextInfo { size, leading: 1e6, x: 10.0, y: 10.0, ..text_info(&words) };
+    let started = std::time::Instant::now();
+    let b = crate::text_box(info.clone());
+    let kept_leading = text_offset_most(size) * size;
+    assert!((kept_leading - TEXT_OFFSET_MOST_PX).abs() < 0.01);
+    // each line's pitch is the leading and a line's height: the box no taller than that allows
+    let line = size * 2.0;
+    let most = lines as f32 * (kept_leading + line);
+    let least = (lines - 1) as f32 * kept_leading;
+    assert!(b[3].is_finite() && b[3] >= least && b[3] <= most, "box {b:?}: {least}..{most}");
+    // drawn on a canvas, nothing past it is made: only its own pixels come back
+    let Some(s) = session(64, 64) else { return };
+    let id = s.text_begin(None, info.clone()).unwrap();
+    assert!(s.set_text(info.clone()).is_some());
+    assert!(s.draw_text_into_layer());
+    s.text_end(true);
+    let kept = s.layer_text(id).unwrap();
+    assert!((kept.leading * kept.size - TEXT_OFFSET_MOST_PX).abs() < 0.05, "{kept:?}");
+    // all of it chosen: a picture no bigger than the most, or none
+    if let Some(p) = crate::draw_chosen_text(info.clone(), 0, words.chars().count() as u32, 0xFF00_76FD) {
+        assert!(u64::from(p.width) * u64::from(p.height) <= 4096 * 4096);
+    }
+    // raised and spaced at their widest too, still measured
+    let wide = crate::TextInfo { kerning: -1e9, tracking: 1e9, baseline: f32::MAX, ..info };
+    let b = crate::text_box(wide);
+    assert!(b.iter().all(|v| v.is_finite()) && b[2] >= 0.0 && b[3] >= 0.0, "{b:?}");
+    assert!(started.elapsed().as_secs() < 20, "laid out in {:?}", started.elapsed());
+}
+
+#[test]
 fn every_letter_drawn_falls_within_where_the_text_reaches() {
     crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
     crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Bold.ttf").to_vec());
@@ -15033,6 +18348,21 @@ lines gj"
             ..base.clone()
         });
         cases.push(crate::TextInfo { baseline: v, ..base.clone() });
+    }
+    // the phone's wider spacing (to ±500%) and offsets (to ±500 pixels): ink still within reach
+    for v in [-5.0f32, 3.0, 5.0] {
+        cases.push(crate::TextInfo { kerning: v, size: 20.0, x: 300.0, ..base.clone() });
+        cases.push(crate::TextInfo { tracking: v, size: 20.0, x: 300.0, text: "Wavy gj".to_owned(), ..base.clone() });
+        cases.push(crate::TextInfo {
+            leading: v,
+            size: 30.0,
+            y: 340.0,
+            text: "Two
+lines gj"
+                .to_owned(),
+            ..base.clone()
+        });
+        cases.push(crate::TextInfo { baseline: v, size: 30.0, y: 340.0, ..base.clone() });
     }
     cases.push(crate::TextInfo { underline: true, outline: true, ..base.clone() });
     cases.push(crate::TextInfo { vertical: true, text: "Tall gj".to_owned(), ..base.clone() });
@@ -15292,6 +18622,83 @@ there"
     // across both lines: as tall as two
     let both = crate::draw_chosen_text(plain, 0, 11, 0xFF0076FD).expect("both lines");
     assert!(both.height as f32 > (first[2] - first[1]) * 1.5, "{} {first:?}", both.height);
+}
+
+/// How wide the ring round a chosen "O" shows between its left stem and its counter (the narrowest,
+/// in pixels), and the stem there, drawn by `draw` at `size` canvas px.
+fn chosen_ring_inside(
+    draw: fn(crate::TextInfo, u32, u32, u32) -> Option<crate::TextPicture>,
+    size: f32,
+) -> (usize, usize) {
+    let regular = include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf");
+    crate::add_text_font(regular.to_vec());
+    let info = crate::TextInfo { size, ..text_info("O") };
+    let p = draw(info, 0, 1, 0xFF00_76FD).expect("the O chosen");
+    let (w, h) = (p.width as usize, p.height as usize);
+    // a pixel: 0 empty, 1 ring (blue showing), 2 letter (black over it)
+    let kind = |x: usize, y: usize| {
+        let q = &p.rgba[(y * w + x) * 4..(y * w + x) * 4 + 4];
+        if q[3] < 128 {
+            0
+        } else if q[2] >= 128 {
+            1
+        } else {
+            2
+        }
+    };
+    // the narrowest ring between the left stem and the counter (level with the O's middle), and
+    // the stem there
+    let mut best: Option<(usize, usize)> = None;
+    for y in 0..h {
+        let row: Vec<u8> = (0..w).map(|x| kind(x, y)).collect();
+        let Some(stem_at) = row.iter().position(|&k| k == 2) else { continue };
+        let stem = row[stem_at..].iter().take_while(|&&k| k == 2).count();
+        let after = stem_at + stem;
+        let ring = row[after..].iter().take_while(|&&k| k == 1).count();
+        // the counter's empty middle after it, and a stem again on the right
+        let empty = row[after + ring..].iter().take_while(|&&k| k == 0).count();
+        if ring == 0 || empty < 2 || !row[after + ring + empty..].contains(&2) {
+            continue;
+        }
+        if best.is_none_or(|(r, _)| ring < r) {
+            best = Some((ring, stem));
+        }
+    }
+    best.expect("a row across the counter")
+}
+
+/// The phone app's ring round chosen letters as measured: 0.05 em outside the letter (50 px round a
+/// 1000 px "O"), and never under about 6.5 canvas px (a 44 px "O", 24 pt at 132 dpi, rings ~6.5 px,
+/// not 2): measured inside the O's counter, beside its left stem.
+#[test]
+fn the_phones_chosen_letters_are_ringed_a_twentieth_of_their_size_and_at_least_six_and_a_half_pixels() {
+    let (big, stem) = chosen_ring_inside(crate::draw_chosen_text_phone, 1000.0);
+    assert!((big as f32 - 50.0).abs() <= 2.0, "{big} px round a 1000 px O (stem {stem})");
+    let (small, _) = chosen_ring_inside(crate::draw_chosen_text_phone, 44.4);
+    assert!((small as f32 - 6.5).abs() <= 1.0, "{small} px round a 44 px O");
+    let (mid, _) = chosen_ring_inside(crate::draw_chosen_text_phone, 172.5);
+    assert!((mid as f32 - 8.6).abs() <= 1.0, "{mid} px round a 172 px O");
+}
+
+/// The tablet keeps its own ring, apart from the phone's: a stroke 0.08 of the text's size (at
+/// least a pixel), so 0.04 em shows outside the letter (40 px round a 1000 px "O", about 2 round a
+/// 44 px one).
+#[test]
+fn the_tablets_chosen_letters_keep_a_ring_stroked_at_eight_hundredths_of_their_size() {
+    use crate::text_draw::{ChosenRing, chosen_ring_stroke};
+    // each app's rule, exactly
+    assert_eq!(chosen_ring_stroke(1000.0, ChosenRing::Tablet), 80.0);
+    assert_eq!(chosen_ring_stroke(44.0, ChosenRing::Tablet), 3.52);
+    assert_eq!(chosen_ring_stroke(5.0, ChosenRing::Tablet), 1.0);
+    assert_eq!(chosen_ring_stroke(1000.0, ChosenRing::Phone), 100.0);
+    assert_eq!(chosen_ring_stroke(172.5, ChosenRing::Phone), 17.25);
+    assert_eq!(chosen_ring_stroke(44.0, ChosenRing::Phone), 13.0);
+    assert_eq!(chosen_ring_stroke(5.0, ChosenRing::Phone), 13.0);
+    // and as drawn: the tablet's call rings as before, not as the phone's
+    let (big, stem) = chosen_ring_inside(crate::draw_chosen_text, 1000.0);
+    assert!((big as f32 - 40.0).abs() <= 2.0, "{big} px round a 1000 px O (stem {stem})");
+    let (small, _) = chosen_ring_inside(crate::draw_chosen_text, 44.4);
+    assert!((small as f32 - 1.8).abs() <= 1.0, "{small} px round a 44 px O");
 }
 
 #[test]
@@ -16205,6 +19612,63 @@ fn a_dragged_crop_frame_keeps_whole_pixels() {
         (4..100usize).flat_map(|y| before[(y * 100 + 10) * 4..(y * 100 + 100) * 4].to_vec()).collect();
     assert_eq!(w, 90);
     assert!(after == expected, "the crop shifted or blurred what it kept");
+}
+
+#[test]
+fn a_snapping_crop_frame_snaps_onto_the_box_round_what_the_layers_shown_have_painted() {
+    let Some(s) = session(1000, 1000) else { return };
+    s.set_brush_size(0.2);
+    // a dot on the first layer, one on a second, and one on a third that is hidden
+    let mut ids = vec![s.layers()[0].id];
+    for (k, (x, y)) in [(300.0, 400.0), (600.0, 700.0), (800.0, 150.0)].into_iter().enumerate() {
+        if k > 0 {
+            ids.push(s.add_layer());
+        }
+        s.stroke_begin(PointerKind::Finger, vec![sample(x, y, 0.0)]);
+        s.stroke_end(vec![]);
+    }
+    assert!(s.set_layer_visible(ids[2], false));
+    let _ = pixel(&s, 0, 0);
+    // each layer's box, as the GPU finds it
+    let boxes: Vec<[f32; 4]> = {
+        let guard = s.shared.lock();
+        let (canvas, gpu) = (guard.canvas.as_ref().unwrap(), guard.gpu.as_ref().unwrap());
+        let ids: Vec<_> = ids.iter().map(|&id| procraft_engine::document::LayerId(id)).collect();
+        canvas
+            .painted_boxes(gpu, &ids)
+            .into_iter()
+            .map(|b| b.map(|b| [b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32]).unwrap())
+            .collect()
+    };
+    let shown = [boxes[0][0].min(boxes[1][0]), boxes[0][1].min(boxes[1][1]), boxes[0][2].max(boxes[1][2])];
+    s.crop_begin();
+    s.shared.lock().view_motion = None;
+    s.crop_set_snapping(true);
+    let to_window = |x: f32, y: f32| {
+        let v = s.shared.lock().view.unwrap();
+        v.to_screen().apply(procraft_engine::geom::Vec2::new(x, y))
+    };
+    // the whole canvas framed again (snapping kept), a side taken at its middle and dragged to
+    // `to` (canvas pixels), let go
+    let drag = |from: (f32, f32), to: (f32, f32)| {
+        s.crop_reset();
+        let (a, b) = (to_window(from.0, from.1), to_window(to.0, to.1));
+        s.crop_press(a.x, a.y);
+        s.crop_drag(b.x, b.y);
+        s.crop_release();
+        s.crop_shown().unwrap()
+    };
+    // 6 pixels short of the shown box's left, top and right: onto them
+    assert_eq!(drag((0.0, 500.0), (shown[0] + 6.0, 500.0)).x, shown[0]);
+    assert_eq!(drag((500.0, 0.0), (500.0, shown[1] - 6.0)).y, shown[1]);
+    let c = drag((1000.0, 500.0), (shown[2] + 6.0, 500.0));
+    assert_eq!(c.x + c.width, shown[2]);
+    // not onto the hidden layer's: the right side 6 short of it stays where it is dragged
+    let c = drag((1000.0, 500.0), (boxes[2][2] + 6.0, 500.0));
+    assert_eq!(c.x + c.width, boxes[2][2] + 6.0);
+    // with snapping off, nowhere
+    s.crop_set_snapping(false);
+    assert_eq!(drag((0.0, 500.0), (shown[0] + 6.0, 500.0)).x, shown[0] + 6.0);
 }
 
 #[test]
@@ -18171,6 +21635,42 @@ fn new_text_is_sized_and_placed_as_it_looks_on_screen() {
     assert!((next.size - 128.0).abs() < 1e-3);
 }
 
+#[test]
+fn the_phone_s_add_text_zooms_out_and_new_text_is_sized_for_where_the_view_goes() {
+    // a 2048-pixel square on a 390 x 844 point phone, three pixels a point: fitted across, y 227-617
+    let (side, screen) = (2048u32, (1170u32, 2532u32));
+    let s = CanvasSession::new(side, side);
+    {
+        let mut st = s.shared.lock();
+        st.window_size = screen;
+        st.view = Some(st.fitted_view());
+    }
+    let pt = |px: f32| px / 3.0;
+    let fitted = s.view_matrix();
+    assert!((pt(fitted[0] * 2048.0) - 390.0).abs() < 0.01 && (pt(fitted[5]) - 227.0).abs() < 0.01, "{fitted:?}");
+    // zoomed out to 246.7 of the 390 points, centred on the screen's middle (195, 422): measured
+    // x 72-318.7, y 298.3-545
+    let to = s.settle_to_fit_share(246.7 / 390.0);
+    let shown = pt(to[0] * 2048.0);
+    println!("canvas {shown:.2} pt square at ({:.2}, {:.2})", pt(to[4]), pt(to[5]));
+    assert!((shown - 246.7).abs() < 0.01, "{shown}");
+    assert!((pt(to[4]) - 71.65).abs() < 0.01 && (pt(to[5]) - 298.65).abs() < 0.01, "{to:?}");
+    assert!((pt(to[4]) - 72.0).abs() < 0.5 && (pt(to[5]) - 298.3).abs() < 0.5);
+    // new text placed while it settles is sized for the view it goes to: the 310-point box is
+    // 2574 canvas pixels across (measured x -266 to 2308), centred across the canvas
+    let t = s.new_text_placed(text_info("Text"), 1170.0, 2532.0, 3.0 * 0.6345);
+    println!("box {:.1} px wide from {:.1}", t.width, t.x);
+    assert!((t.width - 2574.0).abs() < 4.0, "{}", t.width);
+    assert!((t.x + 266.0).abs() < 4.0 && (t.x + t.width / 2.0 - 1024.0).abs() < 0.01, "{}", t.x);
+    // settled, it stays there
+    std::thread::sleep(std::time::Duration::from_secs_f32(s.view_settle_seconds()));
+    s.shared.lock().step_view_motion();
+    assert_eq!(s.view_matrix(), to);
+    // a share that isn't one does nothing
+    assert!(s.settle_to_fit_share(f32::NAN).is_empty() && s.settle_to_fit_share(0.0).is_empty());
+    assert_eq!(s.view_matrix(), to);
+}
+
 /// On request (`CROSS_OUT=path.png`, `CROSS_FILE=brush file`, `CROSS_SIZE` slider): the brush
 /// paints an orange stroke across and a cyan one down through it, as a side-by-side check.
 #[test]
@@ -18433,10 +21933,28 @@ fn a_studio_slider_swept_draws_only_the_newest_sample_stroke_and_stays_quick() {
          now: {drawn} drawn (the last: {last}), {after:?} after; the slider's calls: middle {middle:?}, most {:?}",
         sorted.last()
     );
-    // the newest ask to arrive is drawn (with the settings as they are then), and few others. On a
-    // busy machine the asks' threads can arrive out of step order, so the last step's own ask may
-    // be the one that gives way: that one is told by `last`, printed above, not asserted
-    assert!(*drawn >= 1 && *drawn <= 20, "{drawn} {last}");
+    // the newest ask to arrive is drawn (with the settings as they are then). On a busy machine the
+    // asks' threads can arrive out of step order, so the last step's own ask may be the one that
+    // gives way: that one is told by `last`, printed above, not asserted. How many of these paced
+    // asks are drawn goes by how quick a stroke is against the steps 2 ms apart, so it isn't
+    // bounded here: on a quick GPU (strokes of 3 to 6 ms) 23 to 30 of the 41 were, nothing piling
+    // up; the asks let go at once below tell the newest-only drawing whatever the GPU
+    assert!(*drawn >= 1, "{drawn} {last}");
+    // 41 asks let go together, quicker than any GPU draws a stroke: the newest alone is drawn (the
+    // first to take its turn too, should it have taken it before the others had asked)
+    let gate = std::sync::Arc::new(std::sync::Barrier::new(41));
+    let at_once: Vec<_> = (0..41)
+        .map(|_| {
+            let (asker, gate) = (std::sync::Arc::clone(&s), std::sync::Arc::clone(&gate));
+            std::thread::spawn(move || {
+                gate.wait();
+                asker.studio_preview(1060, 324).is_some()
+            })
+        })
+        .collect();
+    let burst = at_once.into_iter().map(|h| h.join().unwrap_or(false)).filter(|&d| d).count();
+    eprintln!("41 asked at once: {burst} drawn");
+    assert!((1..=2).contains(&burst), "{burst} of 41 asked at once drawn");
     // nothing piles up: done within two strokes' time of the last step, or (on a machine busy
     // enough to slow every stroke) at least four times sooner than the old way, timed alongside
     assert!(
@@ -18740,6 +22258,45 @@ fn liquify_closed_is_one_step_that_undone_opens_it_again() {
     assert!(open(&s) && line_row(&s) == two);
 }
 
+/// Where Liquify has moved nothing, the layer shows exactly as it is, every pixel of it: as it
+/// opens, with Adjust at none, with its stroke undone, after Reset, and kept so. (On an Adreno 750,
+/// Vulkan and OpenGL ES alike, the copy read filtered at each pixel's middle came out a level off
+/// along the line's soft edges, 91 pixels of this canvas: the layer showed changed as Liquify
+/// opened, and its undo past every stroke and its closing disagreed.)
+#[test]
+fn liquify_shows_the_layer_exactly_where_it_moved_nothing() {
+    use crate::Adjustment;
+    let Some(s) = session(100, 100) else { return };
+    s.set_brush_size(0.2);
+    s.set_color(0.0, 0.0, 0.0);
+    s.stroke_begin(PointerKind::Finger, vec![sample(5.0, 50.0, 0.0)]);
+    s.stroke_add((1..10).map(|i| sample(5.0 + i as f32 * 10.0, 50.0, f64::from(i) * 8.0)).collect());
+    s.stroke_end(vec![]);
+    let layer = whole(&s);
+    // (the line's edges are soft: pixels between clear and black, where a filtered read shows)
+    assert!(layer.chunks(4).any(|p| p[3] > 0 && p[0] > 0 && p[0] < 255));
+    let differ = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(p, q)| p != q).count();
+    assert!(s.adjustment_start(Adjustment::Liquify));
+    s.adjustment_liquify_value(0, 0.12);
+    s.adjustment_liquify_value(3, 0.0);
+    assert_eq!(differ(&whole(&s), &layer), 0, "opened");
+    push_down(&s, 25.0);
+    let pushed = whole(&s);
+    assert!(differ(&pushed, &layer) > 0, "the push did nothing");
+    s.adjustment_liquify_amount(0.0);
+    s.adjustment_liquify_amount_end();
+    assert_eq!(differ(&whole(&s), &layer), 0, "with Adjust at none");
+    assert_eq!(s.undo().as_deref(), Some("Adjust"));
+    assert!(whole(&s) == pushed);
+    assert_eq!(s.undo().as_deref(), Some("Push"));
+    assert_eq!(differ(&whole(&s), &layer), 0, "its stroke undone");
+    assert_eq!(s.redo().as_deref(), Some("Push"));
+    s.adjustment_liquify_reset();
+    assert_eq!(differ(&whole(&s), &layer), 0, "after Reset");
+    assert!(s.adjustment_end(true));
+    assert_eq!(differ(&whole(&s), &layer), 0, "kept");
+}
+
 /// Each drag of the Adjust slider is an undo step of its own, two in a row undone one at a time.
 #[test]
 fn liquify_each_adjust_drag_is_its_own_step() {
@@ -18885,6 +22442,108 @@ fn liquify_two_fingers_tapped_undo_a_stroke_and_three_redo_it() {
     assert!(whole(&s) == two, "the called-off stroke stayed");
     assert_eq!(s.undo().as_deref(), Some("Push"));
     assert!(whole(&s) == one);
+}
+
+/// Liquify by finger as a hand does it, every stroke made by touches and coasting on after its
+/// lift, then two fingers tapped again and again: each tap undoes one stroke whole, pixel for
+/// pixel, and Liquify stays open with the view and the layers as they were; three fingers tapped
+/// bring the strokes back one at a time (#390).
+#[test]
+fn liquify_finger_strokes_undo_a_tap_at_a_time_and_liquify_stays_open() {
+    use crate::{Adjustment, TouchCommand};
+    let Some(s) = liquify_on_a_line() else { return };
+    // some momentum, as by default: each stroke goes on after it lifts
+    s.adjustment_liquify_value(3, 0.5);
+    let open = |s: &CanvasSession| s.adjustment_shown().adjustment == Some(Adjustment::Liquify);
+    // how many pixels of the canvas shown differ
+    let differ = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(p, q)| p != q).count();
+    // the touches' time runs on until nothing is due: what the lift set going stops
+    let settle = |mut now: f64| {
+        let mut ticks = 0;
+        while let Some(due) = s.touch_deadline() {
+            now = now.max(due);
+            s.touch_tick(now);
+            ticks += 1;
+            assert!(ticks < 400, "the stroke never stopped");
+        }
+    };
+    // a finger pushed down across the line at `x` from `ms`, quick to the end and lifted moving
+    let lifted = |x: f32, ms: f64| {
+        s.touch_down(1, PointerKind::Finger, vec![sample(x, 40.0, ms)]);
+        for i in 1..=16 {
+            s.touch_move(1, vec![sample(x, 40.0 + i as f32 * 2.0, ms + f64::from(i) * 8.0)]);
+        }
+        s.touch_up(1, vec![sample(x, 74.0, ms + 136.0)]);
+    };
+    // and gone on until it stopped
+    let stroke = |x: f32, ms: f64| {
+        lifted(x, ms);
+        settle(ms + 136.0);
+    };
+    // `fingers` tapped from `ms`, landing 15 ms apart where nothing would liquify much, lifted 90 ms
+    // after the first landed
+    let tap = |fingers: u64, ms: f64| -> Vec<TouchCommand> {
+        let mut out = Vec::new();
+        for id in 1..=fingers {
+            let x = 20.0 + id as f32 * 15.0;
+            out.extend(s.touch_down(id, PointerKind::Finger, vec![sample(x, 85.0, ms + (id - 1) as f64 * 15.0)]));
+        }
+        for id in 1..=fingers {
+            let x = 20.0 + id as f32 * 15.0;
+            out.extend(s.touch_up(id, vec![sample(x, 85.0, ms + 90.0 + id as f64)]));
+        }
+        settle(ms + 100.0);
+        out
+    };
+    let count = |out: &[TouchCommand], c: TouchCommand| out.iter().filter(|o| **o == c).count();
+    let line = whole(&s);
+    let (view, layers) = (s.view_matrix(), s.layers().len());
+    stroke(25.0, 1000.0);
+    let one = whole(&s);
+    stroke(70.0, 3000.0);
+    let two = whole(&s);
+    let (first, second) = (differ(&line, &one), differ(&one, &two));
+    assert!(first > 50 && second > 50, "the strokes moved {first} and {second} pixels");
+    assert!(open(&s));
+    // two fingers tapped: one undo; done as every platform does it, the last stroke goes whole
+    let out = tap(2, 5000.0);
+    assert_eq!((count(&out, TouchCommand::Undo), count(&out, TouchCommand::Redo)), (1, 0), "{out:?}");
+    assert_eq!(differ(&whole(&s), &two), 0, "the tap itself changed the canvas");
+    assert_eq!(s.undo().as_deref(), Some("Push"));
+    assert_eq!(differ(&whole(&s), &one), 0, "the undo left part of the last stroke");
+    assert!(open(&s), "Liquify closed with a stroke still to undo");
+    assert!(s.info().can_redo);
+    // again: the first stroke goes too, Liquify still open with nothing liquified
+    let out = tap(2, 6000.0);
+    assert_eq!(count(&out, TouchCommand::Undo), 1, "{out:?}");
+    assert_eq!(s.undo().as_deref(), Some("Push"));
+    assert_eq!(differ(&whole(&s), &line), 0, "the undo left part of the first stroke");
+    assert!(open(&s) && !s.adjustment_shown().liquified);
+    // three fingers tapped bring them back, one each, as they were
+    let out = tap(3, 7000.0);
+    assert_eq!((count(&out, TouchCommand::Undo), count(&out, TouchCommand::Redo)), (0, 1), "{out:?}");
+    assert_eq!(s.redo().as_deref(), Some("Push"));
+    assert_eq!(differ(&whole(&s), &one), 0, "the redo didn't bring the first stroke back whole");
+    let out = tap(3, 8000.0);
+    assert_eq!(count(&out, TouchCommand::Redo), 1, "{out:?}");
+    assert_eq!(s.redo().as_deref(), Some("Push"));
+    assert_eq!(differ(&whole(&s), &two), 0, "the redo didn't bring the second stroke back whole");
+    assert!(open(&s) && !s.info().can_redo);
+    // tapped as soon as a stroke lifts, still coasting: it is undone whole, the coasting with it
+    lifted(50.0, 9000.0);
+    for i in 1..=3 {
+        s.touch_tick(9136.0 + f64::from(i) * 16.0);
+    }
+    let coasted = differ(&whole(&s), &two);
+    assert!(coasted > 50, "the third stroke moved {coasted} pixels");
+    let out = tap(2, 9190.0);
+    assert_eq!(count(&out, TouchCommand::Undo), 1, "{out:?}");
+    assert_eq!(s.undo().as_deref(), Some("Push"));
+    assert_eq!(differ(&whole(&s), &two), 0, "the undo left part of the coasting stroke");
+    assert!(open(&s));
+    // and nothing else changed: the view, the layers
+    assert_eq!(s.view_matrix(), view, "the taps moved the view");
+    assert_eq!(s.layers().len(), layers);
 }
 
 /// Liquify held still works on as the time passes, a stamp at a time adding up to the whole of it.
@@ -19236,8 +22895,9 @@ fn a_dip_pen_at_its_least_draws_a_fine_line_at_any_zoom_and_pressure() {
     };
     for off in [0.0, 0.5] {
         let Some(least) = ink(0.01, 1.0, 1.0, off) else { return };
-        // a line of about a pixel and a half at its least, the same zoomed in
-        assert!(least < 1.8, "{least} at {off}");
+        // a line of about a pixel and a half at its least, the same zoomed in (1.80 since its edge
+        // is read as a disc picture's, whose levels at this size are finer than the one-pixel rim)
+        assert!(least < 1.85, "{least} at {off}");
         assert!((ink(0.01, 1.0, 4.0, off).unwrap() - least).abs() < 0.02);
         // a light touch takes its usual size down to about that, a firm one doesn't
         let light = ink(0.335, 0.02, 1.0, off).unwrap();
@@ -20436,6 +24096,116 @@ fn paced_sample_strokes_make_the_next_piece_ready_while_the_gpu_lays_one() {
 /// built up gradually, on a full GPU and an old one's fragment passes, but for a level here and
 /// there where the pieces meet (as with any stroke sent in pieces). A wet brush's stroke goes as
 /// several pieces.
+/// The library looked through and closed: the shape and grain pictures its sample strokes drew
+/// (each brush held them for the rest of the run, 60 MB once all the stock library's were drawn)
+/// go with it, and the library's brushes are left as they were, those the tools hold ready for the
+/// next stroke; opened again, the library shows its strokes kept and draws no picture; a brush
+/// chosen from it takes the pictures its stroke drew, so its first stroke draws none. Printed: the
+/// pictures drawn for three sets' strokes, what was let go, and how long closing took.
+#[test]
+fn the_library_closed_lets_go_of_the_pictures_its_strokes_drew() {
+    use procraft_engine::brush::{Pixels, WeakPixels};
+    let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
+    let s = session_on(gpu, 64, 64);
+    let undrawn = |s: &CanvasSession, (set, index): (u32, u32)| {
+        let st = s.shared.lock();
+        let brush = st.library.get(set as usize).and_then(|l| l.brushes.get(index as usize)).cloned();
+        brush.map_or(0, |b| crate::brushes::pictures_to_draw(&b).len())
+    };
+    let tool_pictures = |s: &CanvasSession| {
+        let st = s.shared.lock();
+        [ToolKind::Paint, ToolKind::Smudge, ToolKind::Erase]
+            .iter()
+            .map(|&t| crate::brushes::pictures_to_draw(st.brush(t)).len())
+            .sum::<usize>()
+    };
+    let drawn_twins = |s: &CanvasSession| -> Vec<Pixels> {
+        let st = s.shared.lock();
+        st.preview_pictures.iter().filter(|(_, twin)| twin.is_drawn()).map(|(_, twin)| twin.clone()).collect()
+    };
+    // the library's pictures none of them drawn, as in a run of its own (other tests in this one
+    // draw the stock brushes' pictures, which every session's library shares)
+    {
+        let mut st = s.shared.lock();
+        let mut twins: Vec<(Pixels, Pixels)> = Vec::new();
+        let mut fresh = |source: &mut Option<procraft_engine::brush::Source>| {
+            let Some(source) = source.as_mut() else { return };
+            let twin = match twins.iter().find(|(own, _)| Pixels::same(own, &source.pixels)) {
+                Some((_, twin)) => twin.clone(),
+                None => {
+                    let Some(twin) = source.pixels.twin() else { return };
+                    twins.push((source.pixels.clone(), twin.clone()));
+                    twin
+                }
+            };
+            source.pixels = twin;
+        };
+        for brush in st.library.iter_mut().flat_map(|set| set.brushes.iter_mut()) {
+            fresh(&mut brush.shape.source);
+            fresh(&mut brush.grain.source);
+            if let Some(second) = brush.secondary.as_deref_mut() {
+                fresh(&mut second.shape.source);
+                fresh(&mut second.grain.source);
+            }
+        }
+    }
+    // the tools' brushes ready, as choosing them makes them; then three sets looked through
+    for tool in [ToolKind::Paint, ToolKind::Smudge, ToolKind::Erase] {
+        let pictures = crate::brushes::pictures_to_draw(s.shared.lock().brush(tool));
+        crate::brushes::draw_these(&pictures);
+    }
+    assert_eq!(tool_pictures(&s), 0);
+    let library = s.brush_library();
+    let looked: Vec<_> =
+        library.iter().filter(|set| ["Inks", "Gouache", "Charcoal"].contains(&set.name.as_str())).collect();
+    assert_eq!(looked.len(), 3);
+    let brushes: Vec<(u32, u32)> = looked.iter().flat_map(|set| &set.brushes).map(|b| (b.set, b.index)).collect();
+    let own_undrawn: usize = brushes.iter().map(|&b| undrawn(&s, b)).sum();
+    for &(set, index) in &brushes {
+        assert!(s.brush_preview(set, index, 530, 162).is_some(), "{set} {index}");
+    }
+    // the strokes drew twins; the brushes' own stay as they were
+    let twins = drawn_twins(&s);
+    assert_eq!(brushes.iter().map(|&b| undrawn(&s, b)).sum::<usize>(), own_undrawn, "a brush's own picture drawn");
+    let weak: Vec<WeakPixels> = twins.iter().map(Pixels::downgrade).collect();
+    drop(twins);
+    let started = std::time::Instant::now();
+    s.let_go_of_previews();
+    let took = started.elapsed();
+    let gone = weak.iter().filter(|w| w.upgrade().is_none()).count();
+    let side = procraft_engine::textures::TEXTURE_SIZE;
+    println!(
+        "{} brushes' strokes drew {} pictures, {own_undrawn} of the brushes' own still to draw; closed, {gone} let go ({:.1} MB) in {:.2} ms",
+        brushes.len(),
+        weak.len(),
+        (gone * side * side) as f64 / f64::from(1 << 20),
+        took.as_secs_f64() * 1e3
+    );
+    assert!(weak.len() >= 20, "only {} pictures drawn", weak.len());
+    assert_eq!(gone, weak.len(), "pictures still held after the library closed");
+    assert!(took < std::time::Duration::from_millis(250), "closing took {took:?}");
+    // the brushes in use keep theirs: their next stroke draws none
+    assert_eq!(tool_pictures(&s), 0, "the tools' brushes' pictures let go of");
+    // opened again: the strokes come from those kept, drawing no picture
+    let again = std::time::Instant::now();
+    for &(set, index) in &brushes {
+        assert!(s.brush_preview(set, index, 530, 162).is_some(), "{set} {index} again");
+    }
+    println!("the {} strokes again in {:.1} ms", brushes.len(), again.elapsed().as_secs_f64() * 1e3);
+    assert!(drawn_twins(&s).is_empty(), "a picture drawn opening the library again");
+    // a brush whose stroke is drawn now, chosen: it takes the pictures drawn, its first stroke
+    // drawing none
+    let pencils = library.iter().find(|set| set.name == "Pencils").unwrap();
+    let chosen = pencils.brushes.iter().map(|b| (b.set, b.index)).find(|&b| undrawn(&s, b) > 0).unwrap();
+    assert!(s.brush_preview(chosen.0, chosen.1, 530, 162).is_some());
+    assert!(undrawn(&s, chosen) > 0, "its own left undrawn by its stroke");
+    assert!(s.select_brush(chosen.0, chosen.1));
+    assert_eq!(undrawn(&s, chosen), 0, "the chosen brush's pictures to draw again");
+    // kept with it once the library closes
+    s.let_go_of_previews();
+    assert_eq!(tool_pictures(&s), 0);
+}
+
 #[test]
 fn brush_previews_come_out_the_same_paced_or_not() {
     use procraft_engine::brush::Rendering;
@@ -20904,7 +24674,9 @@ fn panel_pictures_and_strokes_come_out_alike_where_copies_start_at_multiples_of_
         let above = s.add_layer();
         assert!(s.select_layer(above));
         assert!(s.select_brush(dry.0, dry.1));
-        s.set_brush_size(1.0);
+        // a line some 130 pixels across, leaving most of the layer bare (at full size its stamps
+        // are three times the canvas's width and cover all of it)
+        s.set_brush_size(0.3);
         s.set_color(0.1, 0.7, 0.3);
         swing(1.0);
         assert!(s.select_layer(base));
@@ -20923,6 +24695,7 @@ fn panel_pictures_and_strokes_come_out_alike_where_copies_start_at_multiples_of_
         let painted = s.copy_layer_contents(above).unwrap().rgba;
         let (on, off): (Vec<usize>, Vec<usize>) = (0..n * n).partition(|i| painted[i * 4 + 3] > 200);
         assert!(!on.is_empty(), "the stroke above painted");
+        assert!(!off.is_empty(), "the stroke above left none of its layer bare, for a touch where it hasn't paint");
         let under: Vec<Vec<u64>> = on
             .iter()
             .step_by(on.len().div_ceil(12))
@@ -20935,7 +24708,9 @@ fn panel_pictures_and_strokes_come_out_alike_where_copies_start_at_multiples_of_
         (pictures, under, gpu.placed_copies_staged() - staged)
     });
     let [(direct, under, _), (placed, placed_under, staged)] = runs;
-    assert!(staged > 0, "no copy started where it isn't placed");
+    // (none: every copy is asked for where it is placed, on any backend)
+    assert_eq!(staged, 0, "copies started where they aren't placed");
+    assert_eq!(gpu.unplaced_copies_asked(), 0, "copies asked for where they aren't placed");
     // alike but for a level or two at a few channels: while other programs work the GPU hard, the
     // same work can come out a level apart in a few channels from one run to the next (measured over
     // 20 runs and 18 rounds of the previews: at most 22 of a preview's 343,440 channels and 43 of the
@@ -21053,7 +24828,7 @@ fn wet_paint_comes_out_alike_where_copies_write_their_rows_whole() {
 
 /// A picture with clear parts, wet paint over it, a stroke undone on a layer of its own, and the
 /// brushes' and the layer's pictures come out the same on a GPU whose new textures start stale
-/// (Iris Xe on Direct3D 12, see `procraft_gpu::StaleTextures`), each texture cleared as it is
+/// (Intel's on Direct3D 12, see `procraft_gpu::StaleTextures`), each texture cleared as it is
 /// made, as on any other. Left stale, as the app had them, the blocks of 4 by 4 a copy into a new
 /// texture writes all zero kept what the memory held: the picture's clear parts, the tiles wet
 /// paint keeps and the undo steps came out in boxes of another texture's colour, and the layer's
@@ -21169,7 +24944,8 @@ fn strokes_undo_and_pictures_come_out_alike_where_new_textures_start_stale() {
 /// the canvas draws alike through Vulkan and Direct3D 12 on the same GPU, square by square: its
 /// paint was packed into half floats as each API rounds, and Direct3D's rounding, carried on frame
 /// by frame, came out as specks under the grain and a sharp edge. Nothing is compared where the
-/// two aren't both there (`WGPU_POWER_PREF=low` compares a laptop's integrated GPU).
+/// two aren't both there (`WGPU_POWER_PREF=low` compares a laptop's integrated GPU). A grain is
+/// one of ours or a picture (the stock brushes' are the recreated stock pictures, `stock_images`).
 #[test]
 fn strokes_laid_by_their_rule_draw_alike_through_vulkan_and_direct3d() {
     use procraft_engine::brush::{Brush, GrainMode, Rendering};
@@ -21186,7 +24962,7 @@ fn strokes_laid_by_their_rule_draw_alike_through_vulkan_and_direct3d() {
     }
     let by_rule = |b: &Brush| {
         matches!(b.rendering, Rendering::Gradual | Rendering::Capped)
-            && b.grain.image.is_some()
+            && (b.grain.image.is_some() || b.grain.source.is_some())
             && b.grain.mode == GrainMode::Texturized
             && !b.mixes_wet()
     };
@@ -21620,26 +25396,116 @@ fn kept_selections_delete_by_place_and_the_rest_close_up() {
     assert_eq!(s.saved_selection_count(), 0);
 }
 
+/// The tester's steps: three kept selections, a selection taken away from (one undo step), then
+/// the newest kept one deleted. Undo brings the deleted one back where it was ("delete selection"),
+/// not the step before it, which stays; redo deletes it again; the undo after that is the one
+/// before.
+#[test]
+fn undo_brings_back_a_deleted_kept_selection_not_the_step_before() {
+    use crate::SelectionJoin;
+    let Some(s) = session(100, 100) else { return };
+    let mask = |s: &CanvasSession| s.shared.lock().selection.clone().map(|m| m.data);
+    let kept_now = |s: &CanvasSession| -> Vec<Option<Vec<u8>>> {
+        s.shared.lock().saved_selections.iter().map(|m| Some(m.data.clone())).collect()
+    };
+    let mut kept = Vec::new();
+    for (x0, x1) in [(0.0, 20.0), (30.0, 50.0), (60.0, 90.0)] {
+        s.select_none();
+        s.select_shape(false, x0, 0.0, x1, 100.0, SelectionJoin::Add);
+        kept.push(mask(&s));
+        s.save_selection();
+    }
+    s.select_shape(false, 70.0, 40.0, 80.0, 60.0, SelectionJoin::Remove);
+    let subtracted = mask(&s);
+    assert_ne!(subtracted, kept[2]);
+    // the newest (the top row) deleted
+    s.delete_saved_selection(2);
+    assert_eq!(s.saved_selection_count(), 2);
+    assert_eq!(s.undo().as_deref(), Some("delete selection"));
+    assert_eq!(kept_now(&s), kept, "back where it was");
+    assert_eq!(mask(&s), subtracted, "the selection taken away from stays");
+    // redone, deleted again; undone, back
+    s.redo();
+    assert_eq!(kept_now(&s), kept[..2].to_vec());
+    s.undo();
+    assert_eq!(kept_now(&s), kept);
+    // the middle one deleted and brought back keeps its place
+    s.delete_saved_selection(1);
+    assert_eq!(kept_now(&s), vec![kept[0].clone(), kept[2].clone()]);
+    s.undo();
+    assert_eq!(kept_now(&s), kept);
+    // the undo after those is the selection taken away from
+    s.undo();
+    assert_eq!(mask(&s), kept[2]);
+    assert_eq!(kept_now(&s), kept);
+}
+
+/// A long press on the selection tool's button selects again the selection last made: after it
+/// was deselected, after Color Fill filled it as the tool closed, as one undo step ("reload
+/// selection") that undo takes back; with none made yet, nothing (the app says nothing either).
+#[test]
+fn a_long_press_reloads_the_selection_last_made() {
+    use crate::SelectionJoin;
+    use crate::selection::SelectionDisplay;
+    let Some(s) = session(100, 100) else { return };
+    let mask = |s: &CanvasSession| s.shared.lock().selection.clone().map(|m| m.data);
+    assert!(!s.reload_selection());
+    assert_eq!(mask(&s), None);
+    s.select_shape(false, 10.0, 10.0, 50.0, 60.0, SelectionJoin::Add);
+    s.select_shape(false, 40.0, 40.0, 90.0, 90.0, SelectionJoin::Add);
+    let made = mask(&s);
+    s.select_none();
+    assert_eq!(mask(&s), None);
+    assert!(s.reload_selection());
+    assert_eq!(mask(&s), made);
+    assert_eq!(s.undo().as_deref(), Some("reload selection"));
+    assert_eq!(mask(&s), None);
+    s.redo();
+    assert_eq!(mask(&s), made);
+    // still selected: it stays, and no step is made
+    let steps = s.shared.lock().canvas.as_deref().map(procraft_gpu::Canvas::steps_made);
+    assert!(s.reload_selection());
+    assert_eq!(s.shared.lock().canvas.as_deref().map(procraft_gpu::Canvas::steps_made), steps);
+    // filled by Color Fill as the tool closes, which ends it: reloaded, it comes back
+    s.select_none();
+    s.select_shape(true, 20.0, 20.0, 80.0, 70.0, SelectionJoin::Add);
+    let round = mask(&s);
+    s.set_selection_display(SelectionDisplay::ColourFill);
+    assert!(s.close_selection_tool(true));
+    assert_eq!(mask(&s), None);
+    assert!(s.reload_selection());
+    assert_eq!(mask(&s), round);
+}
+
 /// The library's first brush (set, place) `wanted` says yes to.
 /// Stamps laid in a stroke's textures in a frame that shows the canvas go no faster than the GPU
-/// gets through them in a frame's share (see `DRY_FRAME_MS`), the rest left to the frames after:
-/// a heavy dual brush's second at full size from a mouse at full pressure (Quicksilver's laid while
-/// its paint laid in place caught up, Verbena's laid again as its start turned) came all at once,
-/// a laptop's GPU taking 0.5 to 2 s a frame, and one past two seconds took the device with it
+/// gets through them in a while (see `PACED_MOST_MS`), the rest left to the frames after: a heavy
+/// dual brush's second at full size from a mouse at full pressure (Quicksilver's laid while its
+/// paint laid in place caught up, Verbena's laid again as its start turned) came all at once, a
+/// laptop's GPU taking 0.5 to 2 s a frame, and one past two seconds took the device with it
 /// (Quicksilver's frames took up to 54 ms of a PC's GPU here, laid at once). Taken to get through
 /// little (each frame then laying the least share), no frame lays more than a piece of the work at
-/// once; at the GPU's own pace no frame's GPU work takes over 50 ms on a PC (35 ms here); and the
-/// strokes come out bit for bit as with all of it laid in each frame.
+/// once; at the GPU's own pace, laying what came since the last frame, no frame's GPU work takes
+/// over 200 ms; and the strokes come out bit for bit as with all of it laid in each frame. The
+/// shares compared are set, not left to how fast the GPU seems (paint laid in place was paced as
+/// seen in every run, and a stroke laid again cut where 6 ms of recording ran out): all at once
+/// lays everything in each frame; at a crawl each frame lays the least share of each, and a stroke
+/// laid again a piece a frame; at a set share, the stroke's textures 30 million work a frame (what
+/// came since the last frame and half of what waits, within that), holding some back. (With six
+/// such runs at once on one GPU, a paced Quicksilver still came out a level apart in up to 49
+/// channels in 2 to 5 runs of 15, its shares set or not, as in v0.0.8: something else timed
+/// is left.)
 #[test]
 fn a_heavy_brushs_stamps_are_laid_a_frames_share_at_a_time_and_come_out_the_same() {
     use std::time::{Duration, Instant};
     let (width, height) = (2560u32, 1600u32);
-    // (`paced`: none, at a crawl taken as the GPU's pace, or at its own; the layer, the most work
-    // a frame laid, and the slowest frame's GPU work)
+    // (`paced`: none, at a crawl taken as the GPU's pace, at a set share, or at its own; the layer,
+    // the most work a frame laid, and the slowest frame's GPU work)
     #[derive(Clone, Copy, PartialEq)]
     enum Pace {
         Off,
         Crawl,
+        Share,
         Own,
     }
     let drawn = |name: &str, pace: Pace| -> Option<(Vec<u8>, u64, u64, Duration)> {
@@ -21652,9 +25518,28 @@ fn a_heavy_brushs_stamps_are_laid_a_frames_share_at_a_time_and_come_out_the_same
             st.gpu = Some(gpu);
             st.ensure_canvas();
             let canvas = st.canvas.as_mut()?;
+            // (paint laid in place and a stroke laid again too, but at the GPU's own pace)
+            let all = Duration::from_secs(3600);
+            // (the set shares alone: recorded for however long they take, a debug build's too)
+            if pace != Pace::Own {
+                canvas.set_record_most(all);
+            }
             match pace {
-                Pace::Off => canvas.set_dry_paced(false, None),
-                Pace::Crawl => canvas.set_dry_paced(true, Some(1.0)),
+                Pace::Off => {
+                    canvas.set_dry_paced(false, None);
+                    canvas.set_in_place_paced(false);
+                    canvas.set_relay_at_once(all);
+                }
+                Pace::Crawl => {
+                    canvas.set_dry_paced(true, Some(1.0));
+                    canvas.set_in_place_rate(Some(1.0));
+                    canvas.set_relay_at_once(Duration::ZERO);
+                }
+                Pace::Share => {
+                    canvas.set_dry_paced(true, Some(2e5));
+                    canvas.set_in_place_rate(Some(1e6));
+                    canvas.set_relay_at_once(all);
+                }
                 Pace::Own => canvas.set_dry_paced(true, None),
             }
         }
@@ -21722,8 +25607,11 @@ fn a_heavy_brushs_stamps_are_laid_a_frames_share_at_a_time_and_come_out_the_same
     };
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
     for name in ["Quicksilver", "Verbena"] {
-        let (Some((at_once, most_at_once, _, slowest_at_once)), Some((crawl, most_crawl, ..))) =
-            (drawn(name, Pace::Off), drawn(name, Pace::Crawl))
+        let (
+            Some((at_once, most_at_once, _, slowest_at_once)),
+            Some((crawl, most_crawl, ..)),
+            Some((share, most_share, ..)),
+        ) = (drawn(name, Pace::Off), drawn(name, Pace::Crawl), drawn(name, Pace::Share))
         else {
             continue;
         };
@@ -21731,7 +25619,7 @@ fn a_heavy_brushs_stamps_are_laid_a_frames_share_at_a_time_and_come_out_the_same
         // hold a frame up)
         let mut own = drawn(name, Pace::Own);
         for _ in 0..2 {
-            if own.as_ref().is_some_and(|o| o.3 <= Duration::from_millis(50)) {
+            if own.as_ref().is_some_and(|o| o.3 <= Duration::from_millis(200)) {
                 break;
             }
             let again = drawn(name, Pace::Own);
@@ -21741,8 +25629,8 @@ fn a_heavy_brushs_stamps_are_laid_a_frames_share_at_a_time_and_come_out_the_same
         }
         let Some((paced, most_paced, _, slowest)) = own else { continue };
         println!(
-            "{name}: the most work a frame laid {most_at_once} at once, {most_crawl} at a crawl, {most_paced} at the GPU's pace; \
-             the slowest frame's GPU work {:.1} ms at once, {:.1} ms at the GPU's pace",
+            "{name}: the most work a frame laid {most_at_once} at once, {most_crawl} at a crawl, {most_share} at a set share, \
+             {most_paced} at the GPU's pace; the slowest frame's GPU work {:.1} ms at once, {:.1} ms at the GPU's pace",
             ms(slowest_at_once),
             ms(slowest)
         );
@@ -21751,13 +25639,347 @@ fn a_heavy_brushs_stamps_are_laid_a_frames_share_at_a_time_and_come_out_the_same
         // it always is, of at most `WORK_AT_ONCE`): less than all
         assert!(most_crawl <= 64 << 20, "{name}: a frame laid {most_crawl} at a crawl");
         assert!(most_at_once > most_crawl, "{name}: laid {most_at_once} at once, {most_crawl} at a crawl");
-        // within 50 ms, or (other tests' GPU work beside it slowing every frame) well under the
-        // slowest laid all at once
-        let bound = Duration::from_millis(50).max(slowest_at_once.mul_f64(0.8));
-        assert!(slowest <= bound, "{name}: a frame's GPU work took {slowest:?}, {slowest_at_once:?} at once");
+        // at a set share, some held back (each frame within the share, past a piece it begins with)
+        assert!(most_share < most_at_once, "{name}: laid {most_share} at a set share, {most_at_once} at once");
+        // within the most a frame may take (`PACED_MOST_MS`, 150 ms of the GPU as seen), with room
+        // for other tests' GPU work beside it
+        assert!(slowest <= Duration::from_millis(200), "{name}: a frame's GPU work took {slowest:?}");
         assert_eq!(differ(&at_once, &crawl), (0, 0), "{name}: laid at a crawl unlike all at once");
+        assert_eq!(differ(&at_once, &share), (0, 0), "{name}: laid at a set share unlike all at once");
         assert_eq!(differ(&at_once, &paced), (0, 0), "{name}: laid at the GPU's pace unlike all at once");
     }
+}
+
+/// A stroke whose stamps are laid over frames (see `PACED_MOST_MS`) shows each piece in the frame
+/// it is laid: the composite was made again only where stamps were queued, in the frame
+/// they were queued, so a piece held back for a later frame stayed unseen until the stroke ended
+/// (strokes drawn fast at a big size showed in boxes with gaps between them, on the tablets the
+/// GPU's share held stamps back on). Dual brushes from a mouse at full size, fast, taken to get
+/// through little: frames hold stamps back; once all that was queued is laid, the stroke still
+/// open, the canvas shows what a composite made again whole shows, no channel apart (before, the
+/// pieces laid late were missing: Easterly's 17 frames all held some back and left 2,975,194
+/// channels apart, by up to 194 levels).
+#[test]
+fn a_stroke_laid_a_frames_share_at_a_time_shows_each_piece_as_it_is_laid() {
+    use std::time::{Duration, Instant};
+    let (width, height) = (2560u32, 1600u32);
+    let mut checked = 0;
+    for name in ["Easterly", "Quicksilver"] {
+        let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let s = CanvasSession::new(width, height);
+        {
+            let mut st = s.shared.lock();
+            st.window_size = (width, height);
+            st.view = Some(View::fit((width, height), (width, height)));
+            st.gpu = Some(gpu.clone());
+            st.ensure_canvas();
+            let Some(canvas) = st.canvas.as_mut() else { continue };
+            canvas.set_dry_paced(true, Some(1.0));
+            // (paced as elsewhere than on OpenGL, whose least share a frame is held to what the GPU
+            // gets through: at this crawl a stroke laid again there takes thousands of frames, its
+            // picture held meanwhile; see `slow_gpu_tests`)
+            canvas.pace_as_on_gl(false);
+        }
+        let Some((set, index)) = library_brush(&s, |b| b.name == name) else { continue };
+        assert!(s.select_brush(set, index));
+        crate::big_pictures::wait_for_big_pictures(Duration::from_secs(60));
+        s.set_brush_size(1.0);
+        s.set_color(0.2, 0.6, 0.7);
+        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+            label: Some("window"),
+            size: procraft_gpu::wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: procraft_gpu::wgpu::TextureDimension::D2,
+            format,
+            usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let started = Instant::now();
+        // a frame that shows the canvas; whether stamps were left for the frames after
+        let frame = |s: &CanvasSession| -> bool {
+            let mut st = s.shared.lock();
+            st.draw_frame(&view, format, (width, height), procraft_engine::profile::Profile::Srgb, started);
+            gpu.flush();
+            st.canvas.as_ref().is_some_and(|c| c.catching_up())
+        };
+        // what the canvas shows, and what it shows made again whole (the stroke left as it is)
+        let shown = |s: &CanvasSession| -> (Vec<u8>, Vec<u8>) {
+            let mut st = s.shared.lock();
+            let st = &mut *st;
+            let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else { return Default::default() };
+            let now = canvas.read_composite(gpu).unwrap_or_default();
+            canvas.invalidate();
+            canvas.render(gpu, &mut st.doc, None);
+            (now, canvas.read_composite(gpu).unwrap_or_default())
+        };
+        frame(&s);
+        // a wave across the canvas from a mouse at full pressure, 120 samples a second, six a frame
+        let at = |k: usize| PenSample {
+            pressure: 1.0,
+            ..sample(200.0 + k as f32 * 20.0, 800.0 + (k as f32 * 0.1).sin() * 400.0, k as f64 * 8.33)
+        };
+        s.stroke_begin(PointerKind::Mouse, vec![at(0)]);
+        let (mut held, mut frames) = (0, 0);
+        for k in (1..102).step_by(6) {
+            for j in [0, 2, 4] {
+                s.stroke_add(vec![at(k + j), at(k + j + 1)]);
+            }
+            held += usize::from(frame(&s));
+            frames += 1;
+        }
+        // the rest of what was queued laid, the stroke still open
+        for _ in 0..2000 {
+            if !frame(&s) {
+                break;
+            }
+        }
+        let (now, whole) = shown(&s);
+        s.stroke_end(vec![at(108)]);
+        let (most, least) = s.shared.lock().canvas.as_ref().map_or((0, 0), |c| c.dry_laid_most());
+        let apart = differ(&now, &whole);
+        println!(
+            "{name}: {held} of {frames} frames held stamps back (a frame laid {most} at most, {least} the least share)"
+        );
+        println!("{name}: the canvas against it made again whole, (most, channels) apart: {apart:?}");
+        assert!(held > 0, "{name}: no frame held stamps back");
+        assert!(whole.iter().skip(3).step_by(4).any(|&a| a > 0), "{name} drew nothing");
+        assert_eq!(apart, (0, 0), "{name}: pieces laid in later frames aren't shown");
+        checked += 1;
+    }
+    assert!(checked > 0, "no brush checked");
+}
+
+/// #465: the solid stock brushes lay solid. The Hard Airbrush, and Monoline, Hard Brush and Studio
+/// Pen beside it, drawn across a clear layer on a slant (so its edge crosses the pixels at every
+/// share of one) as the app's frames lay a stroke (two pen samples a frame, its pictures made
+/// aside), at sizes from 10 to 200 pixels across, at full and half opacity and with the pen
+/// pressing fully and half as hard:
+/// - inside the stroke, across the middle two fifths of its width, no pixel falls under nine
+///   tenths of the stroke's strongest (a hole);
+/// - at full opacity and pressure the stroke is full (250 of 255 at least);
+/// - its edge is crisp: from a tenth to nine tenths of the strongest within 4 pixels (1 to 3
+///   measured);
+/// - and anti-aliased, not stepped: in a fifth of the columns at least, the edge's pixel is
+///   partly covered, between a tenth and nine tenths of the strongest (81% to all of them
+///   measured).
+///
+/// The same strokes came out solid on v0.0.7 and v0.0.8 too (the hard tip drawn by the shader,
+/// then as a picture), on Vulkan, Direct3D 12 (WARP too) and OpenGL alike.
+#[test]
+fn the_solid_stock_brushes_lay_solid_with_smooth_edges() {
+    use procraft_gpu::wgpu;
+    let side = 1024u32;
+    let Some(s) = session(side, side) else { return };
+    crate::big_pictures::ASIDE.with(|a| a.set(true));
+    let gpu = s.shared.lock().gpu.clone().unwrap();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let window = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("window"),
+        size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = window.create_view(&Default::default());
+    let started = std::time::Instant::now();
+    // a frame that shows the canvas; whether another is wanted
+    let frame = || {
+        let mut st = s.shared.lock();
+        st.draw_frame(&view, format, (side, side), procraft_engine::profile::Profile::Srgb, started);
+        let more = st.needs_frame || st.canvas.as_ref().is_some_and(|c| c.lays_over_frames());
+        drop(st);
+        gpu.flush();
+        more
+    };
+    // the stroke: from (100, 400) to (924, 624), 240 samples 8 ms apart
+    let slope = 224.0 / 824.0;
+    let (mut checked, mut wrong) = (0, Vec::new());
+    for name in ["Hard Airbrush", "Monoline", "Hard Brush", "Studio Pen"] {
+        let Some((set, index)) = library_brush(&s, |b| b.name == name) else { panic!("{name} isn't in the library") };
+        assert!(s.select_brush(set, index));
+        let brush = s.shared.lock().brush(ToolKind::Paint).clone();
+        let sizes: Vec<f32> = [0.15, 0.3, 0.45, 0.6, 0.8, 1.0]
+            .into_iter()
+            .filter(|&size| (10.0..=200.0).contains(&brush.diameter(size)))
+            .collect();
+        assert!(!sizes.is_empty(), "{name}: no size drawn");
+        for size in sizes {
+            for (opacity, pressure) in [(1.0, 1.0), (0.5, 1.0), (1.0, 0.5)] {
+                let layer = s.add_layer();
+                assert!(s.select_brush(set, index));
+                s.set_color(0.0, 0.0, 0.0);
+                s.set_brush_size(size);
+                s.set_brush_opacity(opacity);
+                let at = |i: usize| {
+                    let along = i as f32 * 824.0 / 240.0;
+                    PenSample { pressure, ..sample(100.0 + along, 400.0 + along * slope, i as f64 * 8.0) }
+                };
+                s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+                for i in (1..240).step_by(2) {
+                    s.stroke_add(vec![at(i), at(i + 1)]);
+                    frame();
+                }
+                s.stroke_end(vec![at(241)]);
+                for _ in 0..600 {
+                    if !frame() {
+                        break;
+                    }
+                }
+                let rgba = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+                let alpha = |x: u32, y: u32| f32::from(rgba[((y * side + x) * 4 + 3) as usize]);
+                // columns away from the stroke's ends, each read 130 pixels either side of its line
+                let columns = 300..724u32;
+                let rows = |x: u32| {
+                    let y = 400.0 + (x as f32 - 100.0) * slope;
+                    (y as u32 - 130)..(y as u32 + 130)
+                };
+                let peak = columns.clone().flat_map(|x| rows(x).map(move |y| (x, y))).map(|(x, y)| alpha(x, y));
+                let peak = peak.fold(0.0f32, f32::max);
+                let (mut holes, mut core, mut counted, mut partly, mut widest) = (0, 0, 0, 0, 0);
+                for x in columns {
+                    let over: Vec<u32> = rows(x).filter(|&y| alpha(x, y) * 2.0 > peak).collect();
+                    let (Some(&first), Some(&last)) = (over.first(), over.last()) else { continue };
+                    counted += 1;
+                    let (mid, half) = ((first + last) as f32 / 2.0, (last - first + 1) as f32 / 2.0);
+                    for y in rows(x) {
+                        if (y as f32 - mid).abs() <= 0.4 * half {
+                            core += 1;
+                            holes += usize::from(alpha(x, y) < 0.9 * peak);
+                        }
+                    }
+                    // the top edge: the pixels from a tenth to nine tenths of the strongest
+                    let edge: Vec<u32> = rows(x)
+                        .take_while(|&y| y <= first)
+                        .filter(|&y| alpha(x, y) > 0.1 * peak && alpha(x, y) < 0.9 * peak)
+                        .collect();
+                    partly += usize::from(!edge.is_empty());
+                    widest = widest.max(edge.len());
+                }
+                let partly = partly as f32 / counted.max(1) as f32;
+                println!(
+                    "{name} at {size} ({:.0} px), opacity {opacity}, pressure {pressure}: strongest {peak}, {holes} of {core} inside under 0.9 of it, edge {widest} px at most, partly covered in {:.0}% of the columns",
+                    brush.diameter(size),
+                    partly * 100.0
+                );
+                let case = format!("{name} at {size}, opacity {opacity}, pressure {pressure}");
+                if counted <= 400 {
+                    wrong.push(format!("{case}: the stroke doesn't cross the middle ({counted} columns)"));
+                }
+                if holes > 0 {
+                    wrong.push(format!("{case}: {holes} holes inside the stroke"));
+                }
+                if opacity == 1.0 && pressure == 1.0 && peak < 250.0 {
+                    wrong.push(format!("{case}: not full ({peak})"));
+                }
+                if widest > 4 {
+                    wrong.push(format!("{case}: an edge {widest} px wide"));
+                }
+                if partly < 0.2 {
+                    wrong.push(format!("{case}: a stepped edge ({partly})"));
+                }
+                assert!(s.delete_layer(layer));
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 12, "only {checked} strokes checked");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// On a GPU taken to be slow, a fast stroke of a big dual brush stays under the pen: each frame
+/// lays what came since the last (see `PACED_MOST_MS`), so nothing waits for a later frame, and no
+/// frame lays more than the GPU gets through in 150 ms at that rate. The GPU here is taken to lay
+/// in 60 ms the most a frame of the stroke brings: a frame's 20 ms share of it (as each frame had
+/// in v0.0.8) laid a third of that, the rest waiting, more each frame, so the stroke trailed the
+/// pen further all the while it was drawn and caught up only after it ended.
+#[test]
+fn a_fast_stroke_on_a_slow_gpu_stays_under_the_pen() {
+    use std::time::{Duration, Instant};
+    let (width, height) = (2560u32, 1600u32);
+    // (each frame's work left for the frames after while the pen moved, the frames after it
+    // stopped until all was laid, and the most work a frame laid)
+    let drawn = |rate: Option<f64>| -> Option<(Vec<u64>, usize, u64)> {
+        let gpu = Gpu::headless().ok()?;
+        let s = CanvasSession::new(width, height);
+        {
+            let mut st = s.shared.lock();
+            st.window_size = (width, height);
+            st.view = Some(View::fit((width, height), (width, height)));
+            st.gpu = Some(gpu.clone());
+            st.ensure_canvas();
+            let canvas = st.canvas.as_mut()?;
+            canvas.set_dry_paced(rate.is_some(), rate);
+            // (the GPU's share alone: recorded for however long it takes, a debug build's too)
+            canvas.set_record_most(Duration::from_secs(3600));
+        }
+        let (set, index) = library_brush(&s, |b| b.name == "Easterly")?;
+        assert!(s.select_brush(set, index));
+        crate::big_pictures::wait_for_big_pictures(Duration::from_secs(60));
+        s.set_brush_size(1.0);
+        s.set_color(0.2, 0.6, 0.7);
+        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+            label: Some("window"),
+            size: procraft_gpu::wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: procraft_gpu::wgpu::TextureDimension::D2,
+            format,
+            usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let started = Instant::now();
+        // a frame that shows the canvas; the dry work it left for the frames after
+        let frame = |s: &CanvasSession| -> u64 {
+            let mut st = s.shared.lock();
+            st.draw_frame(&view, format, (width, height), procraft_engine::profile::Profile::Srgb, started);
+            gpu.flush();
+            st.canvas.as_ref().map_or(0, |c| c.paced_held().1)
+        };
+        frame(&s);
+        let at = |k: usize| PenSample {
+            pressure: 1.0,
+            ..sample(200.0 + k as f32 * 20.0, 800.0 + (k as f32 * 0.1).sin() * 400.0, k as f64 * 8.33)
+        };
+        s.stroke_begin(PointerKind::Mouse, vec![at(0)]);
+        let mut left = Vec::new();
+        for k in (1..102).step_by(6) {
+            for j in [0, 2, 4] {
+                s.stroke_add(vec![at(k + j), at(k + j + 1)]);
+            }
+            left.push(frame(&s));
+        }
+        let mut after = 0;
+        while frame(&s) > 0 && after < 2000 {
+            after += 1;
+        }
+        s.stroke_end(vec![at(108)]);
+        let most = s.shared.lock().canvas.as_ref().map_or(0, |c| c.dry_laid_most().0);
+        Some((left, after, most))
+    };
+    // the most a frame of the stroke brings, laid as it comes
+    let Some((_, _, frame_most)) = drawn(None) else { return eprintln!("skipped: no GPU") };
+    let rate = frame_most as f64 / 60.0;
+    let (left, after, most) = drawn(Some(rate)).unwrap();
+    let behind = left.iter().filter(|&&l| l > 0).count();
+    println!(
+        "a frame of the stroke brings {frame_most} at most; at {rate:.0} a ms, {behind} of {} frames left some for the \
+         frames after (at most {}), {after} frames after the pen to lay the rest; a frame laid {most} at most (150 ms: {})",
+        left.len(),
+        left.iter().max().copied().unwrap_or(0),
+        (rate * 150.0) as u64
+    );
+    assert!(frame_most > 16 << 20, "the stroke brings too little a frame to be paced: {frame_most}");
+    assert_eq!(behind, 0, "frames left work for later: {left:?}");
+    assert!(after <= 1, "{after} frames after the pen");
+    assert!(most as f64 <= rate * 150.0, "a frame laid {most}, past 150 ms of the GPU");
 }
 
 /// A stroke begun just after its brush was chosen, while its pictures are still being drawn, draws
@@ -22214,6 +26436,201 @@ fn vector_strokes_moved_as_strokes_are_laid_again_exactly_in_one_step() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The leftmost and rightmost columns with ink in row `y` of `rgba` (a canvas `side` wide).
+fn ink_ends(rgba: &[u8], side: u32, y: u32) -> Option<(u32, u32)> {
+    let inked: Vec<u32> = (0..side).filter(|x| alpha_in(rgba, side, *x, y) > 64).collect();
+    Some((*inked.first()?, *inked.last()?))
+}
+
+#[test]
+fn a_transform_on_a_vector_layer_shows_and_moves_only_the_strokes_its_selection_takes() {
+    // #451: a selection round an arm, the body's line running through it and on out of it
+    let Some((s, _plugins, dir)) = vector_session(160, "taken-move") else { return };
+    let vector = s.add_plugin_layer(VECTOR_KIND.to_owned());
+    s.set_brush_size(0.1);
+    stroke_across(&s, 40.0, 20.0, 60.0);
+    stroke_down(&s, 100.0, 20.0, 150.0);
+    s.select_shape(false, 5.0, 20.0, 115.0, 70.0, crate::SelectionJoin::Add);
+    let before = layer_rgba(&s, vector);
+    let selected = s.shared.lock().selection.clone().unwrap();
+    let (body_left, _) = ink_ends(&before, 160, 110).unwrap();
+    // the box goes round the arm alone: the body's line isn't taken (only part of it is selected)
+    let b = s.transform_begin().unwrap();
+    assert!(b.corners[2] < body_left as f32, "the box reaches {} past the body at {body_left}", b.corners[2]);
+    // moved down 50: as it shows meanwhile, the arm goes and the body's line stays whole
+    s.transform_grab(crate::TransformHandle::Move, 40.0, 40.0);
+    s.transform_drag(40.0, 90.0);
+    s.transform_release();
+    let shown = layer_rgba(&s, vector);
+    assert!(alpha_in(&shown, 160, 100, 45) > 64, "the body's line inside the selection stays as it showed");
+    assert!(alpha_in(&shown, 160, 40, 90) > 64 && alpha_in(&shown, 160, 40, 40) == 0, "the arm moved");
+    s.transform_end(true);
+    let laid = layer_rgba(&s, vector);
+    // what showed is what was laid: the body's line as it was, the arm 50 down
+    assert!((0..160).all(|y| alpha_in(&laid, 160, 100, y) == alpha_in(&before, 160, 100, y)), "the body's line");
+    let apart = shown.chunks(4).zip(laid.chunks(4)).filter(|(a, b)| a[3].abs_diff(b[3]) > 64).count();
+    let ink = laid.chunks(4).filter(|p| p[3] > 64).count();
+    assert!(apart * 20 < ink, "{apart} of {ink} inked pixels apart from the preview");
+    // the canvas's selection is the one selected again (the transform went by the arm's pixels)
+    let st = s.shared.lock();
+    assert_eq!(st.selection.as_ref(), Some(&selected));
+    assert_eq!(st.canvas.as_ref().and_then(|c| c.selection()), Some(selected.data.as_slice()));
+    drop(st);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn with_touching_strokes_taken_a_transform_shows_and_moves_each_whole() {
+    // #451 as the reporter met it: Selections take touching strokes on, a selection round an arm
+    // touches the body's line, which is taken whole and moves whole: as it shows while the
+    // transform is open (its box round all of it), not only where the selection lies over it
+    let Some((s, plugins, dir)) = vector_session(160, "taken-touching") else { return };
+    assert!(plugins.set_switch(format!("{VECTOR_ID}.touching"), true));
+    let vector = s.add_plugin_layer(VECTOR_KIND.to_owned());
+    s.set_brush_size(0.1);
+    stroke_across(&s, 40.0, 20.0, 60.0);
+    stroke_down(&s, 100.0, 20.0, 150.0);
+    s.select_shape(false, 5.0, 20.0, 115.0, 70.0, crate::SelectionJoin::Add);
+    assert_eq!(s.taken_plugin_items().len(), 2, "the arm, and the body's line it touches");
+    let before = layer_rgba(&s, vector);
+    let b = s.transform_begin().unwrap();
+    assert!(b.corners[5] > 145.0, "the box goes down the whole line: {:?}", b.corners);
+    // moved 20 right: the line moves whole, out of the selection too
+    s.transform_grab(crate::TransformHandle::Move, 40.0, 40.0);
+    s.transform_drag(60.0, 40.0);
+    s.transform_release();
+    let shown = layer_rgba(&s, vector);
+    assert!(alpha_in(&shown, 160, 120, 130) > 64 && alpha_in(&shown, 160, 100, 130) == 0, "moved where unselected too");
+    s.transform_end(true);
+    let laid = layer_rgba(&s, vector);
+    let apart = shown.chunks(4).zip(laid.chunks(4)).filter(|(a, b)| a[3].abs_diff(b[3]) > 64).count();
+    let ink = laid.chunks(4).filter(|p| p[3] > 64).count();
+    assert!(apart * 20 < ink, "{apart} of {ink} inked pixels apart from the preview");
+    let moved = shifted(&before, 160, 20);
+    let off = laid.chunks(4).zip(moved.chunks(4)).filter(|(a, b)| a[3].abs_diff(b[3]) > 64).count();
+    assert!(off * 20 < ink, "both laid again 20 across: {off} of {ink} inked pixels off");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_transform_on_a_vector_layer_cancelled_leaves_it_and_its_selection_as_they_were() {
+    let Some((s, _plugins, dir)) = vector_session(160, "taken-cancel") else { return };
+    let vector = s.add_plugin_layer(VECTOR_KIND.to_owned());
+    s.set_brush_size(0.1);
+    stroke_across(&s, 40.0, 20.0, 60.0);
+    stroke_down(&s, 100.0, 20.0, 150.0);
+    s.select_shape(false, 5.0, 20.0, 115.0, 70.0, crate::SelectionJoin::Add);
+    let selected = s.shared.lock().selection.clone().unwrap();
+    let before = layer_rgba(&s, vector);
+    assert!(s.transform_begin().is_some());
+    s.transform_grab(crate::TransformHandle::Move, 40.0, 40.0);
+    s.transform_drag(40.0, 100.0);
+    s.transform_release();
+    s.transform_end(false);
+    assert_eq!(layer_rgba(&s, vector), before);
+    let st = s.shared.lock();
+    assert_eq!(st.selection.as_ref(), Some(&selected));
+    assert_eq!(st.canvas.as_ref().and_then(|c| c.selection()), Some(selected.data.as_slice()));
+    drop(st);
+    // and painting keeps to the selection as it was, not to the arm's pixels
+    stroke_across(&s, 60.0, 10.0, 30.0);
+    let painted = layer_rgba(&s, vector);
+    assert!((18..23).any(|x| alpha_in(&painted, 160, x, 60) > 64), "painted inside the selection");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Where the ink in column `x` of `rgba` (a canvas `side` wide) is between rows `rows`, on
+/// average; none where there is none.
+fn ink_middle(rgba: &[u8], side: u32, x: u32, rows: std::ops::Range<u32>) -> Option<f32> {
+    let (sum, weight) = rows.fold((0.0, 0.0), |(sum, weight), y| {
+        let a = f32::from(alpha_in(rgba, side, x, y));
+        (sum + a * y as f32, weight + a)
+    });
+    (weight > 0.0).then(|| sum / weight)
+}
+
+#[test]
+fn vector_strokes_distorted_or_warped_go_where_the_transform_showed_them() {
+    // #451: a distortion or a warp kept only where the box's corners went (the fourth left out)
+    let Some((s, _plugins, dir)) = vector_session(160, "bend") else { return };
+    let vector = s.add_plugin_layer(VECTOR_KIND.to_owned());
+    s.set_brush_size(0.2);
+    stroke_across(&s, 40.0, 20.0, 140.0);
+    stroke_across(&s, 120.0, 20.0, 140.0);
+    let before = layer_rgba(&s, vector);
+    for (kind, name) in
+        [(crate::TransformKind::Distort, "distort transform"), (crate::TransformKind::Warp, "warp transform")]
+    {
+        let b = s.transform_begin().unwrap();
+        let b = s.transform_set_kind(kind).unwrap_or(b);
+        if kind == crate::TransformKind::Distort {
+            // the bottom right corner up and in
+            let (x, y) = (b.corners[4], b.corners[5]);
+            s.transform_grab(crate::TransformHandle::Corner { index: 2 }, x, y);
+            s.transform_drag(x - 20.0, y - 30.0);
+        } else {
+            // the surface under the lower stroke's middle pulled up
+            s.transform_grab(crate::TransformHandle::Move, 80.0, 120.0);
+            s.transform_drag(80.0, 95.0);
+        }
+        s.transform_release();
+        let shown = layer_rgba(&s, vector);
+        s.transform_end(true);
+        let laid = layer_rgba(&s, vector);
+        let mut worst: f32 = 0.0;
+        let mut bent: f32 = 0.0;
+        for x in 30..130 {
+            let (Some(a), Some(b), Some(was)) = (
+                ink_middle(&shown, 160, x, 70..160),
+                ink_middle(&laid, 160, x, 70..160),
+                ink_middle(&before, 160, x, 70..160),
+            ) else {
+                continue;
+            };
+            worst = worst.max((a - b).abs());
+            bent = bent.max((was - b).abs());
+        }
+        assert!(bent > 8.0, "{kind:?}: the lower stroke bent {bent} pixels");
+        assert!(worst < 1.5, "{kind:?}: laid up to {worst} pixels from where it showed");
+        assert!(
+            vector_items(&s, vector).iter().all(|i| i.transform.is_none()),
+            "its points carried, not its transform"
+        );
+        assert_eq!(s.undo().as_deref(), Some(name));
+        assert_eq!(layer_rgba(&s, vector), before);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_stroke_drawn_in_a_selection_keeps_to_it_carried_through_a_distortion() {
+    // the selection a stroke was drawn within goes with its points
+    let Some((s, _plugins, dir)) = vector_session(160, "bend-clip") else { return };
+    let vector = s.add_plugin_layer(VECTOR_KIND.to_owned());
+    s.set_brush_size(0.4);
+    s.select_shape(false, 0.0, 0.0, 80.0, 160.0, crate::SelectionJoin::Add);
+    stroke_across(&s, 80.0, 20.0, 140.0);
+    s.select_none();
+    let before = layer_rgba(&s, vector);
+    let (_, right) = ink_ends(&before, 160, 80).unwrap();
+    assert!(right <= 80, "drawn within the selection: it stops at {right}");
+    let b = s.transform_begin().unwrap();
+    let b = s.transform_set_kind(crate::TransformKind::Distort).unwrap_or(b);
+    // the right side's corners pulled further right: the cut edge goes with the stroke
+    let (x, y) = (b.corners[2], b.corners[3]);
+    s.transform_grab(crate::TransformHandle::Corner { index: 1 }, x, y);
+    s.transform_drag(x + 30.0, y);
+    s.transform_release();
+    let shown = layer_rgba(&s, vector);
+    s.transform_end(true);
+    let laid = layer_rgba(&s, vector);
+    let row = |p: &[u8]| ink_ends(p, 160, 80).map(|(_, r)| r);
+    let (shown_end, laid_end) = (row(&shown).unwrap(), row(&laid).unwrap());
+    assert!(laid_end > right + 4, "the cut edge moved with it: {right} to {laid_end}");
+    assert!(shown_end.abs_diff(laid_end) <= 2, "laid ending at {laid_end}, shown ending at {shown_end}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_strokes_a_selection_takes_show_their_box_and_arrows_nudge_them_with_the_selection() {
     let Some((s, _plugins, dir)) = vector_session(160, "nudge") else { return };
@@ -22550,6 +26967,63 @@ fn an_edit_lays_again_only_where_it_changes_a_vector_layer_and_matches_it_laid_w
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The pieces of the GPU's memory its driver has mapped into the process, where it can be told:
+/// an Adreno's (`kgsl`) on Android; none elsewhere.
+fn gpu_mappings() -> Option<usize> {
+    if !cfg!(target_os = "android") {
+        return None;
+    }
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    Some(maps.lines().filter(|line| line.contains("kgsl")).count())
+}
+
+/// A vector layer of many strokes laid again whole goes to the GPU a few strokes a piece (see
+/// `STROKES_AT_ONCE`). Laid as one piece, each relay of these 384 strokes left some 16,000
+/// mappings of the GPU's memory behind on an Adreno's Vulkan (with a command pool wgpu keeps), and
+/// the fourth crashed its driver past the 65,530 a process may have. Laid again six times, no piece
+/// lays more than the most, and (where it can be told) the mappings grow by less than 10,000 in
+/// all (some 4,000 to 5,000 there; sixteen strokes a piece came to 11,400). Printed: the most
+/// strokes in a piece, the mappings before and after, and the slowest relay.
+#[test]
+fn a_vector_layer_laid_again_goes_a_few_strokes_a_piece_and_leaves_the_driver_s_memory_bounded() {
+    let side = 1536;
+    let Some((s, _plugins, dir)) = vector_session(side, "pieces") else { return };
+    let vector = s.add_plugin_layer(VECTOR_KIND.to_owned());
+    s.set_brush_size(0.15);
+    // a grid of short strokes, 24 rows of 16
+    for row in 0..24 {
+        for col in 0..16 {
+            let (x, y) = (20.0 + col as f32 * 92.0, 30.0 + row as f32 * 62.0);
+            stroke_line(&s, (x, y), (x + 64.0, y + 28.0));
+        }
+    }
+    let most_in_a_piece =
+        |s: &CanvasSession| s.shared.lock().canvas.as_mut().map_or(0, |c| c.take_strokes_in_a_piece());
+    let before = gpu_mappings();
+    let _ = most_in_a_piece(&s);
+    let (mut most, mut slowest) = (0, std::time::Duration::ZERO);
+    for _ in 0..6 {
+        let t = std::time::Instant::now();
+        assert!(s.draw_plugin_layer_again(vector));
+        // (read back: the GPU through with it)
+        let _ = layer_rgba(&s, vector);
+        slowest = slowest.max(t.elapsed());
+        most = most.max(most_in_a_piece(&s));
+    }
+    let after = gpu_mappings();
+    println!(
+        "384 strokes laid again six times: at most {most} a piece (at most {}), the slowest relay {:.0} ms; the GPU's \
+         mappings {before:?} before, {after:?} after",
+        procraft_gpu::STROKES_AT_ONCE,
+        slowest.as_secs_f64() * 1000.0
+    );
+    assert!(most > 1 && most <= procraft_gpu::STROKES_AT_ONCE, "a piece laid {most} strokes");
+    if let (Some(before), Some(after)) = (before, after) {
+        assert!(after.saturating_sub(before) < 10_000, "the GPU's mappings went from {before} to {after}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A window-sized picture drawn into and read back, and how to draw a frame into it.
 fn frame_target(s: &CanvasSession, side: u32) -> (procraft_gpu::wgpu::Texture, procraft_gpu::Gpu) {
     let gpu = s.shared.lock().gpu.clone().unwrap();
@@ -22610,6 +27084,97 @@ fn the_window_shows_canvas_pixels_as_squares_from_100_percent_and_smoothed_short
     assert_eq!(greys(3.0, 100.0), 0, "100% at 3x: squares");
     // and at the 46x measured
     assert_eq!(greys(1.0, 4600.0), 0, "46x: squares");
+}
+
+#[test]
+fn smooth_when_zoomed_shows_the_canvas_smoothed_at_400_percent_and_what_is_exported_and_picked_as_it_was() {
+    // a canvas striped black and white a pixel wide, at 400% on a screen of two pixels a point:
+    // each canvas pixel a square of 8 x 8 window pixels, the window inside the canvas
+    let Some(s) = session(16, 64) else { return };
+    let stripes: Vec<u8> = (0..16 * 16).flat_map(|i| if i % 2 == 0 { [0, 0, 0, 255] } else { [255; 4] }).collect();
+    {
+        let mut st = s.shared.lock();
+        let layer = st.doc.current();
+        st.canvas.as_mut().unwrap().put_layer(layer, stripes);
+    }
+    let side = 64;
+    let (texture, gpu) = frame_target(&s, side);
+    s.set_display_scale(2.0);
+    s.shared.lock().view = View::centred(procraft_engine::geom::Vec2::new(8.0, 8.0), 8.0, 0.0, (side, side));
+    // View tools as the app comes with it, Smooth when zoomed its one feature on
+    let dir = std::env::temp_dir().join(format!("procraft-smooth-zoom-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let plugins = crate::Plugins::with_bundled(dir.to_string_lossy().into_owned());
+    const VIEW_TOOLS: &str = "io.github.artcraftandroid.view-tools";
+    assert!(plugins.set_on(VIEW_TOOLS.to_owned(), true));
+    let smooth = |on: bool| {
+        assert!(plugins.set_switch(format!("{VIEW_TOOLS}.smooth_zoom"), on));
+        // (a version 2 plugin: what it holds, once it has taken the change)
+        crate::plugin_migrate_tests::settled(&plugins);
+        s.use_plugins(std::sync::Arc::clone(&plugins));
+    };
+    // what is shown, exported and picked
+    let png = dir.join("exported.png");
+    let seen = |on: bool| {
+        smooth(on);
+        let shown = framed(&s, &texture, &gpu, side);
+        let composite = {
+            let st = s.shared.lock();
+            st.canvas.as_ref().unwrap().read_composite(&gpu).unwrap()
+        };
+        s.export_png(png.to_string_lossy().into_owned()).unwrap();
+        let exported = std::fs::read(&png).unwrap();
+        // the eyedropper on a black pixel, a white one and near the edge between them
+        let picks: Vec<_> =
+            [(36.0, 30.0), (44.0, 30.0), (39.5, 30.0)].into_iter().map(|(x, y)| s.pick(x, y, 16).unwrap()).collect();
+        (shown, composite, exported, picks)
+    };
+    // how many of the canvas pixels' squares aren't one colour, and how many window pixels are a
+    // grey between the stripes
+    let mixed = |shown: &[u8]| mixed_blocks(shown, side, 8);
+    let greys = |shown: &[u8]| shown.as_chunks::<4>().0.iter().filter(|p| !matches!(p[0], 0 | 255)).count();
+    // off, as the app has it: each canvas pixel a square of its own colour
+    let (crisp, composite, exported, picks) = seen(false);
+    assert_eq!((mixed(&crisp), greys(&crisp)), (0, 0), "squares");
+    assert_eq!(crisp[(32 * side as usize + 36) * 4], 0);
+    assert_eq!(crisp[(32 * side as usize + 44) * 4], 255);
+    // on: smoothed, neighbouring window pixels inside one canvas pixel differing
+    let (smoothed, composite_on, exported_on, picks_on) = seen(true);
+    eprintln!(
+        "smooth when zoomed at 400%: {} of 64 squares mixed, {} of 4096 greys",
+        mixed(&smoothed),
+        greys(&smoothed)
+    );
+    assert_eq!(mixed(&smoothed), 64, "every square smoothed");
+    assert!(greys(&smoothed) > 3000, "{}", greys(&smoothed));
+    // across one canvas pixel (a black one, between white ones): lighter toward either side, the
+    // two in its middle alike
+    let row: Vec<u8> = (32..40).map(|x| smoothed[(32 * side as usize + x) * 4]).collect();
+    let mut distinct = row.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert!(distinct.len() >= 4, "across one canvas pixel: {row:?}");
+    assert!(row[0] > row[3] && row[7] > row[4], "across one canvas pixel: {row:?}");
+    // the canvas, what is exported and the colours picked as they were; the loupe shows the
+    // window as the screen does, its pixels the frame's there
+    assert_eq!(composite_on, composite);
+    assert_eq!(exported_on, exported);
+    let rgbs = |picks: &[crate::Pick]| picks.iter().map(|p| p.rgb).collect::<Vec<_>>();
+    assert_eq!(rgbs(&picks_on), rgbs(&picks));
+    assert_eq!(rgbs(&picks), [Some(0x000000), Some(0xFFFFFF), Some(0x000000)]);
+    let loupe_of = |shown: &[u8], (x, y): (usize, usize)| -> Vec<u8> {
+        (y - 8..y + 8)
+            .flat_map(|row| shown[(row * side as usize + x - 8) * 4..(row * side as usize + x + 8) * 4].to_vec())
+            .collect()
+    };
+    assert_eq!(most_apart(&picks[0].pixels, &loupe_of(&crisp, (36, 30))), 0, "the loupe off");
+    assert_eq!(most_apart(&picks_on[0].pixels, &loupe_of(&smoothed, (36, 30))), 0, "the loupe on");
+    assert_ne!(picks_on[0].pixels, picks[0].pixels);
+    // off again: squares again
+    smooth(false);
+    assert_eq!(framed(&s, &texture, &gpu, side), crisp);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Whether the canvas shows its plugins' layers drawn sharp now.
@@ -23472,6 +28037,94 @@ fn block(size: u32, rect: (u32, u32, u32, u32), px: [u8; 4]) -> crate::Thumbnail
     crate::ThumbnailImage { width: size, height: size, rgba }
 }
 
+/// Pictures brought in on layers of their own are named and stepped as the reference names them:
+/// pasted, inserted (a photo or file) "Inserted Image" in the step "Imported Image"; a copy of
+/// what is selected put back "From selection"; a video's frame as a new layer is.
+#[test]
+fn pictures_brought_in_are_named_as_inserted_and_copies_of_a_selection_from_selection() {
+    let Some(s) = session(100, 100) else { return };
+    let named = |id: u64| s.layers().into_iter().find(|l| l.id == id).map(|l| l.name).unwrap_or_default();
+    let red = block(100, (10, 10, 40, 40), [255, 0, 0, 255]);
+    // (something on the first layer: an empty one takes the picture itself)
+    let first = s.layers().iter().find(|l| l.current).unwrap().id;
+    assert!(s.fill_layer(first));
+    let pasted = s.paste(red.clone()).unwrap();
+    assert_eq!(named(pasted), "Inserted Image");
+    assert_eq!(s.undo().as_deref(), Some("Imported Image"));
+    assert!(s.redo().is_some());
+    let private = s.paste_private(red.clone()).unwrap();
+    assert_eq!(named(private), "Inserted Image");
+    let inserted = s.insert_image(red.clone(), false).unwrap();
+    assert_eq!(named(inserted), "Inserted Image");
+    assert_eq!(s.undo().as_deref(), Some("Imported Image"));
+    let copy = s.paste_from_selection(red.clone()).unwrap();
+    assert_eq!(named(copy), "From selection");
+    let frame = s.insert_frame(red, false).unwrap();
+    assert!(named(frame).starts_with("Layer "), "{}", named(frame));
+    assert_eq!(s.undo().as_deref(), Some("new layer"));
+}
+
+/// A picture pasted or inserted while the current layer is empty goes into that layer rather than
+/// onto a new one: the layer keeps its name and comes out shown at full opacity, as one "Imported
+/// Image" step undone back to the empty layer. A layer with something on it, a locked one, a group,
+/// or a public one for a private picture gets a new layer as before.
+#[test]
+fn a_picture_brought_in_fills_an_empty_current_layer() {
+    let Some(s) = session(100, 100) else { return };
+    let current = |s: &CanvasSession| s.layers().into_iter().find(|l| l.current).unwrap();
+    let red = block(100, (10, 10, 40, 40), [255, 0, 0, 255]);
+    let blue = block(100, (60, 60, 90, 90), [0, 0, 255, 255]);
+    let first = current(&s);
+    let layers = s.layers().len();
+    // hidden and at half opacity, it still takes the picture, shown and at full opacity
+    assert!(s.set_layer_visible(first.id, false));
+    assert!(s.set_layer_opacity(first.id, 0.5, true));
+    assert_eq!(s.paste(red.clone()), Some(first.id));
+    assert_eq!(s.layers().len(), layers);
+    let filled = current(&s);
+    assert_eq!((filled.id, filled.name.as_str()), (first.id, first.name.as_str()));
+    assert!(filled.visible);
+    assert_eq!(filled.opacity, 1.0);
+    assert_eq!(pixel(&s, 20, 20), [255, 0, 0, 255]);
+    // one step back to the empty layer as it was
+    assert_eq!(s.undo().as_deref(), Some("Imported Image"));
+    let back = current(&s);
+    assert!(!back.visible);
+    assert_eq!(back.opacity, 0.5);
+    assert_eq!(s.copy_layer_contents(first.id).unwrap().rgba.iter().max(), Some(&0));
+    assert!(s.redo().is_some());
+    // now it holds something: the next picture gets a layer of its own
+    let second = s.insert_image(blue.clone(), false).unwrap();
+    assert_ne!(second, first.id);
+    assert_eq!(s.layers().len(), layers + 1);
+    assert_eq!(current(&s).name, "Inserted Image");
+    // an inserted photo fills an empty layer as a paste does
+    let empty = s.add_layer();
+    let before = s.layers().len();
+    assert_eq!(s.insert_image(blue.clone(), false), Some(empty));
+    assert_eq!(s.layers().len(), before);
+    // a private picture fills only a private layer; a public one fills a private layer too
+    let empty = s.add_layer();
+    let private = s.paste_private(red.clone()).unwrap();
+    assert_ne!(private, empty);
+    assert!(current(&s).private);
+    s.undo();
+    s.select_layer(empty);
+    let cleared = s.paste_private(red.clone()).unwrap();
+    s.clear_layer();
+    assert_eq!(cleared, s.paste_private(blue.clone()).unwrap());
+    s.undo();
+    assert_eq!(s.paste(blue.clone()), Some(cleared));
+    assert!(current(&s).private);
+    // a locked empty layer stays as it is
+    let locked = s.add_layer();
+    assert!(s.set_layer_locked(locked, true));
+    assert_ne!(s.paste(red.clone()), Some(locked));
+    // a copy of what is selected put back always gets a layer of its own
+    let empty = s.add_layer();
+    assert_ne!(s.paste_from_selection(red), Some(empty));
+}
+
 /// Layers lifted out of one artwork drop into another with their settings, masks, clipping and
 /// groups, and their pixels as they were.
 #[test]
@@ -23538,7 +28191,7 @@ fn layers_dropped_into_another_artwork_come_as_they_were() {
     assert_eq!(pixel(&b, 90, 10), [0, 255, 0, 255]);
 
     // one undo step takes them all out; redone they are back with their pixels
-    assert_eq!(b.undo().as_deref(), Some("insert layers"));
+    assert_eq!(b.undo().as_deref(), Some("Imported Image"));
     assert_eq!(b.layers(), before);
     assert_eq!(pixel(&b, 90, 10), [255, 255, 255, 255]);
     assert!(b.redo().is_some());
@@ -23550,29 +28203,31 @@ fn layers_dropped_into_another_artwork_come_as_they_were() {
     assert_eq!(pixels(&a, blue), theirs[1]);
 }
 
-/// Layers from a canvas of another size: what is painted of them, together, centred and scaled down
-/// to fit if larger; a layer dropped on a row goes next to it.
+/// Layers from a canvas of another size: the canvas they came from centred and scaled down to fit
+/// if larger, what is painted keeping its place on it; a layer dropped on a row goes next to it.
 #[test]
 fn layers_from_a_canvas_of_another_size_are_centred_and_fitted_together() {
     use crate::LayerDrop;
     let Some(a) = session(200, 200) else { return };
-    // a red block at the top left and a blue one at the bottom right: together 180 × 180
+    // a red block at the top left and a blue one at the bottom right
     let red = a.paste(block(200, (10, 10, 30, 30), [255, 0, 0, 255])).unwrap();
     let blue = a.paste(block(200, (170, 170, 190, 190), [0, 0, 255, 255])).unwrap();
     assert!(a.pick_layer(red));
     let bundle = a.lift_layers(blue).unwrap();
     let Some(b) = session(90, 90) else { return };
     b.drop_layers(bundle.clone(), LayerDrop::AboveCurrent).unwrap();
-    // halved: the red block at 0..10, the blue at 80..90, the two still apart as they were
+    // the 200 × 200 canvas at × 0.45: the red block at 4..13, the blue at 76..85 (each pixel the
+    // nearest of the 200's), each as far in from the canvas's corner as it was
     let layers = b.layers();
     let (b_blue, b_red) = (layers[0].id, layers[1].id);
     let painted = |id: u64| {
         let px = b.copy_layer_contents(id).unwrap();
         crate::layer_ops::painted_rect(&px.rgba, 90).map(|r| (r.x0, r.y0, r.x1, r.y1))
     };
-    assert_eq!(painted(b_red), Some((0, 0, 10, 10)));
-    assert_eq!(painted(b_blue), Some((80, 80, 90, 90)));
-    assert_eq!(pixel(&b, 5, 5), [255, 0, 0, 255]);
+    assert_eq!(painted(b_red), Some((4, 4, 13, 13)));
+    assert_eq!(painted(b_blue), Some((76, 76, 85, 85)));
+    assert_eq!(pixel(&b, 8, 8), [255, 0, 0, 255]);
+    assert_eq!(pixel(&b, 2, 2), [255, 255, 255, 255]);
     // onto a bigger canvas they keep their size, in the middle
     let Some(c) = session(400, 400) else { return };
     let first = c.layers()[0].id;
@@ -23598,7 +28253,7 @@ struct TestScreen {
     presented: std::sync::Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
 }
 
-const READY: u8 = 0;
+pub(crate) const READY: u8 = 0;
 const NO_IMAGE: u8 = 1;
 const OUTDATED: u8 = 2;
 const SUBOPTIMAL: u8 = 3;
@@ -23641,7 +28296,7 @@ impl crate::frame_loop::Screen for TestScreen {
 
 /// The render loop running on a thread of its own for a session, into a [`TestScreen`]; stopped
 /// when dropped.
-struct LoopRunning {
+pub(crate) struct LoopRunning {
     shared: std::sync::Arc<crate::Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
     mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
@@ -23664,13 +28319,13 @@ impl Drop for LoopRunning {
 }
 
 /// `s`'s render loop started, the window giving images as `mode` says.
-fn run_loop(s: &CanvasSession, mode: u8) -> LoopRunning {
+pub(crate) fn run_loop(s: &CanvasSession, mode: u8) -> LoopRunning {
     run_loop_timed(s, mode, None)
 }
 
 /// `s`'s render loop started, the window giving images as `mode` says, its refreshes told as
 /// `refreshes` has them.
-fn run_loop_timed(s: &CanvasSession, mode: u8, refreshes: Option<crate::pacing::Timeline>) -> LoopRunning {
+pub(crate) fn run_loop_timed(s: &CanvasSession, mode: u8, refreshes: Option<crate::pacing::Timeline>) -> LoopRunning {
     let size = s.shared.lock().window_size;
     let gpu = s.shared.lock().gpu.clone().unwrap();
     let texture = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
@@ -23700,7 +28355,9 @@ fn run_loop_timed(s: &CanvasSession, mode: u8, refreshes: Option<crate::pacing::
         st.needs_frame = true;
     }
     let running = std::sync::Arc::clone(&shared);
-    let thread = std::thread::spawn(move || crate::frame_loop::draw_loop(&running, &mut screen, || {}));
+    let thread = std::thread::spawn(move || {
+        crate::frame_loop::draw_loop(&running, &mut screen, || {});
+    });
     LoopRunning { shared, thread: Some(thread), mode, configures, presented }
 }
 
@@ -23708,7 +28365,7 @@ fn run_loop_timed(s: &CanvasSession, mode: u8, refreshes: Option<crate::pacing::
 /// still being remade (a render at a time). A single render slower than the quiet spell (a busy
 /// machine's GPU) no longer ends the wait with frames still to come. However long that takes, up
 /// to a minute.
-fn settled(s: &CanvasSession) {
+pub(crate) fn settled(s: &CanvasSession) {
     let started = std::time::Instant::now();
     let mut last = s.activity().frames;
     let mut still_since = std::time::Instant::now();
@@ -23971,6 +28628,587 @@ fn a_pad_being_drawn_again_shows_no_frame_until_it_is_done() {
     assert_eq!(pixel(&pad, 100, 60)[..3], [255, 0, 0]);
 }
 
+/// A stand-in for a window's Vulkan swapchain, as an Android tablet's pad has: `free` images may be
+/// held at once (given and not yet shown). One let go unshown never comes back, as there, where
+/// wgpu's discard does nothing and the image stays taken until the surface is made again; asked for
+/// with none free, it gives none (a timeout). Configured again, it is made anew with all `images`
+/// free. `on_acquire` runs as each image is given, the canvas not held by the loop meanwhile (as
+/// while it waits for one).
+struct Swapchain {
+    texture: procraft_gpu::wgpu::Texture,
+    images: u32,
+    free: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    lost: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    shown: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    on_acquire: Box<dyn FnMut() + Send>,
+}
+
+/// An image of a [`Swapchain`]: lost to it if dropped unshown.
+struct SwapImage {
+    texture: procraft_gpu::wgpu::Texture,
+    shown: bool,
+    lost: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl Drop for SwapImage {
+    fn drop(&mut self) {
+        if !self.shown {
+            self.lost.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+impl crate::frame_loop::Screen for Swapchain {
+    type Image = SwapImage;
+
+    fn configure(
+        &mut self,
+        _gpu: &Gpu,
+        _size: (u32, u32),
+        _wide: bool,
+    ) -> Option<(procraft_gpu::wgpu::TextureFormat, procraft_engine::profile::Profile)> {
+        self.free.store(self.images, std::sync::atomic::Ordering::SeqCst);
+        Some((procraft_gpu::wgpu::TextureFormat::Rgba8Unorm, procraft_engine::profile::Profile::Srgb))
+    }
+
+    fn acquire(&mut self) -> crate::frame_loop::Acquired<SwapImage> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut free = self.free.load(SeqCst);
+        loop {
+            if free == 0 {
+                return crate::frame_loop::Acquired::Unavailable;
+            }
+            match self.free.compare_exchange(free, free - 1, SeqCst, SeqCst) {
+                Ok(_) => break,
+                Err(now) => free = now,
+            }
+        }
+        (self.on_acquire)();
+        crate::frame_loop::Acquired::Ready(SwapImage {
+            texture: self.texture.clone(),
+            shown: false,
+            lost: std::sync::Arc::clone(&self.lost),
+        })
+    }
+
+    fn view(&self, image: &SwapImage) -> procraft_gpu::wgpu::TextureView {
+        image.texture.create_view(&Default::default())
+    }
+
+    fn present(&mut self, mut image: SwapImage) {
+        use std::sync::atomic::Ordering::SeqCst;
+        image.shown = true;
+        self.free.fetch_add(1, SeqCst);
+        self.shown.fetch_add(1, SeqCst);
+    }
+}
+
+/// The render loop running into a [`Swapchain`] on a thread of its own; stopped when dropped.
+struct SwapchainRunning {
+    shared: std::sync::Arc<crate::Shared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    lost: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    shown: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl SwapchainRunning {
+    fn lost(&self) -> u32 {
+        self.lost.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn shown(&self) -> u32 {
+        self.shown.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Waits up to five seconds for a frame shown after `before` of them; whether one came.
+    fn shows_after(&self, before: u32) -> bool {
+        (0..2500).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            self.shown() > before
+        })
+    }
+}
+
+impl Drop for SwapchainRunning {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.lock();
+            st.stop = true;
+            self.shared.wake.notify_all();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        self.shared.lock().stop = false;
+    }
+}
+
+/// `s`'s render loop started into a [`Swapchain`] of `images` free at once, `on_acquire` run as
+/// each is given.
+fn run_swapchain(s: &CanvasSession, images: u32, on_acquire: impl FnMut() + Send + 'static) -> SwapchainRunning {
+    let size = s.shared.lock().window_size;
+    let gpu = s.shared.lock().gpu.clone().unwrap();
+    let texture = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {
+        label: Some("swapchain image"),
+        size: procraft_gpu::wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: procraft_gpu::wgpu::TextureDimension::D2,
+        format: procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
+        usage: procraft_gpu::wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let lost = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let shown = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let mut screen = Swapchain {
+        texture,
+        images,
+        free: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(images)),
+        lost: std::sync::Arc::clone(&lost),
+        shown: std::sync::Arc::clone(&shown),
+        on_acquire: Box::new(on_acquire),
+    };
+    let shared = std::sync::Arc::clone(&s.shared);
+    {
+        let mut st = shared.lock();
+        st.reconfigure = true;
+        st.needs_frame = true;
+    }
+    let running = std::sync::Arc::clone(&shared);
+    let thread = std::thread::spawn(move || {
+        crate::frame_loop::draw_loop(&running, &mut screen, || {});
+    });
+    SwapchainRunning { shared, thread: Some(thread), lost, shown }
+}
+
+/// A pad with a stroke across it at y 60, keeping its strokes, as the brush studio's.
+fn pad_with_a_stroke() -> Option<std::sync::Arc<CanvasSession>> {
+    let pad = session(200, 200)?;
+    pad.keep_strokes();
+    pad.begin_own_stroke();
+    pad.stroke_begin(PointerKind::Finger, vec![sample(10.0, 60.0, 0.0)]);
+    pad.stroke_end(vec![sample(190.0, 60.0, 32.0)]);
+    Some(pad)
+}
+
+/// The pad's frames held (its strokes drawn again as a studio setting changes) while its window's
+/// image was being waited for: the image is kept until they are let go, then drawn and shown, so
+/// the pad goes on showing its strokes, a new stroke and its clearing. (It was let go unshown: on
+/// a Vulkan swapchain, which never got it back, the pad showed nothing more until the studio was
+/// opened again: #404, on a Mali tablet.)
+#[test]
+fn a_pad_held_as_its_window_gives_an_image_keeps_the_image_and_shows_it_when_let_go() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let Some(pad) = pad_with_a_stroke() else { return };
+    // the next image given comes as the pad's redraw begins, which ends 30 ms later
+    let arm = std::sync::Arc::new(AtomicBool::new(false));
+    let hook = {
+        let (pad, arm) = (std::sync::Arc::clone(&pad), std::sync::Arc::clone(&arm));
+        move || {
+            if !arm.swap(false, SeqCst) {
+                return;
+            }
+            pad.shared.lock().holding_frames = true;
+            let pad = std::sync::Arc::clone(&pad);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                pad.replay_strokes();
+                let mut guard = pad.shared.lock();
+                let st = &mut *guard;
+                st.holding_frames = false;
+                st.frame_held = false;
+                pad.shared.frame(st);
+            });
+        }
+    };
+    // one image free at a time, as an Android window's swapchain gives at one frame in flight
+    let chain = run_swapchain(&pad, 1, hook);
+    settled(&pad);
+    assert!(chain.shown() >= 1, "the first frame shown");
+    // a frame asked for, its image given as the redraw begins
+    let before = chain.shown();
+    arm.store(true, SeqCst);
+    {
+        let mut guard = pad.shared.lock();
+        pad.shared.frame(&mut guard);
+    }
+    let asked = std::time::Instant::now();
+    let after_hold = chain.shows_after(before);
+    let took = asked.elapsed();
+    assert!(after_hold, "the image kept through the hold is shown when it ends (images lost: {})", chain.lost());
+    settled(&pad);
+    // a new stroke shows, and so does the pad's clearing
+    let before_stroke = chain.shown();
+    pad.stroke_begin(PointerKind::Finger, vec![sample(100.0, 10.0, 0.0)]);
+    pad.stroke_end(vec![sample(100.0, 190.0, 32.0)]);
+    let stroke = chain.shows_after(before_stroke);
+    settled(&pad);
+    let before_clear = chain.shown();
+    pad.forget_strokes();
+    pad.clear_layer();
+    let cleared = chain.shows_after(before_clear);
+    settled(&pad);
+    let lost = chain.lost();
+    let shown = chain.shown();
+    drop(chain);
+    eprintln!(
+        "held as its image came: shown {} ms after the ask (30 ms held); images lost {lost}; \
+         frames shown {shown}; a stroke shown {stroke}, the clearing {cleared}",
+        took.as_millis()
+    );
+    assert_eq!(lost, 0, "no image let go unshown");
+    assert!(stroke, "a stroke after it shows");
+    assert!(cleared, "the pad's clearing shows");
+    // both strokes gone: the pad as where neither went
+    let bare = pixel(&pad, 180, 180);
+    assert_eq!(pixel(&pad, 50, 60), bare, "cleared");
+    assert_eq!(pixel(&pad, 100, 150), bare, "cleared");
+}
+
+/// A studio slider dragged as the pad shows: drawn again at each step (60 steps, 3 ms apart), each
+/// image waited for 8 ms as for the screen's refresh, one free at a time. No image is lost, frames
+/// go on, and a stroke after the drag shows at once. (Images were let go unshown whenever a redraw
+/// began while one was awaited, and the pad stopped showing anything: #404.)
+#[test]
+fn a_studio_slider_dragged_never_leaves_the_pad_out_of_images() {
+    let Some(pad) = pad_with_a_stroke() else { return };
+    let studio = CanvasSession::new(64, 64);
+    let chain = run_swapchain(&pad, 1, || std::thread::sleep(std::time::Duration::from_millis(8)));
+    settled(&pad);
+    let before = chain.shown();
+    for k in 0..60 {
+        std::sync::Arc::clone(&pad).sync_pad(std::sync::Arc::clone(&studio), (k % 10) as f32 / 9.0, 1.0, 1.0);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    for _ in 0..500 {
+        if !pad.pad_syncing() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    settled(&pad);
+    let during = chain.shown() - before;
+    let lost_in_drag = chain.lost();
+    eprintln!("60 slider steps: {during} frames shown, {lost_in_drag} images lost");
+    assert_eq!(lost_in_drag, 0, "no image let go unshown as the slider moved");
+    let before_stroke = chain.shown();
+    let drawn = std::time::Instant::now();
+    pad.stroke_begin(PointerKind::Finger, vec![sample(100.0, 10.0, 0.0)]);
+    pad.stroke_end(vec![sample(100.0, 190.0, 32.0)]);
+    let stroke = chain.shows_after(before_stroke);
+    let took = drawn.elapsed();
+    settled(&pad);
+    let lost = chain.lost();
+    drop(chain);
+    eprintln!("a stroke after: shown {stroke} within {} ms; images lost in all {lost}", took.as_millis());
+    assert!(!pad.pad_syncing());
+    assert_eq!(lost, 0, "no image let go unshown");
+    assert!(during >= 1, "frames shown as the slider moved");
+    assert!(stroke, "a stroke after the drag shows");
+}
+
+/// #470: a finger drawing on the pad as the studio's brush changes (a slider let go just as it
+/// landed, or moved by the other hand): its stroke goes on as it began and is drawn whole, and once
+/// it lifts the pad is drawn again with the brush as changed, that stroke with the one before. (The
+/// change ended the stroke where it had got to, and the rest of it drew nothing.)
+#[test]
+fn a_stroke_on_the_pad_as_the_brush_changes_goes_on_and_is_drawn_whole() {
+    let Some(pad) = pad_with_a_stroke() else { return };
+    let studio = CanvasSession::new(64, 64);
+    let running = run_loop(&pad, READY);
+    settled(&pad);
+    let along = |k: u32| sample(10.0 + 9.0 * k as f32, 140.0, f64::from(k) * 8.0);
+    pad.begin_own_stroke();
+    pad.stroke_begin(PointerKind::Finger, vec![along(0)]);
+    pad.stroke_add((1..10).map(along).collect());
+    // the brush changes, red, with the finger down
+    std::sync::Arc::clone(&pad).sync_pad(std::sync::Arc::clone(&studio), 1.0, 0.0, 0.0);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let waited = pad.pad_syncing();
+    pad.stroke_add((10..20).map(along).collect());
+    pad.stroke_end(vec![along(20)]);
+    for _ in 0..500 {
+        if !pad.pad_syncing() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    settled(&pad);
+    drop(running);
+    let kept = pad.shared.lock().pad_strokes.clone().unwrap_or_default();
+    let along_line: Vec<[u8; 4]> = [20, 60, 100, 140, 180].iter().map(|&x| pixel(&pad, x, 140)).collect();
+    eprintln!(
+        "drawn again {waited} with the finger down; along it {along_line:?}; kept {:?}",
+        kept.iter().map(|(_, s)| s.len()).collect::<Vec<_>>()
+    );
+    assert!(waited, "the pad is drawn again once the finger lifts, not under it");
+    for (x, px) in [20, 60, 100, 140, 180].iter().zip(&along_line) {
+        assert_eq!(px[..3], [255, 0, 0], "the stroke whole, in the changed colour, at {x}");
+    }
+    assert_eq!(pixel(&pad, 100, 60)[..3], [255, 0, 0], "the stroke before it drawn again");
+    assert_eq!(kept.iter().map(|(_, s)| s.len()).collect::<Vec<_>>(), [2, 21], "kept as drawn");
+}
+
+/// #470: strokes drawn on the pad while it is drawn again and again (a slider moving all along):
+/// each comes before or after a redraw, never inside one, so every stroke is kept as it was drawn,
+/// none cut short and none joined to another. (A touch landing between two strokes being drawn
+/// again ended the one under way, and its input went into the next.)
+#[test]
+fn strokes_on_the_pad_as_it_is_drawn_again_are_kept_as_drawn() {
+    let Some(pad) = pad_with_a_stroke() else { return };
+    let studio = CanvasSession::new(64, 64);
+    let running = run_loop(&pad, READY);
+    settled(&pad);
+    let moving = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let slider = {
+        let (pad, studio, moving) = (std::sync::Arc::clone(&pad), std::sync::Arc::clone(&studio), moving.clone());
+        std::thread::spawn(move || {
+            let mut k = 0u32;
+            while moving.load(std::sync::atomic::Ordering::SeqCst) {
+                std::sync::Arc::clone(&pad).sync_pad(std::sync::Arc::clone(&studio), (k % 10) as f32 / 9.0, 1.0, 1.0);
+                k += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        })
+    };
+    // 24 strokes of 12 samples each, down the pad
+    for n in 0..24u32 {
+        let y = 70.0 + 5.0 * n as f32;
+        let at = |k: u32| sample(10.0 + 15.0 * k as f32, y, f64::from(k) * 8.0);
+        pad.stroke_begin(PointerKind::Finger, vec![at(0)]);
+        for k in 1..11 {
+            pad.stroke_add(vec![at(k)]);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        pad.stroke_end(vec![at(11)]);
+    }
+    moving.store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = slider.join();
+    for _ in 0..500 {
+        if !pad.pad_syncing() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    settled(&pad);
+    drop(running);
+    let kept: Vec<usize> =
+        pad.shared.lock().pad_strokes.clone().unwrap_or_default().iter().map(|(_, s)| s.len()).collect();
+    eprintln!("kept: {kept:?}");
+    let mut want = vec![2];
+    want.extend([12; 24]);
+    assert_eq!(kept, want, "every stroke kept as drawn");
+}
+
+/// #515: the brush studio open on a brush, its pad made and shown as the app makes and shows it
+/// (painting like the studio's brush, then its sample scribble); a setting changes (StreamLine),
+/// the pad drawn again with it: a stroke of one's own on the pad still lays ink. (Once a setting
+/// had changed, the pad drew nothing more until the studio was opened again.)
+#[test]
+fn a_stroke_on_the_pad_after_a_studio_setting_changes_lays_ink() {
+    let Some(pad) = session(200, 200) else { return };
+    let studio = CanvasSession::new(64, 64);
+    studio.studio_begin();
+    let synced = |pad: &std::sync::Arc<CanvasSession>| {
+        std::sync::Arc::clone(pad).sync_pad(std::sync::Arc::clone(&studio), 1.0, 0.0, 0.0);
+        for _ in 0..500 {
+            if !pad.pad_syncing() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    // made: keeping its strokes, painting like the studio's brush
+    pad.keep_strokes();
+    synced(&pad);
+    let running = run_loop(&pad, READY);
+    settled(&pad);
+    // its first frame: the sample scribble
+    pad.draw_sample_scribble();
+    settled(&pad);
+    // a setting moves, a step at a time, the pad drawn again with each
+    for k in 0..6 {
+        studio.set_studio_setting("streamline".to_owned(), 0.27 + 0.05 * k as f32);
+        synced(&pad);
+    }
+    settled(&pad);
+    // a stroke of one's own across the pad, below the scribble
+    let along = |k: u32| sample(10.0 + 9.0 * k as f32, 185.0, f64::from(k) * 8.0);
+    pad.begin_own_stroke();
+    pad.stroke_begin(PointerKind::Stylus, vec![along(0)]);
+    for k in 1..20 {
+        pad.stroke_add(vec![along(k)]);
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    pad.stroke_end(vec![along(20)]);
+    settled(&pad);
+    drop(running);
+    let along_line: Vec<[u8; 4]> = [40, 100, 160].iter().map(|&x| pixel(&pad, x, 185)).collect();
+    let kept = pad.shared.lock().pad_strokes.clone().unwrap_or_default();
+    eprintln!("along the stroke {along_line:?}; kept {:?}", kept.iter().map(|(_, s)| s.len()).collect::<Vec<_>>());
+    for (x, px) in [40, 100, 160].iter().zip(&along_line) {
+        assert_eq!(px[..3], [255, 0, 0], "the stroke laid ink at {x}");
+    }
+    studio.studio_end(false);
+}
+
+/// #515: the pad's sample scribble asked for late (its first frame slow to come, or its window
+/// given again), after strokes of one's own: they stay, the one being drawn goes on whole, and no
+/// scribble is drawn over them. (The scribble took their place, and cut the stroke being drawn.)
+#[test]
+fn a_late_sample_scribble_leaves_strokes_of_ones_own() {
+    let Some(pad) = session(200, 200) else { return };
+    let studio = CanvasSession::new(64, 64);
+    pad.keep_strokes();
+    std::sync::Arc::clone(&pad).sync_pad(std::sync::Arc::clone(&studio), 1.0, 0.0, 0.0);
+    for _ in 0..500 {
+        if !pad.pad_syncing() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let running = run_loop(&pad, READY);
+    settled(&pad);
+    let line = |y: f32| move |k: u32| sample(10.0 + 9.0 * k as f32, y, f64::from(k) * 8.0);
+    // a stroke of one's own before the pad was told it is ready
+    let first = line(185.0);
+    pad.begin_own_stroke();
+    pad.stroke_begin(PointerKind::Stylus, vec![first(0)]);
+    for k in 1..20 {
+        pad.stroke_add(vec![first(k)]);
+    }
+    pad.stroke_end(vec![first(20)]);
+    settled(&pad);
+    // a second, the scribble asked for halfway along it
+    let second = line(150.0);
+    pad.begin_own_stroke();
+    pad.stroke_begin(PointerKind::Stylus, vec![second(0)]);
+    for k in 1..20 {
+        if k == 10 {
+            pad.draw_sample_scribble();
+        }
+        pad.stroke_add(vec![second(k)]);
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    pad.stroke_end(vec![second(20)]);
+    settled(&pad);
+    // and once more, the pad still
+    pad.draw_sample_scribble();
+    settled(&pad);
+    drop(running);
+    let (kept, sample_shown) = {
+        let st = pad.shared.lock();
+        (st.pad_strokes.clone().unwrap_or_default(), st.pad_sample)
+    };
+    let lens: Vec<usize> = kept.iter().map(|(_, s)| s.len()).collect();
+    let inked: Vec<[u8; 4]> =
+        [(40, 185), (160, 185), (40, 150), (160, 150)].iter().map(|&(x, y)| pixel(&pad, x, y)).collect();
+    eprintln!("kept {lens:?}, sample {sample_shown}, inked {inked:?}");
+    assert!(!sample_shown, "no scribble taken for the pad's strokes");
+    assert_eq!(lens, [21, 21], "both strokes kept whole");
+    for (at, px) in [(40, 185), (160, 185), (40, 150), (160, 150)].iter().zip(&inked) {
+        assert_eq!(px[..3], [255, 0, 0], "ink at {at:?}");
+    }
+}
+
+/// #515: the pad's window changes size (the tablet turned, the studio laid out side by side or
+/// stacked): its canvas follows, so a stroke below where it ended before lays ink, and the stroke
+/// on it before is drawn again on the new canvas; its sample scribble, when that is what it shows,
+/// is drawn across the new size. (It kept its first size, and a stroke past that laid nothing.)
+#[test]
+fn a_pad_whose_window_changes_size_draws_all_over_it_and_its_strokes_again() {
+    let Some(pad) = session(200, 200) else { return };
+    let studio = CanvasSession::new(64, 64);
+    pad.keep_strokes();
+    std::sync::Arc::clone(&pad).sync_pad(std::sync::Arc::clone(&studio), 1.0, 0.0, 0.0);
+    for _ in 0..500 {
+        if !pad.pad_syncing() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let running = run_loop(&pad, READY);
+    settled(&pad);
+    let size = |pad: &CanvasSession| {
+        let st = pad.shared.lock();
+        (st.doc.width(), st.doc.height(), st.pad_sample, st.pad_strokes.clone().unwrap_or_default())
+    };
+    // its sample scribble, then the window wider than it is tall: the scribble in the new middle
+    pad.draw_sample_scribble();
+    settled(&pad);
+    let start = |kept: &[(PointerKind, Vec<PenSample>)]| kept.first().and_then(|(_, s)| s.first()).map(|p| (p.x, p.y));
+    let before = start(&size(&pad).3);
+    pad.resize_window(320, 160);
+    settled(&pad);
+    let (w, h, sample_shown, kept) = size(&pad);
+    let after = start(&kept);
+    eprintln!("wide: {w}x{h}, sample {sample_shown}, scribble from {before:?} to {after:?}");
+    assert_eq!((w, h), (320, 160), "the pad's canvas as big as its wider window");
+    let moved = before.zip(after).map(|((x0, y0), (x1, y1))| (x1 - x0, y1 - y0));
+    assert!(sample_shown, "the scribble still shown");
+    let centred = moved.is_some_and(|(dx, dy)| (dx - 60.0).abs() < 0.5 && (dy + 20.0).abs() < 0.5);
+    assert!(centred, "the scribble drawn about the new middle: moved {moved:?}");
+    // a stroke of one's own, then turned: narrower and taller than at first
+    let line = |y: f32| move |k: u32| sample(10.0 + 7.0 * k as f32, y, f64::from(k) * 8.0);
+    let draw = |y: f32| {
+        let at = line(y);
+        pad.begin_own_stroke();
+        pad.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+        for k in 1..20 {
+            pad.stroke_add(vec![at(k)]);
+        }
+        pad.stroke_end(vec![at(20)]);
+        settled(&pad);
+    };
+    draw(60.0);
+    pad.resize_window(160, 320);
+    settled(&pad);
+    // below where the canvas ended at first
+    draw(280.0);
+    drop(running);
+    let (w, h, sample_shown, kept) = size(&pad);
+    let lens: Vec<usize> = kept.iter().map(|(_, s)| s.len()).collect();
+    let spots = [(40, 60), (140, 60), (40, 280), (140, 280)];
+    assert_eq!((w, h), (160, 320), "the pad's canvas as big as its taller window");
+    let inked: Vec<[u8; 4]> = spots.iter().map(|&(x, y)| pixel(&pad, x, y)).collect();
+    eprintln!("tall: {w}x{h}, sample {sample_shown}, kept {lens:?}, inked {inked:?}");
+    assert!(!sample_shown, "the strokes of one's own kept, no scribble");
+    assert_eq!(lens, [21, 21], "both strokes kept whole");
+    for (at, px) in spots.iter().zip(&inked) {
+        assert_eq!(px[..3], [255, 0, 0], "ink at {at:?}");
+    }
+}
+
+/// The other image the render loop lets go unshown, on any canvas: one given as the window changed
+/// size (the tablet turned). The surface is configured again, which alone gives a Vulkan swapchain
+/// that image back, and frames go on.
+#[test]
+fn a_window_turned_as_its_image_came_is_configured_again_and_goes_on_showing() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let Some(s) = session(200, 200) else { return };
+    let arm = std::sync::Arc::new(AtomicBool::new(false));
+    let hook = {
+        let (s, arm) = (std::sync::Arc::clone(&s), std::sync::Arc::clone(&arm));
+        move || {
+            if arm.swap(false, SeqCst) {
+                s.resize_window(160, 160);
+            }
+        }
+    };
+    let chain = run_swapchain(&s, 1, hook);
+    settled(&s);
+    let before = chain.shown();
+    arm.store(true, SeqCst);
+    s.view_gesture(100.0, 100.0, 1.0, 0.0, 1.0, 0.0);
+    let shown = chain.shows_after(before);
+    settled(&s);
+    let (lost, frames) = (chain.lost(), chain.shown());
+    drop(chain);
+    eprintln!("turned as its image came: a frame after {shown}; images let go {lost}; frames shown {frames}");
+    assert!(shown, "frames go on after the window turned");
+    assert_eq!(s.shared.lock().window_size, (160, 160));
+}
+
 /// A window that gives no image (or a surface that must be configured again and again) is asked
 /// ever less often, down to four times a second, instead of every 4 ms as before (250 a second);
 /// one whose images keep saying they'd do better configured again is configured once, not every
@@ -24163,6 +29401,7 @@ fn paint_laid_in_place_laid_again_as_it_ends_goes_back_to_a_mark_and_ends_as_lai
 /// taper of their own.
 #[test]
 fn paint_laid_in_place_with_a_timed_start_taper_ends_without_laying_its_start_again() {
+    let Some(gpu) = headless_gpu() else { return };
     let side = 512;
     let point = |k: usize| PenSample {
         pressure: 0.4 + 0.5 * (k as f32 * 0.06).sin().abs(),
@@ -24175,7 +29414,7 @@ fn paint_laid_in_place_with_a_timed_start_taper_ends_without_laying_its_start_ag
         // the layer, the dispatches at its end, and whether it held its start: ended as it ends, laid
         // again from scratch (no marks to go back to), or all of it laid again whole
         let ended = |rewinds: bool, whole: bool| -> Option<(Vec<u8>, u64, bool)> {
-            let s = session(side, side)?;
+            let s = session_on(gpu.clone(), side, side);
             let (set, index) = library_brush(&s, |b| b.name == name && timed(b))?;
             assert!(s.select_brush(set, index));
             s.set_brush_size(0.3);
@@ -24237,6 +29476,7 @@ const TIMED_START_WET: [&str; 5] = ["Lundy", "Kingsley", "Dunlin", "Copperwing",
 /// and as the stroke ends, in fewer windows.
 #[test]
 fn a_wet_dual_brushs_second_is_put_together_in_its_paints_window_as_in_one_of_its_own() {
+    let Some(gpu) = headless_gpu() else { return };
     let side = 512;
     let point = |k: usize| PenSample {
         pressure: 0.3 + 0.6 * (k as f32 * 0.05).sin().abs(),
@@ -24250,7 +29490,7 @@ fn a_wet_dual_brushs_second_is_put_together_in_its_paints_window_as_in_one_of_it
     for (name, size) in brushes {
         // the picture every tenth event, the layer as it ends, and the windows laid while drawn
         let drawn = |joined: bool| -> Option<(Vec<Vec<u8>>, Vec<u8>, u64)> {
-            let s = session(side, side)?;
+            let s = session_on(gpu.clone(), side, side);
             let (set, index) = library_brush(&s, |b| b.name == name && b.secondary.is_some())?;
             assert!(s.select_brush(set, index));
             s.set_brush_size(size);
@@ -24339,10 +29579,12 @@ fn a_wet_dual_brushs_stroke_gone_back_to_a_mark_ends_as_with_its_second_put_toge
         {
             let mut st = s.shared.lock();
             let canvas = st.canvas.as_mut()?;
-            // a piece of a stroke's end a frame and paint laid in place all at once: the same
-            // frames each time, whatever the time
+            // a piece of a stroke's end a frame, paint laid in place all at once, and no render cut
+            // for taking long to record: the same frames each time, whatever the time. (A render
+            // cut so, the PC busy, left its paint a level apart on a few pixels, on any backend)
             canvas.set_relay_at_once(std::time::Duration::ZERO);
             canvas.set_in_place_paced(false);
+            canvas.set_record_most(std::time::Duration::MAX);
             canvas.join_synthesis(joined);
         }
         // paint to pick up: four bands of colour across, airbrushed
@@ -24412,16 +29654,20 @@ fn a_wet_dual_brushs_stroke_gone_back_to_a_mark_ends_as_with_its_second_put_toge
 /// Either way it comes out the same, pixel for pixel. Prints what each holds.
 #[test]
 fn a_thin_stroke_painting_in_place_keeps_thin_tiles_and_comes_out_the_same() {
+    let Some(gpu) = headless_gpu() else { return };
     let side = 1024;
+    // the pen held pointing right, as a right hand holds it, so a brush turned by the pen lays its
+    // stamps upright
     let point = |k: usize| PenSample {
         pressure: 0.5 + 0.3 * (k as f32 * 0.05).sin(),
+        orientation: std::f32::consts::FRAC_PI_2,
         ..sample(40.0 + k as f32 * 2.0, 512.0 + (k as f32 * 0.02).sin() * 400.0, k as f64 * 4.17)
     };
     for (name, size, thin) in [("Kingsley", 0.05, true), ("Lundy", 0.15, true), ("Shorewalker", 0.4, false)] {
         // the layer, the most the canvas held past what it held before, the side of its tiles, and
         // whether it is on OpenGL
         let drawn = |tiles: Option<u32>| -> Option<(Vec<u8>, u64, u32, bool)> {
-            let s = session(side, side)?;
+            let s = session_on(gpu.clone(), side, side);
             let (set, index) = library_brush(&s, |b| b.name == name)?;
             assert!(s.select_brush(set, index));
             s.set_brush_size(size);
@@ -25336,4 +30582,655 @@ fn time_lapse_hold_back_to_back() {
     assert!(run.in_order, "frames out of order");
     assert!(run.last_all, "a stroke missing from the last frame");
     assert!(run.kept as usize >= run.strokes, "{} frames for {} strokes", run.kept, run.strokes);
+}
+
+/// A stroke drawn by `name` with the app's motion filtering at 30% (which holds the input back
+/// 162 ms), a pen at 240 Hz moving 2000 px/s, a frame drawn every 4 samples as the app draws them
+/// (what runs ahead of the stroke laid then): how far its ink is behind the pen at the most past
+/// its first 100 ms (screen pixels), and the composite once it has ended. `tips` off, it shows only
+/// what its smoothing has settled. And whether the canvas shows such a stroke's tip (not one
+/// painting in place where the GPU runs no compute passes).
+fn tip_drawn(name: &str, tips: bool) -> Option<(f32, Vec<u8>, bool)> {
+    tip_drawn_with(name, tips, 0.3)
+}
+
+/// As [`tip_drawn`], with the app's motion filtering at `motion_filtering` (0: the brush's own
+/// smoothing alone).
+fn tip_drawn_with(name: &str, tips: bool, motion_filtering: f32) -> Option<(f32, Vec<u8>, bool)> {
+    let side = 900u32;
+    let (speed, rate, samples) = (2000.0f32, 240.0f64, 90usize);
+    let s = session(side, side)?;
+    let (set, index) = library_brush(&s, |b| b.name == name)?;
+    assert!(s.select_brush(set, index));
+    s.set_brush_size(0.15);
+    s.set_input_settings(0.0, motion_filtering, 0.0, 0.0, true, Vec::new());
+    let zoom = s.shared.lock().view.map_or(1.0, |v| v.zoom());
+    let frame = |s: &CanvasSession| {
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        st.canvas.as_mut().unwrap().set_tips_ahead(tips);
+        st.draw_ahead();
+        let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        canvas.render(gpu, &mut st.doc, None);
+        assert_eq!(gpu.errors(), 0, "GPU validation errors");
+        canvas.read_composite(gpu).unwrap()
+    };
+    let blank = frame(&s);
+    let at = |k: usize| {
+        let t = k as f64 * 1000.0 / rate;
+        PenSample {
+            x: 40.0 + speed * (t / 1000.0) as f32,
+            y: side as f32 / 2.0 + (k as f32 * 0.12).sin() * 30.0,
+            pressure: 0.6,
+            tilt: 0.0,
+            orientation: 0.0,
+            time_ms: t,
+            roll: 0.0,
+        }
+    };
+    s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+    let shows = s.shared.lock().canvas.as_ref().is_some_and(|c| c.shows_dual_tip() || c.shows_in_place_tip());
+    let mut gap = 0.0f32;
+    for k in 1..samples {
+        s.stroke_add(vec![at(k)]);
+        if k % 4 != 0 {
+            continue;
+        }
+        let shown = frame(&s);
+        // the furthest column inked
+        let reach = (0..side as usize)
+            .rev()
+            .find(|&x| {
+                (0..side as usize).any(|y| {
+                    let i = (y * side as usize + x) * 4;
+                    shown.get(i..i + 4) != blank.get(i..i + 4)
+                })
+            })
+            .unwrap_or(0);
+        if k as f64 * 1000.0 / rate > 100.0 {
+            gap = gap.max(at(k).x - reach as f32 * zoom);
+        }
+    }
+    s.stroke_end(vec![at(samples)]);
+    Some((gap, frame(&s), shows))
+}
+
+/// `names`' strokes reach the pen with their tips, and come out pixel for pixel as drawn without
+/// them (see [`tip_drawn`]).
+fn tips_reach_the_pen(names: &[&str]) {
+    for name in names {
+        let (Some((with, a, shows)), Some((without, b, _))) = (tip_drawn(name, true), tip_drawn(name, false)) else {
+            return;
+        };
+        assert!(without > 200.0, "{name}: {without} px behind without its tip (motion filtering holds 162 ms)");
+        if shows {
+            assert!(with < 40.0, "{name}: {with} px behind with its tip, {without} without");
+        }
+        let differ = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+        assert_eq!(differ, 0, "{name}: {differ} bytes of the stroke differ with its tip shown as it was drawn");
+    }
+}
+
+/// A dual brush's stroke laid in its textures (not painted in place) shows its tip as it is drawn,
+/// its second's with it: it showed only what its smoothing had settled, 330 px behind the pen at
+/// 2000 px/s with the app's motion filtering at 30% (discord, a desktop video: the stroke 165 ms
+/// behind the cursor). The tip taken off again, the stroke comes out as without it. Gradual in both
+/// parts, carried from lot to lot; gradual and carried, and built up; built up and capped;
+/// strongest in both; built up in both.
+#[test]
+fn a_dual_brushs_stroke_shows_its_tip_and_comes_out_as_without_it() {
+    tips_reach_the_pen(&["Hamilton", "Pierrot", "Wavecrest", "Griffin", "Garnet Rose"]);
+}
+
+/// Every Lettering brush's stroke, drawn with the brush's own smoothing alone (a pen at 2000 px/s,
+/// pressing 0.6), reaches the pen as it is drawn and comes out pixel for pixel as drawn without its
+/// tip (0 to 1 px behind). Their StreamLine (0.31 to 0.89) holds the input back: the dual brushes
+/// (seven of the ten) showed only what it had settled, 170 to 430 px behind the pen at that speed
+/// (a tenth to a fifth of a second), the stroke crawling after it (#459). (Cockatiel combines its
+/// two parts by Linear Burn: pressing 0.6 it shows next to nothing anywhere, so how far its ink
+/// reaches says nothing of how far behind it is.)
+#[test]
+fn every_lettering_brush_reaches_the_pen_and_comes_out_as_without_its_tip() {
+    let singles = ["Bedford", "Serendipity", "Bright Eyed"];
+    let duals = ["Bluebird", "Pierrot", "Griffin", "Cockatiel", "Cowslip", "Wavecrest", "Garnet Rose"];
+    for name in singles.iter().chain(&duals) {
+        let (Some((with, a, shows)), Some((without, b, _))) =
+            (tip_drawn_with(name, true, 0.0), tip_drawn_with(name, false, 0.0))
+        else {
+            return;
+        };
+        println!("{name}: {with:.0} px behind the pen with its tip, {without:.0} without");
+        let differ = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+        assert_eq!(differ, 0, "{name}: {differ} bytes of the stroke differ with its tip shown as it was drawn");
+        if *name == "Cockatiel" {
+            continue;
+        }
+        let dual = duals.contains(name);
+        if dual {
+            assert!(without > 150.0, "{name}: {without} px behind without its tip");
+        }
+        if shows || !dual {
+            assert!(with < 40.0, "{name}: {with} px behind with its tip, {without} without");
+        }
+    }
+}
+
+/// A stroke painting its layer as it goes shows its tip laid in place, and taken off again before
+/// more is laid (what it wrote kept, and what it carried): it showed only what its smoothing had
+/// settled (Ibis, the report's pencil, 174 ms behind the pen). It comes out as without it. Dry
+/// (Pangolin), a dual brush's dry (Ibis), wet (Highmoor), wet with an end taper going back over what
+/// it laid as it ends (Olympus), a wet dual brush's with its own stabilisation (Copperwing), dry
+/// with an end taper (Lundy).
+#[test]
+fn a_stroke_painting_in_place_shows_its_tip_and_comes_out_as_without_it() {
+    tips_reach_the_pen(&["Pangolin", "Ibis", "Highmoor", "Olympus", "Copperwing", "Lundy"]);
+}
+
+/// A hard edge (opaque black on the left half, clear on the right) on the current layer of a
+/// `side` square canvas, and that layer.
+fn hard_edge(s: &CanvasSession, side: u32) -> procraft_engine::document::LayerId {
+    let picture: Vec<u8> =
+        (0..side * side).flat_map(|i| if i % side < side / 2 { [0, 0, 0, 255] } else { [0; 4] }).collect();
+    let mut guard = s.shared.lock();
+    let st = &mut *guard;
+    let current = st.doc.current();
+    let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+    canvas.upload_layer(gpu, current, &picture).unwrap();
+    current
+}
+
+/// How far a blur spread the hard edge along the middle row of `layer` (a `side` square), read
+/// as it shows while the adjustment is open (reading it through the session would keep it): the
+/// standard deviation of the drops in alpha from pixel to pixel, which are the blur's own kernel.
+fn edge_spread(s: &CanvasSession, layer: procraft_engine::document::LayerId, side: u32) -> f32 {
+    let rgba = {
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        canvas.render(gpu, &mut st.doc, None);
+        canvas.read_layer(gpu, layer).unwrap()
+    };
+    let row = (side / 2) as usize * side as usize;
+    let alpha: Vec<f32> = (0..side as usize).map(|x| f32::from(rgba[(row + x) * 4 + 3]) / 255.0).collect();
+    let drops: Vec<f32> = alpha.windows(2).map(|w| w[0] - w[1]).collect();
+    let total: f32 = drops.iter().sum();
+    let mean = drops.iter().enumerate().map(|(i, d)| i as f32 * d).sum::<f32>() / total;
+    let variance = drops.iter().enumerate().map(|(i, d)| (i as f32 - mean).powi(2) * d).sum::<f32>() / total;
+    variance.sqrt()
+}
+
+/// The Gaussian blur adjustment spreads a hard edge as far as its sigma at that amount says, on
+/// canvases of every size alike (canvas pixels, whatever the canvas): at 1% three times less than
+/// it did, at 5% half as far again. Prints the amounts, the sigma it had and has, and what was
+/// measured.
+#[test]
+fn the_gaussian_blur_spreads_an_edge_as_far_as_its_sigma_on_any_canvas() {
+    use crate::adjust::gaussian_blur_sigma;
+    use crate::adjust_menu::Adjustment;
+    let cases: [(u32, &[f32]); 4] = [
+        (128, &[0.01, 0.03, 0.05]),
+        (256, &[0.01, 0.03, 0.05, 0.1]),
+        (512, &[0.01, 0.05, 0.1]),
+        (1024, &[0.03, 0.1, 0.2]),
+    ];
+    println!("canvas  amount  sigma before  sigma now  measured");
+    for (side, amounts) in cases {
+        let Some(s) = session(side, side) else { return };
+        let layer = hard_edge(&s, side);
+        for &a in amounts {
+            s.adjustment_start(Adjustment::GaussianBlur);
+            s.adjustment_amount_by(a);
+            assert!((s.adjustment_shown().amount - a).abs() < 1e-6);
+            let measured = edge_spread(&s, layer, side);
+            s.adjustment_end(false);
+            let (before, now) = (procraft_engine::selection::feather_radius(a), gaussian_blur_sigma(a));
+            println!("{side:6} {a:7.3} {before:12.3} {now:10.3} {measured:9.3}");
+            assert!((measured - now).abs() <= 0.04 * now + 0.15, "{side} {a}: {measured} against {now}");
+        }
+        // put back each time: the edge as it was
+        assert!(edge_spread(&s, layer, side) < 0.01);
+    }
+}
+
+/// Painted on, the Gaussian blur picks a blur per pixel from its pyramid at its own amount (60%
+/// to begin with), and on the layer it is the plain blur at the amount swiped.
+#[test]
+fn the_gaussian_blur_painted_on_reads_its_pyramid_and_on_the_layer_its_sigma() {
+    use crate::adjust::gaussian_blur_sigma;
+    use crate::adjust_menu::Adjustment;
+    use procraft_gpu::Filter;
+    let Some(s) = session(64, 64) else { return };
+    s.adjustment_start(Adjustment::GaussianBlur);
+    s.adjustment_amount_by(0.2);
+    assert_eq!(s.shared.lock().last_filter, Some(Filter::Blur { sigma: gaussian_blur_sigma(0.2) }));
+    s.adjustment_pencil(true);
+    assert_eq!(s.shared.lock().last_filter, Some(Filter::PyramidBlur { amount: 0.6 }));
+    s.adjustment_end(false);
+}
+
+/// The tester's pictures of the reference: painted on (Pencil), the colour adjustments start where
+/// their first strokes show, not at none: Hue, Saturation, Brightness at a hue of 30%; Color
+/// Balance's midtones a quarter towards cyan and magenta and a quarter towards blue (shadows and
+/// highlights left at none), shown on the midtones; Curves' all-channels curve lifted through two
+/// points. Back on the layer, each starts again at none.
+#[test]
+fn the_colour_adjustments_painted_on_start_where_their_strokes_show() {
+    use crate::adjust_menu::Adjustment;
+    let Some(s) = session(64, 64) else { return };
+    s.adjustment_start(Adjustment::Hsb);
+    assert_eq!(s.adjustment_shown().hsb, vec![0.5, 0.5, 0.5]);
+    s.adjustment_pencil(true);
+    assert_eq!(s.adjustment_shown().hsb, vec![0.3, 0.5, 0.5]);
+    s.adjustment_pencil(false);
+    assert_eq!(s.adjustment_shown().hsb, vec![0.5, 0.5, 0.5]);
+    s.adjustment_end(false);
+
+    s.adjustment_start(Adjustment::ColorBalance);
+    s.adjustment_balance_tone(2);
+    s.adjustment_pencil(true);
+    let shown = s.adjustment_shown();
+    assert_eq!(shown.balance_tone, 1);
+    assert_eq!(shown.balance, vec![0.5, 0.5, 0.5, 0.25, 0.25, 0.75, 0.5, 0.5, 0.5]);
+    s.adjustment_end(false);
+
+    s.adjustment_start(Adjustment::Curves);
+    s.adjustment_pencil(true);
+    let shown = s.adjustment_shown();
+    assert_eq!(shown.curve_channel, 0);
+    assert_eq!(shown.curves.first(), Some(&vec![0.0, 0.0, 0.28, 0.45, 0.75, 0.9, 1.0, 1.0]));
+    assert!(shown.curves.iter().skip(1).all(|c| c == &vec![0.0, 0.0, 1.0, 1.0]), "{:?}", shown.curves);
+    s.adjustment_end(false);
+}
+
+/// Preview held shows the layer as it was, let go the adjustment again; Apply or Done while it is
+/// held keeps the adjustment, not the layer as it was (they kept the unadjusted layer).
+#[test]
+fn applying_while_preview_is_held_keeps_the_adjustment() {
+    use crate::Adjustment;
+    let Some(s) = session(64, 64) else { return };
+    s.set_color(1.0, 0.0, 0.0);
+    s.set_brush_size(1.0);
+    s.stroke_begin(PointerKind::Finger, vec![sample(5.0, 32.0, 0.0)]);
+    s.stroke_add((1..12).map(|i| sample(5.0 + i as f32 * 5.0, 32.0, i as f64 * 8.0)).collect());
+    s.stroke_end(vec![]);
+    let red = pixel(&s, 32, 32);
+    assert!(s.adjustment_start(Adjustment::Hsb));
+    s.adjustment_hsb(0.8, 0.5, 0.5);
+    let adjusted = pixel(&s, 32, 32);
+    assert_ne!(adjusted, red);
+    // held (twice, as a hold reports each move), let go
+    s.adjustment_preview(true);
+    s.adjustment_preview(true);
+    assert!(s.adjustment_shown().preview);
+    assert_eq!(pixel(&s, 32, 32), red);
+    s.adjustment_preview(false);
+    assert!(!s.adjustment_shown().preview);
+    assert_eq!(pixel(&s, 32, 32), adjusted);
+    // Apply while held: kept, and the adjustment open again on it
+    s.adjustment_preview(true);
+    s.adjustment_apply();
+    assert_eq!(s.adjustment_shown().adjustment, Some(Adjustment::Hsb));
+    assert!(!s.adjustment_shown().preview);
+    assert_eq!(pixel(&s, 32, 32), adjusted);
+    // Done while held: kept
+    s.adjustment_hsb(0.6, 0.5, 0.5);
+    let again = pixel(&s, 32, 32);
+    assert_ne!(again, adjusted);
+    s.adjustment_preview(true);
+    assert_eq!(pixel(&s, 32, 32), adjusted);
+    assert!(s.adjustment_end(true));
+    assert_eq!(pixel(&s, 32, 32), again);
+    assert!(s.undo().is_some());
+    assert_eq!(pixel(&s, 32, 32), adjusted);
+}
+
+/// A dual brush comes apart again after a Combine: made of copies of two brushes the app comes
+/// with, in a set that ships and in the set of ours from before, after the studio opened on it (its
+/// second shown) closed keeping it, and once its library is written to a file and read back; both
+/// copies are in the set again, neither of them dual.
+#[test]
+fn a_combined_brush_comes_apart_after_the_studio_and_a_reload_in_any_set() {
+    let s = CanvasSession::new(32, 32);
+    let path = std::env::temp_dir().join(format!("procraft-uncombine-{}.json", std::process::id()));
+    let p = path.to_string_lossy().into_owned();
+    let names = |x: &CanvasSession, set: u32| -> Vec<String> {
+        x.brush_library()[set as usize].brushes.iter().map(|b| b.name.clone()).collect()
+    };
+    for set in [0, s.brush_library().len() as u32 - 1] {
+        let count = names(&s, set).len() as u32;
+        let plain: Vec<u32> = (0..count).filter(|&i| !s.brush_is_dual(set, i)).take(2).collect();
+        // (ones the app comes with don't combine: their copies, each just above it, do)
+        let a = plain[0];
+        assert_eq!(s.duplicate_brush(set, a), Some(a));
+        let b = plain[1] + 1;
+        assert_eq!(s.duplicate_brush(set, b), Some(b));
+        let pair = [names(&s, set)[a as usize].clone(), names(&s, set)[b as usize].clone()];
+        assert!(s.select_brush(set, a));
+        assert_eq!(s.combine_refusal(set, a, b), None);
+        assert!(s.combine_brushes(set, a, b));
+        let dual = s.current_brush().index;
+        assert!(s.brush_is_dual(set, dual), "set {set}: the tool on the dual brush");
+        s.studio_begin();
+        s.studio_show_second(true);
+        s.studio_end(true);
+        assert!(s.save_brush_library_file(p.clone()));
+        let t = CanvasSession::new(32, 32);
+        assert!(t.load_brush_library_file(p.clone()));
+        for (x, what) in [(&s, "as it is"), (&t, "read back")] {
+            assert!(x.brush_is_dual(set, dual), "set {set} {what}");
+            assert!(x.uncombine_brush(set, dual), "set {set} {what}: uncombined");
+            assert!(!x.brush_is_dual(set, dual), "set {set} {what}");
+            let now = names(x, set);
+            assert_eq!(now[dual as usize + 1], pair[1], "set {set} {what}: the second just below");
+            assert!(pair.iter().all(|n| now.contains(n)), "set {set} {what}: {now:?}");
+            assert!(!x.brush_is_dual(set, dual + 1), "set {set} {what}");
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// While a touch drags it a motion blur is drawn at a part of the canvas's size by its amount (a
+/// third at its whole amount), a perspective blur likewise (a quarter at its whole amount), any
+/// other filter whole.
+#[test]
+fn a_dragged_blur_is_drawn_at_a_part_of_the_canvas_by_its_amount() {
+    use crate::adjust::{PerspectiveKind, dragged_divisor, perspective};
+    use procraft_gpu::Filter;
+    let motion = |amount: f32| dragged_divisor(&Filter::Motion { along: [amount * 256.0 * 0.6, amount * 256.0 * 0.8] });
+    assert_eq!([motion(0.0), motion(0.1), motion(0.4), motion(0.5), motion(0.8), motion(1.0)], [1, 1, 1, 2, 2, 3]);
+    for kind in [PerspectiveKind::Positional, PerspectiveKind::Directional] {
+        let zoom = |amount: f32| dragged_divisor(&perspective([10.0, 10.0], kind, amount, 0.3));
+        assert_eq!([zoom(0.0), zoom(0.1), zoom(0.3), zoom(0.5), zoom(0.8), zoom(1.0)], [1, 1, 1, 2, 3, 4], "{kind:?}");
+    }
+    assert_eq!(dragged_divisor(&Filter::Blur { sigma: 50.0 }), 1);
+    assert_eq!(dragged_divisor(&Filter::Motion { along: [f32::NAN, 0.0] }), 1);
+}
+
+/// A motion blur dragged by a touch is drawn smaller (its taps fewer) as it follows the drag, and
+/// whole once the touch lifts; kept while the touch still holds it, it is kept whole. A
+/// perspective blur likewise.
+#[test]
+fn a_dragged_motion_blur_is_drawn_smaller_and_whole_once_let_go() {
+    use crate::Adjustment;
+    use crate::adjust::PerspectiveKind;
+    let Some(s) = session(512, 512) else { return };
+    s.shared.lock().display_scale = 1.0;
+    // fine lines across the drag's way, which drawn smaller lose their detail
+    s.set_brush_size(0.05);
+    s.set_color(0.0, 0.0, 0.0);
+    for k in 0..24 {
+        let x = 40.0 + k as f32 * 18.0;
+        s.stroke_begin(PointerKind::Finger, vec![sample(x, 60.0, 0.0)]);
+        s.stroke_add(vec![sample(x + 6.0, 450.0, 60.0)]);
+        s.stroke_end(vec![]);
+    }
+    let layer = |s: &CanvasSession| {
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        let current = st.doc.current();
+        let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        canvas.render(gpu, &mut st.doc, None);
+        assert_eq!(gpu.errors(), 0, "GPU validation errors");
+        canvas.read_layer(gpu, current).unwrap()
+    };
+    let ink = |pixels: &[u8]| pixels.as_chunks::<4>().0.iter().map(|p| u64::from(p[3])).sum::<u64>() as f64;
+    let before = layer(&s);
+    // the blur set whole, as without a touch (450 points of a 500-point drag: 90%)
+    assert!(s.adjustment_start(Adjustment::MotionBlur));
+    s.adjustment_motion(450.0, 0.0);
+    let whole = layer(&s);
+    assert_ne!(whole, before);
+    assert!(s.adjustment_end(false));
+    assert_eq!(layer(&s), before);
+    // dragged as far by a touch: drawn at a third of the size as it moves
+    let drag = || {
+        s.touch_down(1, PointerKind::Finger, vec![sample(30.0, 256.0, 0.0)]);
+        for i in 1..=10 {
+            s.touch_move(1, vec![sample(30.0 + 45.0 * i as f32, 256.0, f64::from(i) * 16.0)]);
+        }
+    };
+    assert!(s.adjustment_start(Adjustment::MotionBlur));
+    drag();
+    {
+        let st = s.shared.lock();
+        assert!(st.filter_smaller);
+        assert_eq!(st.last_filter.map(|f| crate::adjust::dragged_divisor(&f)), Some(3));
+    }
+    let dragged = layer(&s);
+    assert_ne!(dragged, whole, "drawn smaller as it is dragged");
+    // the same blur all the same: as much ink, spread alike
+    let (a, b) = (ink(&dragged), ink(&whole));
+    assert!((a / b - 1.0).abs() < 0.03, "drawn smaller {a}, whole {b}");
+    // let go: whole
+    s.touch_up(1, vec![sample(480.0, 256.0, 200.0)]);
+    assert!(!s.shared.lock().filter_smaller);
+    assert_eq!(layer(&s), whole, "drawn whole once let go");
+    assert!(s.adjustment_end(true));
+    assert_eq!(layer(&s), whole, "kept whole");
+    assert!(s.undo().is_some());
+    assert_eq!(layer(&s), before);
+    // kept while the touch still holds it: whole
+    assert!(s.adjustment_start(Adjustment::MotionBlur));
+    drag();
+    assert!(s.adjustment_end(true));
+    s.touch_cancel();
+    assert_eq!(layer(&s), whole, "kept whole as the touch held it");
+    assert!(s.undo().is_some());
+    // a second finger turning the drag into a pinch: whole
+    assert!(s.adjustment_start(Adjustment::MotionBlur));
+    drag();
+    s.touch_down(2, PointerKind::Finger, vec![sample(300.0, 300.0, 180.0)]);
+    assert!(!s.shared.lock().filter_smaller);
+    assert_eq!(layer(&s), whole, "drawn whole as another finger lands");
+    s.touch_cancel();
+    assert!(s.adjustment_end(false));
+    // a perspective blur dragged: a quarter of the size at its whole amount, whole once let go
+    assert!(s.adjustment_start(Adjustment::PerspectiveBlur));
+    s.adjust_perspective(PerspectiveKind::Positional, 1.0, None, 0.0);
+    let whole = layer(&s);
+    s.shared.lock().adjust_dragged = true;
+    s.adjust_perspective(PerspectiveKind::Positional, 1.0, None, 0.0);
+    assert!(s.shared.lock().filter_smaller);
+    let dragged = layer(&s);
+    assert_ne!(dragged, whole);
+    let (a, b) = (ink(&dragged), ink(&whole));
+    assert!((a / b - 1.0).abs() < 0.03, "drawn smaller {a}, whole {b}");
+    s.adjust_drag_ended();
+    assert_eq!(layer(&s), whole);
+    assert!(s.adjustment_end(false));
+}
+
+/// What a frame of a motion or perspective blur's drag costs on a 4096 canvas: drawn whole (as
+/// it was drawn while dragged before, and still is once let go) and drawn smaller (as a touch
+/// drags it now), at 60% and all of its amount. Each frame: the blur set, the layer drawn
+/// through it and the canvas drawn to a 1600 window, the GPU's work waited for.
+#[test]
+#[ignore = "measures; run alone with --ignored --nocapture"]
+fn a_dragged_blur_costs() {
+    use crate::Adjustment;
+    use crate::adjust::PerspectiveKind;
+    use std::time::{Duration, Instant};
+    const SIDE: u32 = 4096;
+    let Some(s) = session(SIDE, 1600) else { return };
+    s.shared.lock().display_scale = 1.0;
+    s.set_brush_size(1.0);
+    for k in 0..10 {
+        let y = 150.0 + k as f32 * 140.0;
+        s.set_color(k as f32 / 10.0, 0.6, 0.7);
+        s.stroke_begin(PointerKind::Finger, vec![sample(100.0, y, 0.0)]);
+        s.stroke_add(
+            (1..40)
+                .map(|i| sample(100.0 + i as f32 * 35.0, y + (i as f32 * 0.4).sin() * 60.0, f64::from(i) * 8.0))
+                .collect(),
+        );
+        s.stroke_end(vec![]);
+    }
+    let gpu = s.shared.lock().gpu.clone().unwrap();
+    let view = window_view(&s, 1600);
+    let draw = || {
+        s.draw(
+            &view,
+            procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
+            (1600, 1600),
+            procraft_engine::profile::Profile::Srgb,
+            Instant::now(),
+        );
+        let (done, drawn) = std::sync::mpsc::channel();
+        gpu.queue.on_submitted_work_done(move || {
+            let _ = done.send(());
+        });
+        while drawn.try_recv().is_err() {
+            let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::Poll);
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    };
+    for _ in 0..3 {
+        draw();
+    }
+    for adjustment in [Adjustment::MotionBlur, Adjustment::PerspectiveBlur] {
+        for amount in [0.6_f32, 1.0] {
+            let mut medians = Vec::new();
+            for dragged in [false, true] {
+                assert!(s.adjustment_start(adjustment));
+                let mut times = Vec::new();
+                for k in 0..14 {
+                    // a little different each frame, as a drag is
+                    let a = amount - 0.002 * (k % 2) as f32;
+                    let started = Instant::now();
+                    s.shared.lock().adjust_dragged = dragged;
+                    match adjustment {
+                        Adjustment::MotionBlur => s.adjustment_motion(a * crate::adjust::MOTION_DRAG_PT, 0.0),
+                        _ => s.adjust_perspective(PerspectiveKind::Positional, a, None, 0.0),
+                    }
+                    draw();
+                    if k >= 4 {
+                        times.push(started.elapsed());
+                    }
+                }
+                assert!(s.adjustment_end(false));
+                times.sort();
+                medians.push(times[times.len() / 2]);
+            }
+            println!(
+                "{adjustment:?} at {:.0}% on a {SIDE} canvas: whole {:.1} ms a frame, dragged {:.1} ms ({:.1}x)",
+                amount * 100.0,
+                medians[0].as_secs_f64() * 1e3,
+                medians[1].as_secs_f64() * 1e3,
+                medians[0].as_secs_f64() / medians[1].as_secs_f64().max(1e-9),
+            );
+        }
+    }
+    assert_eq!(gpu.errors(), 0);
+}
+
+/// Each layer saved keeps a small thumbnail beside it, and the artwork opened again shows them in
+/// the Layers panel before its canvas is made (an artwork of big layers takes a while to make its
+/// canvas of), the canvas's own once it is; a layer deleted takes its thumbnail with it at the
+/// next save.
+#[test]
+fn layer_thumbnails_are_kept_with_the_artwork_and_shown_before_its_canvas() {
+    let Some(s) = session(300, 300) else { return };
+    s.set_brush_size(0.5);
+    let current = |s: &CanvasSession| s.layers().iter().find(|l| l.current).unwrap().id;
+    s.set_color(0.9, 0.2, 0.1);
+    s.stroke_begin(PointerKind::Finger, vec![sample(40.0, 60.0, 0.0)]);
+    s.stroke_add((1..20).map(|i| sample(40.0 + i as f32 * 12.0, 60.0 + i as f32 * 9.0, f64::from(i) * 8.0)).collect());
+    s.stroke_end(vec![]);
+    let first = current(&s);
+    s.add_layer();
+    s.set_color(0.1, 0.3, 0.9);
+    s.stroke_begin(PointerKind::Finger, vec![sample(250.0, 40.0, 0.0)]);
+    s.stroke_add(
+        (1..20).map(|i| sample(250.0 - i as f32 * 10.0, 40.0 + i as f32 * 12.0, f64::from(i) * 8.0)).collect(),
+    );
+    s.stroke_end(vec![]);
+    let second = current(&s);
+    let dir = std::env::temp_dir().join(format!("procraft-layer-thumbnails-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.to_string_lossy().into_owned();
+    s.save(path.clone()).unwrap();
+    let kept_file = |id: u64| dir.join("layers").join(format!("{id}.thumb.png"));
+    assert!(kept_file(first).exists() && kept_file(second).exists());
+    // as the canvas makes them
+    let made = [first, second].map(|id| s.layer_thumbnail(id, 64).unwrap());
+    // opened again: before its canvas is made, the kept ones, alike
+    let opened = CanvasSession::open(path.clone()).unwrap();
+    let versions = opened.layer_versions();
+    assert_eq!(versions.iter().map(|v| v.id).collect::<Vec<_>>(), [first, second]);
+    for (id, made) in [first, second].iter().zip(&made) {
+        let kept = opened.layer_thumbnail(*id, 64).expect("the thumbnail kept with it");
+        // cut to what is painted, as the canvas's are (the canvas's from a read with a margin: a
+        // pixel or two either way)
+        assert!(
+            kept.width.abs_diff(made.width) <= 3 && kept.height.abs_diff(made.height) <= 3,
+            "kept {}×{}, made {}×{}",
+            kept.width,
+            kept.height,
+            made.width,
+            made.height
+        );
+        // the same colours as much
+        let mean = |t: &crate::layers::ThumbnailImage, c: usize| {
+            t.rgba.as_chunks::<4>().0.iter().map(|p| f64::from(p[c])).sum::<f64>() / f64::from(t.width * t.height)
+        };
+        for c in 0..4 {
+            let (a, b) = (mean(&kept, c), mean(made, c));
+            assert!((a - b).abs() <= 8.0 + b * 0.1, "channel {c}: kept {a:.1}, made {b:.1}");
+        }
+        assert!(mean(&kept, 3) > 1.0, "a blank thumbnail");
+    }
+    // its canvas made: the canvas's own, read again at their new versions
+    let gpu = s.shared.lock().gpu.clone().unwrap();
+    opened.use_gpu(gpu);
+    let now = opened.layer_versions();
+    assert_eq!(now.len(), 2);
+    assert!(now.iter().all(|v| v.version != 0), "{now:?}");
+    assert!(opened.layer_thumbnail(first, 64).is_some());
+    // a layer deleted: its thumbnail goes at the next save, the other's stays
+    assert!(opened.delete_layer(second));
+    opened.save(path).unwrap();
+    assert!(!kept_file(second).exists());
+    assert!(kept_file(first).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Undo past the history's start names no step (Discord, 12-04): the step undone last was named
+/// again at each further undo, and the app's notice showed it every time. Redo past its end alike.
+#[test]
+fn an_undo_with_nothing_left_to_undo_names_no_step() {
+    let Some(s) = session(200, 200) else { return };
+    s.set_brush_size(0.1);
+    stroke_across(&s, 100.0, 20.0, 180.0);
+    let undone = s.undo();
+    assert!(undone.is_some(), "the stroke's undo is named");
+    assert!(!s.info().can_undo);
+    for k in 0..3 {
+        assert_eq!(s.undo(), None, "undo {k} with nothing left");
+    }
+    assert!(s.info().can_redo, "the stroke can still be redone");
+    assert_eq!(s.redo(), undone, "the stroke's redo is named as its undo was");
+    for k in 0..3 {
+        assert_eq!(s.redo(), None, "redo {k} with nothing left");
+    }
+    // the history as it was: the stroke undone once more, by name
+    assert_eq!(s.undo(), undone);
+}
+
+/// A tap on the modify button set to drawing assist turns the current layer's over and back, a
+/// step each, and says which (the apps' taps knew no such page, so it did nothing).
+#[test]
+fn tapping_the_modify_button_set_to_assist_turns_the_layers_drawing_assist_over() {
+    let Some(s) = session(100, 100) else { return };
+    let current = |s: &CanvasSession| s.layers().into_iter().find(|l| l.current).map(|l| l.assisted);
+    assert_eq!(current(&s), Some(false));
+    assert_eq!(s.toggle_layer_assist(), "Drawing Assist on");
+    assert_eq!(current(&s), Some(true));
+    assert!(s.guide().assisted);
+    assert_eq!(s.toggle_layer_assist(), "Drawing Assist off");
+    assert_eq!(current(&s), Some(false));
+    // each its own step, named as measured
+    assert_eq!(s.undo().as_deref(), Some("Drawing Assist off"));
+    assert_eq!(current(&s), Some(true));
+    assert_eq!(s.undo().as_deref(), Some("Drawing Assist on"));
+    assert_eq!(current(&s), Some(false));
 }

@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraft.canvas
 
+import io.github.artcraftandroid.procraft.message
+import io.github.artcraftandroid.procraft.tr
 import io.github.artcraftandroid.procraft.AppLog
 import io.github.artcraftandroid.procraft.ui.CanvasSpace
 import android.app.Application
@@ -26,6 +28,7 @@ import io.github.artcraftandroid.procraft.ui.GradientPreset
 import io.github.artcraftandroid.procraft.core.BrushInfo
 import io.github.artcraftandroid.procraft.core.BrushSetInfo
 import io.github.artcraftandroid.procraft.core.RecentBrush
+import io.github.artcraftandroid.procraft.core.outlineEdges
 import io.github.artcraftandroid.procraft.core.CanvasSession
 import io.github.artcraftandroid.procraft.core.ColourModel
 import io.github.artcraftandroid.procraft.core.ColourPlace
@@ -52,6 +55,7 @@ import io.github.artcraftandroid.procraft.core.GesturePurpose
 import io.github.artcraftandroid.procraft.core.QuickAction
 import io.github.artcraftandroid.procraft.core.QuickShapeInfo
 import io.github.artcraftandroid.procraft.core.QuickShapeKind
+import io.github.artcraftandroid.procraft.core.quickshapeSnappedNotice
 import io.github.artcraftandroid.procraft.core.Trigger
 import io.github.artcraftandroid.procraft.core.GuideSettings
 import io.github.artcraftandroid.procraft.core.Interpolation
@@ -93,6 +97,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
@@ -112,6 +117,38 @@ internal fun placeAfterSetMove(set: Int, from: Int, to: Int): Int = when (set) {
     in (from + 1)..to -> set - 1
     in to until from -> set + 1
     else -> set
+}
+
+/**
+ * The sample strokes held by place ("set-index", [order]: the oldest kept first) as brushes dropped
+ * in the library moved them, by the core's [changes] (from a place to a place; a copy from its
+ * original's place to its own): which stroke goes to which place, in the order they were kept (each
+ * copy just after its original). A stroke no change names isn't held; nothing is drawn again.
+ */
+/**
+ * Back in the gallery from an artwork: [list] lists it at once, the artwork just [saved] showing as saved (one new in a
+ * cell of its own), while [tidy] lets the artwork's canvas go and makes what it recorded a video. The list waited on
+ * those: most of a second after the gallery showed, and more after a long time-lapse.
+ */
+internal suspend fun backInGallery(saved: Boolean, list: suspend () -> Unit, tidy: suspend () -> Unit) = kotlinx.coroutines.coroutineScope {
+    if (saved) launch { list() }
+    tidy()
+}
+
+/**
+ * Of the library's sample strokes [kept] (by row, each with the look it was drawn for), those to let go as another artwork
+ * opens: those whose row's brush shows otherwise now ([now]: none for one a plugin's engine draws, or a place gone). The
+ * rest show at once in its library, none asked of the core again.
+ */
+internal fun previewsLookingOtherwise(kept: Map<String, ULong?>, now: Map<String, ULong?>): Set<String> =
+    kept.filter { (key, look) -> look == null || now[key] != look }.keys
+
+/** How many of the library's sample strokes are asked of the core at once: those a set's first screen of rows shows fill in together. */
+internal const val PREVIEWS_AT_ONCE = 3
+
+internal fun previewsAfterDrop(order: List<String>, changes: List<Pair<String, String>>): List<Pair<String, String>> {
+    val rank = order.withIndex().associate { it.value to it.index }
+    return changes.filter { it.first in rank }.sortedBy { rank.getValue(it.first) }
 }
 
 /**
@@ -144,11 +181,11 @@ enum class ColorMode { DISC, CLASSIC, HARMONY, VALUE, PALETTES }
 
 /** Companion colours in the harmony mode, as hue turns (degrees) from the chosen colour. */
 enum class HarmonyKind(val label: String, val turns: List<Float>) {
-    COMPLEMENTARY("Complementary", listOf(180f)),
-    SPLIT_COMPLEMENTARY("Split Complementary", listOf(150f, 210f)),
-    ANALOGOUS("Analogous", listOf(30f, -30f)),
-    TRIADIC("Triadic", listOf(120f, 240f)),
-    TETRADIC("Tetradic", listOf(90f, 180f, 270f)),
+    COMPLEMENTARY(tr("Complementary"), listOf(180f)),
+    SPLIT_COMPLEMENTARY(tr("Split Complementary"), listOf(150f, 210f)),
+    ANALOGOUS(tr("Analogous"), listOf(30f, -30f)),
+    TRIADIC(tr("Triadic"), listOf(120f, 240f)),
+    TETRADIC(tr("Tetradic"), listOf(90f, 180f, 270f)),
 }
 
 /** The gallery of artworks, or one artwork open on the canvas. */
@@ -158,30 +195,22 @@ enum class Screen { GALLERY, CANVAS }
 enum class TransformPopup { NONE, SNAPPING, INTERPOLATION }
 
 /** The selection tool's ways of making a selection. */
-enum class SelectionKind(val label: String) { AUTOMATIC("Automatic"), FREEHAND("Freehand"), RECTANGLE("Rectangle"), ELLIPSE("Ellipse") }
+enum class SelectionKind(val label: String) { AUTOMATIC(tr("Automatic")), FREEHAND(tr("Freehand")), RECTANGLE(tr("Rectangle")), ELLIPSE(tr("Ellipse")) }
 
 /** A popover over the selection toolbar. */
 enum class SelectionPopup { NONE, FEATHER, SAVED }
+
+private fun brushShareStem(name: String): String =
+    name.replace(Regex("[^\\p{L}\\p{M}\\p{N} _-]"), "_").trim()
 
 /**
  * A brush ([single]) or a brush set called [name] as a file it is shared in: its letters and
  * digits, in any script, its spaces, `_` and `-` (anything else a file name may not hold made `_`).
  */
 internal fun brushFileName(name: String, single: Boolean): String {
-    val kept = name.map { if (it.isLetterOrDigit() || it in " _-") it else '_' }.joinToString("").trim()
-    val base = kept.ifEmpty { if (single) "Brush" else "Brush Set" }
+    val kept = brushShareStem(name)
+    val base = kept.ifEmpty { if (single) tr("Brush") else tr("Brush Set") }
     return base + if (single) ".${CanvasViewModel.BRUSH_EXTENSION}" else ".${CanvasViewModel.BRUSH_SET_EXTENSION}"
-}
-
-/**
- * The file another app's brushes from a file called [name] wait in for a canvas to open: [stamp]
- * (to keep them in order), `-`, then the name's letters and digits in any script, its spaces, `_`,
- * `-` and `.` (anything else made `_`). Read again by that name, its ending still says what the
- * file is, to the brush engines plugins bring (a Krita bundle or preset) as when it came.
- */
-internal fun pendingBrushFileName(stamp: Long, name: String): String {
-    val kept = name.map { if (it.isLetterOrDigit() || it in " _-.") it else '_' }.joinToString("").trim()
-    return "$stamp-${kept.ifEmpty { "Imported" }}"
 }
 
 /** A clip of a picture: one of the kinds of thing it says it holds is an image. */
@@ -296,13 +325,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * The second colour (0xRRGGBB), beside the current one in the colour panel: swapped with it,
-     * and mixed in by brushes whose colour dynamics say so.
+     * and mixed in by brushes whose colour dynamics say so. Kept for the next start with the others.
      */
     var secondaryRgb: Int
         get() = secondaryState
         private set(v) {
             secondaryState = v
             pushSecondary()
+            keptColours.keepSecond(keptOfSecond(v))
         }
 
     private fun pushSecondary() {
@@ -335,10 +365,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     private var otherColour = floatArrayOf(0f, 0f, 0f)
 
     /**
-     * The brush colour and the masks', kept by the shared core in their file as each changes, so the
-     * next start finds them however this run ends (a force-stop or a kill runs no onStop).
+     * The brush colour, the masks' and the second colour, kept by the shared core in their file as
+     * each changes, so the next start finds them however this run ends (a force-stop or a kill runs
+     * no onStop). One store with the phone interface's: a switch between them keeps the colours.
      */
-    private val keptColours = io.github.artcraftandroid.procraft.core.KeptColours.open(File(app.filesDir, "colour").path)
+    private val keptColours = io.github.artcraftandroid.procraft.core.KeptColours.shared(File(app.filesDir, "colour").path)
 
     init {
         // the colours earlier versions kept in the preferences (as the app went into the background), once
@@ -353,6 +384,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         saturation = s
         brightness = v
         otherColour = keptColours.mask().toFloatArray()
+        secondaryState = secondRgbOf(keptColours.second())
     }
 
     /** Keeps the brush colour and the masks' for the next start (the core writes them soon, off this thread). */
@@ -432,6 +464,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var cursorShape by mutableStateOf<List<List<Float>>>(emptyList())
         private set
 
+    /** Per point of [cursorShape], which way (and how far per unit) its light edge lies outside it. */
+    var cursorEdges by mutableStateOf<List<List<Float>>>(emptyList())
+        private set
+
     /**
      * How far the cursor's shape is turned on the screen past its own rotation (radians, clockwise),
      * as the stamps it stands for are (the core's): painting, as the newest stamp; hovering, as one
@@ -455,8 +491,29 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var cursorFillLook by mutableStateOf(io.github.artcraftandroid.procraft.core.HoverFill(1f, 1f))
         private set
 
-    /** The stamp [cursorFill] was made from, and its side, to make it again only when it changes. */
-    private var cursorFillMade: Pair<Int, ByteArray>? = null
+    /**
+     * How strongly the cursor's outline and its fill show (0..1): painting, the outline whole;
+     * hovering, each fading in once the pen has hovered a moment (the core's), none as it comes
+     * back from a stroke, so nothing stands over the picture between strokes.
+     */
+    var cursorShown by mutableFloatStateOf(1f)
+        private set
+    var cursorFillShown by mutableFloatStateOf(0f)
+        private set
+
+    /** What names the brush's shape loops and its stamp the cursor has (the core's), to be sent again only when they change. */
+    private var cursorShapeKey = 0UL
+    private var cursorStampKey = 0UL
+
+    /** The brush's stamp as last sent, whether or not it fills the cursor now. */
+    private var cursorStamp: androidx.compose.ui.graphics.ImageBitmap? = null
+
+    /** When the hover began (uptime ms). */
+    private var hoverBegan = 0L
+
+    /** The last hover, to show the cursor fading in while the pen holds still (no moves come). */
+    private var lastHover: Triple<Offset, io.github.artcraftandroid.procraft.core.CursorPen?, Float?>? = null
+    private var hoverFading: kotlinx.coroutines.Job? = null
 
     /** When the brush cursor shows: while the pen hovers, while painting, or both. */
     enum class CursorShows { HOVERING, PAINTING, BOTH }
@@ -539,52 +596,105 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * zoom, as long as it shows when [hovering] (or painting); a hovering pen held as [pen] says
      * (none: a mouse, or a pen that doesn't tell).
      */
-    fun showCursor(p: Offset?, hovering: Boolean = false, pen: io.github.artcraftandroid.procraft.core.CursorPen? = null) {
+    fun showCursor(
+        p: Offset?,
+        hovering: Boolean = false,
+        pen: io.github.artcraftandroid.procraft.core.CursorPen? = null,
+        height: Float? = null,
+    ) {
         val wanted = if (hovering) cursorShows != CursorShows.PAINTING else cursorShows != CursorShows.HOVERING
+        if (!hovering || p == null) stopHoverFading()
         if (!brushCursorOn || p == null || !wanted) {
-            // (hovering again, it goes on from where it comes back)
-            if (p == null) session?.cursorHoverGone()
+            // (hovering again, it goes on from where it comes back, fading in afresh)
+            if (p == null || cursorHovering) session?.cursorHoverGone()
             cursorAt = null
+            cursorHovering = false
             return
         }
         // where a stroke's sample there lands, as a plugin may move it: the cursor stands where the stroke goes
         val at = session?.cursorPoint(p.x, p.y)?.takeIf { it.size == 2 }?.let { Offset(it[0], it[1]) } ?: p
-        // sized as it shows, and while hovering again now and then: the size may have changed
-        // meanwhile (painting, it takes its newest stamp's below)
+        // sized and styled as the brush is, read again now and then while it shows (the size may
+        // have changed meanwhile), without waiting on the canvas: a frame holding it leaves the look
+        // as it was, read again at the next move (painting, it is as big as its newest stamp, below)
         val now = android.os.SystemClock.uptimeMillis()
-        if (cursorAt == null || (hovering && now - cursorReadAt >= CURSOR_REREAD_MS)) session?.let { s ->
-            cursorRadius = s.info().let { it.brushDiameter * it.zoom / 2f }
-            cursorOutline = s.currentBrushSetting("cursor_outline").roundToInt()
-            // a shape or a fill that can't be read leaves the round tip's circle, in lines: the
-            // cursor still shows
-            cursorShape = runCatching { s.brushOutline() }.getOrDefault(emptyList())
-            val look = if (hovering) runCatching { s.hoverFill() }.getOrNull() else null
-            cursorFill = look?.let { runCatching { fillStamp(s) }.getOrNull() }
-            look?.let { cursorFillLook = it }
-            cursorReadAt = now
-        }
-        // turned as its stamps are: the newest one painting, one laid where it hovers else; and
-        // painting, as big as the newest stamp is laid (read without waiting on the canvas)
+        if (cursorAt == null || now - cursorReadAt >= CURSOR_REREAD_MS) session?.let { s -> readCursorLook(s, now) }
         session?.let { s ->
-            cursorTurn = if (hovering) s.cursorHovers(at.x, at.y, pen) else s.cursorTurn()
-            if (!hovering) s.cursorRadius()?.let { cursorRadius = it }
+            if (hovering) {
+                // turned as a stamp laid where it hovers; fading in as the hover goes on
+                val shown = s.cursorHoverAt(at.x, at.y, pen, now / 1000.0, height)
+                cursorTurn = shown.turn
+                cursorShown = shown.outline
+                cursorFillShown = shown.fill
+                // the size is the brush's while it hovers, its newest stamp's while it paints
+                cursorRadius = cursorBrushRadius
+                lastHover = Triple(p, pen, height)
+                if (!cursorHovering) hoverBegan = now
+                // (still fading in: shown again as it goes, though the pen holds still)
+                if ((shown.outline < 1f || shown.fill < 1f) && now - hoverBegan < CURSOR_FADE_MS) fadeOnWhileStill()
+            } else {
+                // a stroke ends the hover: the next one fades in afresh
+                if (cursorHovering) s.cursorHoverGone()
+                cursorTurn = s.cursorTurn()
+                cursorShown = 1f
+                cursorFillShown = 0f
+                cursorRadius = s.cursorRadius() ?: cursorBrushRadius
+            }
         }
         cursorHovering = hovering
         cursorAt = at
     }
 
+    /** The brush's own radius on the screen (window pixels), as the look last read said. */
+    private var cursorBrushRadius = 0f
+
     /**
-     * The brush's stamp at the cursor's size on the screen, white with its coverage as alpha; made
-     * again only when it changes. None for a stamp too faint to see there: the outline shows instead.
+     * Reads the brush cursor's look (the core's, read without waiting on the canvas): its size,
+     * outline, shape and hover fill, the shape and the stamp sent only when they change. A look
+     * that can't be read now keeps the one before.
      */
-    private fun fillStamp(s: CanvasSession): androidx.compose.ui.graphics.ImageBitmap? {
-        val n = (cursorRadius * 2f).roundToInt().coerceIn(2, CURSOR_FILL_MOST)
-        val alpha = s.brushStamp(n.toUInt())
-        if (alpha.size < n * n || alpha.none { (it.toInt() and 0xFF) >= CURSOR_FILL_FAINTEST }) return null
-        cursorFillMade?.let { (side, made) -> if (side == n && made.contentEquals(alpha)) return cursorFill }
-        cursorFillMade = n to alpha
-        val colors = IntArray(n * n) { i -> (alpha[i].toInt() and 0xFF shl 24) or 0xFFFFFF }
-        return android.graphics.Bitmap.createBitmap(colors, n, n, android.graphics.Bitmap.Config.ARGB_8888).asImageBitmap()
+    private fun readCursorLook(s: CanvasSession, now: Long) {
+        val look = runCatching { s.cursorLook(CURSOR_FILL_MOST.toUInt(), cursorShapeKey, cursorStampKey) }.getOrNull() ?: return
+        cursorReadAt = now
+        cursorBrushRadius = look.diameter / 2f
+        cursorOutline = look.outline
+        look.shape?.let {
+            cursorShape = it
+            cursorEdges = outlineEdges(it)
+            cursorShapeKey = look.shapeKey
+        }
+        look.stamp?.let {
+            cursorStamp = fillPicture(it, look.side.toInt())
+            cursorStampKey = look.stampKey
+        }
+        cursorFill = if (look.fill != null) cursorStamp else null
+        look.fill?.let { cursorFillLook = it }
+    }
+
+    /**
+     * A stamp [side] x [side] of coverage as a picture, white with its coverage as alpha; none for
+     * one too faint to see (the outline shows instead).
+     */
+    private fun fillPicture(alpha: ByteArray, side: Int): androidx.compose.ui.graphics.ImageBitmap? {
+        if (side < 1 || alpha.size < side * side || alpha.none { (it.toInt() and 0xFF) >= CURSOR_FILL_FAINTEST }) return null
+        val colors = IntArray(side * side) { i -> (alpha[i].toInt() and 0xFF shl 24) or 0xFFFFFF }
+        return android.graphics.Bitmap.createBitmap(colors, side, side, android.graphics.Bitmap.Config.ARGB_8888).asImageBitmap()
+    }
+
+    /** While the cursor fades in and the pen holds still (no moves come), it goes on fading in. */
+    private fun fadeOnWhileStill() {
+        if (hoverFading?.isActive == true) return
+        hoverFading = viewModelScope.launch {
+            kotlinx.coroutines.delay(CURSOR_FADE_STEP_MS)
+            hoverFading = null
+            val (p, pen, height) = lastHover ?: return@launch
+            if (cursorHovering && cursorAt != null) showCursor(p, hovering = true, pen = pen, height = height)
+        }
+    }
+
+    private fun stopHoverFading() {
+        hoverFading?.cancel()
+        hoverFading = null
+        lastHover = null
     }
 
     /** When the cursor's size was last read (uptime ms). */
@@ -618,10 +728,150 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         interfacePrefs.edit().putBoolean(LIGHT_INTERFACE, on).apply()
     }
 
-    /** The plugins, their values kept with the interface settings, and what their page draws; the folders picked for them reached through the system's document trees, files made for them in the cache first. */
-    val plugins = keptPlugins(app, interfacePrefs).also { it.useFolderAccess(SystemFolders(app), File(app.cacheDir, "folders").path) }
+    /** The plugins, their values kept with the interface settings, and what their page draws: the one store both interfaces use ([PluginStore]), so a switch to Pocket and back keeps them. */
+    val plugins = PluginStore.plugins(app).also {
+        // what app.interface answers plugins while this interface shows
+        runCatching { it.setInterface(io.github.artcraftandroid.procraft.core.PluginInterface.FULL) }
+    }
+
+    private val pluginReaches = HashMap<String, String?>()
+
+    /** The line a plugin's card shows for how much of it this interface has: only one made for the other interface alone says anything. */
+    fun pluginReachWords(info: io.github.artcraftandroid.procraft.core.PluginInfo): String? = pluginReaches.getOrPut("${info.id} ${info.version}") {
+        val full = io.github.artcraftandroid.procraft.core.PluginInterface.FULL
+        runCatching { reachWords(plugins.reach(info.id, full, emptyList(), emptyList(), emptyList()), full) }.getOrNull()
+    }
     var pluginList by mutableStateOf(plugins.plugins())
         private set
+
+    /** Version 2 plugins' asks for a file (files.pick): the system's file picker (MainActivity sets its opener), one at a time, every ask answered once. */
+    val pluginFiles = PluginFilePicks<android.net.Uri> { plugin, request, uri -> answerPluginFile(plugin, request, uri) }
+
+    init {
+        // version 2 plugins run on threads of their own: woken here to read what they changed
+        plugins.usePlatform(
+            AndroidPluginPlatform(
+                wakeUp = { viewModelScope.launch { afterPlugins() } },
+                askFolder = ::askPluginFolder,
+                askFile = ::askPluginFile,
+            ),
+        )
+    }
+
+    /** Opens the system's folder picker for a plugin's ask (MainActivity's), true if it opened; null while there is no activity. */
+    var openPluginFolderPicker: (() -> Boolean)? = null
+
+    /** The plugin and request the folder picker shows for, until it answers. */
+    private var pluginFolderAsk: Pair<String, ULong>? = null
+
+    /** A version 2 plugin asked for a folder (files.pick_folder), from its thread: the system's folder picker shown, one at a time (an ask while it shows is answered as cancelled); what is picked, or nothing, always comes back to the plugin. */
+    private fun askPluginFolder(plugin: String, request: ULong): Boolean {
+        viewModelScope.launch {
+            if (pluginFolderAsk != null) {
+                plugins.folderPicked(plugin, request, null, "")
+                return@launch
+            }
+            pluginFolderAsk = plugin to request
+            if (openPluginFolderPicker?.invoke() != true) pluginFolderPicked(null)
+        }
+        return true
+    }
+
+    /** The folder picked with the system's picker at [tree] for the plugin that asked (null: cancelled): its permission kept, then granted to the plugin, shown on its card and told it. */
+    fun pluginFolderPicked(tree: android.net.Uri?) {
+        val (plugin, request) = pluginFolderAsk ?: return
+        pluginFolderAsk = null
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                val app = getApplication<Application>()
+                val kept = tree != null && runCatching { app.contentResolver.takePersistableUriPermission(tree, SystemFolders.KEPT) }
+                    .onFailure { AppLog.e(TAG, "keeping a folder's permission for a plugin", it) }
+                    .isSuccess
+                if (kept && tree != null) {
+                    plugins.folderPicked(plugin, request, tree.toString(), SystemFolders.shownName(app, tree) ?: tr("Folder"))
+                } else {
+                    plugins.folderPicked(plugin, request, null, "")
+                }
+            }
+            pluginsChanged()
+        }
+    }
+
+    /** A version 2 plugin asked for a file (files.pick), from its thread: the system's file picker shown on the main thread ([pluginFiles]); what is picked, or nothing, always comes back to the plugin. */
+    private fun askPluginFile(plugin: String, request: ULong, accept: List<String>): Boolean {
+        viewModelScope.launch { pluginFiles.ask(plugin, request, accept) }
+        return true
+    }
+
+    /** The file picked at [uri] for plugin [plugin]'s request [request] (null: cancelled), read whole up to [PluginFilePicks.MOST_BYTES] and handed to the plugin (copied into its folder's picked/); a file that can't be read, or a larger one, comes back as none. */
+    private fun answerPluginFile(plugin: String, request: ULong, uri: android.net.Uri?) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val bytes = uri?.let { picked ->
+                runCatching { getApplication<Application>().contentResolver.openInputStream(picked)?.use { PluginFilePicks.readUpTo(it) } }
+                    .onFailure { AppLog.e(TAG, "reading a file picked for a plugin", it) }
+                    .getOrNull()
+            }
+            if (uri != null && bytes == null) AppLog.w(TAG, "a file picked for a plugin wasn't handed to it: unreadable or over ${PluginFilePicks.MOST_BYTES shr 20} MB")
+            val name = if (uri != null && bytes != null) PluginFilePicks.shownName(fileName(uri)) else ""
+            runCatching { plugins.filePicked(plugin, request, name, bytes) }.onFailure { AppLog.e(TAG, "handing a picked file to a plugin", it) }
+        }
+    }
+
+    /** Restricted mode (Prefs › Plugins): while it's on, plugins from outside the app don't run. */
+    var pluginsRestricted by mutableStateOf(plugins.restricted())
+        private set
+
+    /** Restricted mode being turned off, while its warning asks first. */
+    var askingRestrictedOff by mutableStateOf(false)
+        private set
+
+    /** Restricted mode turned [on] or off; off asks first ([askingRestrictedOff]) unless [sure]. */
+    fun changePluginsRestricted(on: Boolean, sure: Boolean = false) {
+        if (!on && !sure) {
+            askingRestrictedOff = true
+            return
+        }
+        askingRestrictedOff = false
+        plugins.setRestricted(on)
+        pluginsRestricted = plugins.restricted()
+        pluginsChanged()
+    }
+
+    fun cancelRestrictedOff() {
+        askingRestrictedOff = false
+    }
+
+    /** What to ask on this start, if the app last ended in the foreground with plugins running: whether to start with them off. */
+    var safeModeOffer by mutableStateOf(plugins.safeModeOffer())
+        private set
+
+    /** The answer to [safeModeOffer]: [turnOff] switches those plugins off (kept off), else they start as usual. */
+    fun answerSafeMode(turnOff: Boolean) {
+        val keys = plugins.answerSafeMode(turnOff)
+        if (keys.isNotEmpty()) interfacePrefs.edit().apply { keys.forEach { putBoolean(it, false) } }.apply()
+        safeModeOffer = null
+        pluginsChanged()
+    }
+
+    /** What version 2 plugins changed off this thread, read again: their panel, their cards, what they said, and the app's commands they ran, done as the QuickMenu and keyboard do them. */
+    private fun afterPlugins() {
+        pluginPanel = plugins.panel()
+        readDrawnPanel()
+        readWebPanel()
+        keepPluginControls(plugins.takeControlsSet())
+        session?.let { s ->
+            followPluginBrush(s)
+            s.takeFailure()?.let { showNotice(it) }
+        }
+        readPlugins()
+        for (command in plugins.takeCommands()) {
+            when (command) {
+                is io.github.artcraftandroid.procraft.core.AppCommand.Quick -> runQuickAction(command.action, Offset(command.x, command.y))
+                is io.github.artcraftandroid.procraft.core.AppCommand.Key -> if (screen == Screen.CANVAS) runKeyShortcut(command.shortcut)
+            }
+        }
+        refresh()
+    }
 
     /** Whether a plugin draws in-betweens (the frame options then offer In-between). */
     var tweensOn by mutableStateOf(false)
@@ -696,8 +946,24 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     private val failureWatch = WhileNeeded(viewModelScope, SAVE_FAILURE_POLL_MS, Dispatchers.IO) {
         val s = session ?: return@WhileNeeded false
         s.takeSaveFailure()?.let { told(Result.failure(Exception(it))) }
+        // opened again from its folder after the graphics stopped: its layers read again
+        val reopened = s.reopenedAfterLoss()
+        if (reopened != reopenedSeen) withContext(Dispatchers.Main) { if (session === s) reopenedAgain(reopened) }
         s.takeFailure()?.let { withContext(Dispatchers.Main) { showNotice(it, warning = true) } }
         session === s && s.editsSaved() != s.edits()
+    }
+
+    /** How many times the open artwork was opened again after the graphics stopped, as last read. */
+    private var reopenedSeen = 0uL
+
+    /** The open artwork was opened again from its folder after the graphics stopped ([count] times): its layers, thumbnails and undo state read again. */
+    private fun reopenedAgain(count: ULong) {
+        reopenedSeen = count
+        thumbnails.clear()
+        thumbnailVersions.clear()
+        refresh()
+        refreshView()
+        if (layersShown) refreshThumbnails()
     }
 
     /**
@@ -721,6 +987,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun appInFront(front: Boolean) {
         if (front == inFront) return
         inFront = front
+        // what safe mode reads on the next start: plugins running while the app is in front
+        plugins.setForeground(front)
         followStrokeSound()
         session?.setShown(front)
         pad?.setShown(front)
@@ -755,7 +1023,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 "activity",
                 "${if (front) "away" else "in front"} $seconds s: ${after.frames - before.frames} frames drawn, " +
                     "${after.wakeups - before.wakeups} render wakeups, ${after.retries - before.retries} retries, " +
-                    "${after.autosaveLooks - before.autosaveLooks} autosave looks",
+                    "${after.autosaveLooks - before.autosaveLooks} autosave looks, " +
+                    "${after.coalesced - before.coalesced} frames waited for the GPU",
             )
         }
         activityLogged = after?.let { now.first to it }
@@ -804,10 +1073,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     private var offeredPlugin: ByteArray? = null
 
     /** Whether [uri] is a plugin file, by its name. */
-    fun isPluginFile(uri: android.net.Uri) = fileName(uri)?.let { it.endsWith(".procraft-plugin", ignoreCase = true) || it.endsWith(".procraftplugin", ignoreCase = true) } == true
+    /** What a plugin file's name ends with: the format's every name, and ProCraft's old one. */
+    private val pluginEndings = PLUGIN_FILE_ENDINGS
+
+    fun isPluginFile(uri: android.net.Uri) = fileName(uri)?.let { name -> pluginEndings.any { name.endsWith(it, ignoreCase = true) } } == true
 
     /** Asks about the plugin file at [uri]: nothing in it runs, and nothing is kept until it is accepted. What can't be imported says why. */
-    fun offerPlugin(uri: android.net.Uri) {
+    fun offerPlugin(uri: android.net.Uri, from: String = "the Plugins page's Import (picker)") { // i18n: literal (where it came from, for the log)
         viewModelScope.launch {
             val most = io.github.artcraftandroid.procraft.core.pluginFileMostBytes().toLong() + 1
             val bytes = withContext(Dispatchers.IO) {
@@ -826,11 +1098,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 }.getOrNull()
             }
             if (bytes == null) {
-                message = "This file can't be read."
+                logRefused(from, uri, null, withContext(Dispatchers.IO) { fileName(uri) }, listOf("plugins"), "it can't be read")
+                message = tr("This file can't be read.")
                 return@launch
             }
             val offer = plugins.inspect(bytes)
             if (offer.refused != null) {
+                logRefused(from, uri, null, withContext(Dispatchers.IO) { fileName(uri) }, listOf("plugins"), offer.refused ?: "")
                 message = offer.refused
                 return@launch
             }
@@ -862,7 +1136,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun removePlugin(plugin: io.github.artcraftandroid.procraft.core.PluginInfo) {
         val forget = plugins.remove(plugin.id)
         if (forget == null) {
-            message = "This plugin couldn't be removed."
+            message = tr("This plugin couldn't be removed.")
             return
         }
         val edit = interfacePrefs.edit()
@@ -918,7 +1192,68 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun closePluginPanel() {
         plugins.closePanel()
         pluginPanel = null
+        readDrawnPanel()
+        readWebPanel()
     }
+
+    /** The panel of a plugin's own page, while it shows ([io.github.artcraftandroid.procraft.ui.WebPanelView] shows it in a WebView). */
+    var webPanel by mutableStateOf<io.github.artcraftandroid.procraft.core.WebPanel?>(null)
+        private set
+
+    /** Runs scripts in the web panel's page, while its WebView is there (set by it). */
+    var webPanelRuns: ((List<String>) -> Unit)? = null
+
+    /** The web panel read again, and what its plugin posted to its loaded page handed to it. */
+    private fun readWebPanel() {
+        webPanel = plugins.webPanel()
+        val scripts = plugins.takeWebScripts()
+        if (scripts.isNotEmpty()) webPanelRuns?.invoke(scripts)
+    }
+
+    /** How the web panel's page's request for [url] is answered (any thread). */
+    fun webPanelRequest(url: String) = plugins.webPanelRequest(url)
+
+    /** Whether the web panel's page may go to [url]: only its own pages. */
+    fun webPanelNavigates(url: String) = plugins.webPanelNavigates(url)
+
+    /** The web panel's page started loading: its plugin's posts wait for it. */
+    fun webPanelLoading() = plugins.webPanelLoading()
+
+    /** The web panel's page loaded: the scripts handing it what waited, to run now. */
+    fun webPanelLoaded(): List<String> = plugins.webPanelLoaded()
+
+    /** The web panel's page posted [text] (any thread): told to its plugin. */
+    fun webPanelMessage(text: String) {
+        plugins.webPanelMessage(text)
+    }
+
+    /** The panel a plugin draws itself, while it shows ([io.github.artcraftandroid.procraft.ui.DrawnPanelView] paints its picture). */
+    var drawnPanel by mutableStateOf<io.github.artcraftandroid.procraft.core.DrawnPanel?>(null)
+        private set
+
+    /** Its pictures' images, decoded once, by plugin and path (null: none, or it doesn't decode). */
+    private val drawnImages = HashMap<String, androidx.compose.ui.graphics.ImageBitmap?>()
+
+    private fun readDrawnPanel() {
+        drawnPanel = plugins.drawnPanel()
+        if (drawnPanel == null) drawnImages.clear()
+    }
+
+    /** A touch on the drawn panel, at ([x], [y]) in its points, with a pen's [pressure]: told to its plugin. */
+    fun touchDrawnPanel(pointer: io.github.artcraftandroid.procraft.core.DrawnPointer, x: Float, y: Float, pressure: Float?) {
+        plugins.drawnPanelPointer(pointer, x, y, pressure)
+    }
+
+    /** The size the drawn panel is laid out at, in points: its plugin draws for it. */
+    fun sizeDrawnPanel(width: Float, height: Float) = plugins.drawnPanelSize(width, height)
+
+    /** Image [asset] of plugin [plugin], whose drawn panel shows, decoded once and kept. */
+    fun drawnPanelImage(plugin: String, asset: String): androidx.compose.ui.graphics.ImageBitmap? =
+        drawnImages.getOrPut("$plugin/$asset") {
+            plugins.drawnPanelImage(asset)?.let { bytes ->
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }
+        }
 
     /** The colour and the brush as a plugin's action or panel left them (it may set either). */
     private fun followPluginBrush(s: CanvasSession) {
@@ -977,9 +1312,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val kept = withContext(Dispatchers.IO) {
                 val wav = decodedSound(getApplication(), uri) ?: return@withContext false
-                plugins.setSoundFile(key, fileName(uri) ?: "Recording", wav)
+                plugins.setSoundFile(key, fileName(uri) ?: tr("Recording"), wav)
             }
-            if (kept) pluginsChanged() else message = "This sound couldn't be used."
+            if (kept) pluginsChanged() else message = tr("This sound couldn't be used.")
         }
     }
 
@@ -992,7 +1327,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 }.getOrNull() ?: return@withContext false
                 plugins.setPictureFile(key, fileName(uri) ?: "Picture", bytes)
             }
-            if (kept) pluginsChanged() else message = "This picture couldn't be used. Pick a PNG or a JPEG."
+            if (kept) pluginsChanged() else message = tr("This picture couldn't be used. Pick a PNG or a JPEG.")
         }
     }
 
@@ -1012,7 +1347,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 }.getOrNull() ?: return@withContext false
                 plugins.setPictureFile(file, fileName(uri) ?: "Picture", bytes)
             }
-            if (kept) setPluginTexture(texture, value) else message = "This picture couldn't be used. Pick a PNG or a JPEG."
+            if (kept) setPluginTexture(texture, value) else message = tr("This picture couldn't be used. Pick a PNG or a JPEG.")
         }
     }
 
@@ -1041,9 +1376,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 val app = getApplication<Application>()
                 runCatching { app.contentResolver.takePersistableUriPermission(tree, SystemFolders.KEPT) }
                     .onFailure { AppLog.e(TAG, "keeping a folder's permission", it) }
-                    .isSuccess && plugins.setFolder(key, tree.toString(), SystemFolders.shownName(app, tree) ?: "Folder")
+                    .isSuccess && plugins.setFolder(key, tree.toString(), SystemFolders.shownName(app, tree) ?: tr("Folder"))
             }
-            if (kept) pluginsChanged() else message = "This folder couldn't be used."
+            if (kept) pluginsChanged() else message = tr("This folder couldn't be used.")
         }
     }
 
@@ -1241,7 +1576,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     val savedThumbnails = mutableStateMapOf<Int, ImageBitmap>()
     /** The freehand path being drawn, in canvas pixels (closed by tapping its first point). */
     var freehand by mutableStateOf<List<Offset>>(emptyList())
-        private set
+
+    /** Where the selection tool's mark shows under the hovering pen or pointer (window pixels), if it does. */
+    var selectMarkAt by mutableStateOf<Offset?>(null)
     /** The paths of the shapes joined to the selection while the tool has been open (canvas pixels), shown dashed. */
     var selectionOutlines by mutableStateOf<List<List<Offset>>>(emptyList())
         private set
@@ -1302,9 +1639,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Where the adjustment's menu is open (window pixels), after a tap on the canvas. */
     var adjustMenuAt by mutableStateOf<Offset?>(null)
-    /** The layer shows as it was before the adjustment. */
-    var adjustPreview by mutableStateOf(false)
-        private set
     /** Colour balance: the tone shown (shadows, midtones, highlights) and its nine sliders (0..1, 0.5 none). */
     var balanceTone by mutableStateOf(1)
         private set
@@ -1440,7 +1774,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val name = withContext(Dispatchers.IO) {
             runCatching { resolver.openInputStream(uri)?.use { it.readBytes() }?.let { io.github.artcraftandroid.procraft.core.importProfile(it) } }.getOrNull()
         }
-        if (name == null) message = "This file isn't a color profile."
+        if (name == null) message = tr("This file isn't a color profile.")
         return name
     }
     var harmonyKind by mutableStateOf(HarmonyKind.COMPLEMENTARY)
@@ -2068,10 +2402,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         return previewBitmapsKept(memory.totalMem, memory.availMem)
     }
 
-    /** [bitmap] kept as brush [key]'s sample stroke, the oldest let go past the most kept. */
-    private fun keepPreview(key: String, bitmap: ImageBitmap, shaded: Boolean) {
+    /** Each kept sample stroke's look (the core's brushPreviewLook): the next artwork's library keeps those whose brush still looks so. */
+    private val previewLooks = HashMap<String, ULong?>()
+
+    /** [bitmap] kept as brush [key]'s sample stroke (drawn for [look]), the oldest let go past the most kept. */
+    private fun keepPreview(key: String, bitmap: ImageBitmap, shaded: Boolean, look: ULong?) {
         shadedNames[key] = shaded
         previews[key] = bitmap
+        previewLooks[key] = look
         previewOrder.remove(key)
         previewOrder.addLast(key)
         val most = previewsMost()
@@ -2079,6 +2417,36 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             val old = previewOrder.removeFirst()
             previews.remove(old)
             shadedNames.remove(old)
+            previewLooks.remove(old)
+        }
+    }
+
+    /**
+     * Another artwork opened on [s]: the library's sample strokes stay for the brushes that look as they did (a place may
+     * hold another brush now, brushes brought in meanwhile), the rest let go; those kept show at once, none drawn again.
+     * Each opening let them all go, and the library filled every row in again.
+     */
+    private fun keepPreviewsStillLooking(s: CanvasSession) {
+        // (those still being made were asked of the artwork before)
+        previewRound++
+        val kept = HashMap(previewLooks)
+        val pictures = HashMap(previews)
+        if (kept.isEmpty()) return letGoOfPreviews()
+        viewModelScope.launch {
+            val now = withContext(Dispatchers.Default) {
+                kept.keys.associateWith { key ->
+                    pickedPlace(key)?.let { (set, index) -> runCatching { s.brushPreviewLook(set, index) }.getOrNull() }
+                }
+            }
+            if (session !== s) return@launch
+            for (key in previewsLookingOtherwise(kept, now)) {
+                // (one made again meanwhile stays)
+                if (previews[key] !== pictures[key]) continue
+                previews.remove(key)
+                shadedNames.remove(key)
+                previewOrder.remove(key)
+                previewLooks.remove(key)
+            }
         }
     }
 
@@ -2087,17 +2455,34 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         previews.clear()
         shadedNames.clear()
         previewOrder.clear()
+        previewLooks.clear()
     }
 
     /**
-     * The library closed: the core lets go of the canvas its sample strokes are drawn on (100 MB and
-     * more of the GPU's memory after a heavy set), made again for the next. The pictures stay, so it
-     * opens again at once.
+     * The library closed, its lists standing as [scroll] says (kept for when it opens again on the same set): the core
+     * lets go of the canvas its sample strokes are drawn on (100 MB and more of the GPU's memory after a heavy set),
+     * made again for the next. The pictures stay, so it opens again at once.
      */
-    fun libraryClosed() {
+    fun libraryClosed(scroll: io.github.artcraftandroid.procraft.core.LibraryScroll?) {
         val s = session ?: return
+        scroll?.let { s.libraryClosed(it) }
+        // in the log with the core's own (#526): whether the library's pictures were what the memory went to
+        val memory = android.app.ActivityManager.MemoryInfo()
+        getApplication<Application>().getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
+        val held = previews.values.sumOf { it.width.toLong() * it.height * 4 }
+        AppLog.i(
+            "ProCraft",
+            "the brush library closed holding ${previews.size} sample strokes as pictures (${held shr 20} MB), " +
+                "${memory.availMem shr 20} MB available",
+        )
         viewModelScope.launch(Dispatchers.Default) { s.letGoOfPreviews() }
     }
+
+    /**
+     * Where the library's lists start as it opens: as they stood when it last closed, if it closed on the set it
+     * shows now; else none, and the shown set and the brush in use are scrolled into sight.
+     */
+    fun libraryStart(): io.github.artcraftandroid.procraft.core.LibraryScroll? = session?.libraryOpens(shownSet)
 
     /** Counts the library's changes: a sample stroke asked for before the last one isn't kept. */
     var previewRound by androidx.compose.runtime.mutableIntStateOf(0)
@@ -2147,7 +2532,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Puts [copy] (premultiplied, as kept here) on the system's clipboard in place of what it held: a
-     * PNG other apps paste, its transparency kept, from the app's files. Made off the main thread, as
+     * PNG other apps paste, its transparency kept, from the app's files, marked sensitive so keyboards
+     * don't keep it in clipboards of their own (see [markedAsPictureCopy]). Made off the main thread, as
      * a big canvas takes a moment. Whatever goes wrong on the way (a picture too big to make, a
      * system that refuses it) costs only other apps' paste, told once: the copy stays here to paste.
      */
@@ -2171,12 +2557,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 val superseded = turn != clipTurn
                 val uri = if (written && !superseded) runCatching { androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", file) }.getOrNull() else null
                 val board = systemClipboard
-                val put = uri != null && board != null && runCatching { board.setPrimaryClip(android.content.ClipData.newUri(app.contentResolver, "Picture", uri)) }.isSuccess
+                val put = uri != null && board != null && runCatching { board.setPrimaryClip(markedAsPictureCopy(android.content.ClipData.newUri(app.contentResolver, "Picture", uri))) }.isSuccess
                 if (put) {
                     clipUri = uri
                     clipPutAt = runCatching { board?.primaryClipDescription?.timestamp }.getOrNull()
                 } else if (!superseded && clipRefusedTold.first()) {
-                    showNotice("Copied to paste here: the system clipboard didn't take the picture.", warning = true)
+                    showNotice(tr("Copied to paste here: the system clipboard didn't take the picture."), warning = true)
                 }
                 // only the one on the clipboard is kept
                 withContext(Dispatchers.IO) { runCatching { dir.listFiles()?.filter { if (put) it != file else it == file }?.forEach { it.delete() } } }
@@ -2205,7 +2591,80 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         offerPaste()
     }
 
-    private val clipChanged = android.content.ClipboardManager.OnPrimaryClipChangedListener { lookAtSystemClipboard() }
+    private val clipChanged = android.content.ClipboardManager.OnPrimaryClipChangedListener {
+        lookAtSystemClipboard()
+        if (clipboardRowWanted) lookForClipboardPicture()
+    }
+
+    /** A picture on the system's clipboard, as the New canvas list's Clipboard row offers it: its size as an artwork, and its profile. */
+    data class ClipboardPicture(val width: Int, val height: Int, val p3: Boolean)
+
+    /** The picture the New canvas list's Clipboard row makes an artwork of, while the list is open (none: no row). */
+    var clipboardPicture by mutableStateOf<ClipboardPicture?>(null)
+        private set
+    private var clipboardPictureUri: android.net.Uri? = null
+
+    /** The New canvas list is open: its Clipboard row follows the system's clipboard. */
+    private var clipboardRowWanted = false
+
+    /**
+     * The New canvas list opened ([open]) or closed: open, it looks for a picture on the system's
+     * clipboard for its Clipboard row, and again whenever the clipboard changes.
+     */
+    fun newCanvasListShown(open: Boolean) {
+        clipboardRowWanted = open
+        if (open) lookForClipboardPicture() else clipboardPicture = null
+    }
+
+    /**
+     * Looks for a picture on the system's clipboard for the Clipboard row: only when the clipboard
+     * says it holds one, and a copy made here read from its own file (another app's picture is read
+     * from the clipboard, which the system may tell the user of). Its size is the artwork's, shrunk
+     * as a big picture coming in is.
+     */
+    private fun lookForClipboardPicture() {
+        val kinds = runCatching { systemClipboard?.primaryClipDescription }.getOrNull()
+        if (kinds == null || !isPicture(kinds)) {
+            clipboardPicture = null
+            clipboardPictureUri = null
+            return
+        }
+        viewModelScope.launch {
+            val uri = if (clipIsOwnCopy(kinds.timestamp, clipPutAt) && clipUri != null) {
+                clipUri
+            } else {
+                runCatching { systemClipboard?.primaryClip }.getOrNull()?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+            }
+            val found = uri?.let { u -> withContext(Dispatchers.IO) { pictureComingIn(u) } }
+            if (!clipboardRowWanted) return@launch
+            clipboardPicture = found
+            clipboardPictureUri = uri.takeIf { found != null }
+        }
+    }
+
+    /** The picture at [uri] as it would come in as an artwork: its size (a big one shrunk by halves) and profile; none if it can't be read. */
+    private fun pictureComingIn(uri: android.net.Uri): ClipboardPicture? = runCatching {
+        val resolver = getApplication<Application>().contentResolver
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val p3 = bounds.outColorSpace == android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.DISPLAY_P3)
+        val sample = halvingsToFit(bounds.outWidth, bounds.outHeight, MAX_PICTURE)
+        if (sample == 1) return ClipboardPicture(bounds.outWidth, bounds.outHeight, p3)
+        // the decoder's own size for it, shrunk
+        val sampled = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+            inSampleSize = sample
+        }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, sampled) }
+        ClipboardPicture(sampled.outWidth.coerceAtLeast(1), sampled.outHeight.coerceAtLeast(1), p3)
+    }.getOrNull()
+
+    /** The New canvas list's Clipboard row: a new artwork of the picture on the system's clipboard, as a picture file brought in makes one. */
+    fun newFromClipboard() {
+        val uri = clipboardPictureUri ?: return
+        newFromPicture(uri)
+    }
 
     init {
         runCatching { systemClipboard?.addPrimaryClipChangedListener(clipChanged) }
@@ -2242,7 +2701,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     var studioName by mutableStateOf("")
         private set
-    private val studioValues = mutableStateMapOf<String, Float>()
+    private val studioValues = StudioValues()
     var studioCurve by mutableStateOf(listOf(Offset(0f, 0f), Offset(1f, 1f)))
         private set
     var studioPreview by mutableStateOf<ImageBitmap?>(null)
@@ -2251,20 +2710,38 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The studio's drawing pad, the colour it paints in (an index into [PAD_COLORS]), and its settings popover. */
     var pad: CanvasSession? = null
         private set
+    /** Which pad view's surface the pad draws into (see [io.github.artcraftandroid.procraft.canvas.padToDetach]). */
+    var padHolder: Any? = null
     var padColor by mutableStateOf(PAD_WHITE)
         private set
     var padMenuOpen by mutableStateOf(false)
     /** Where the pad's Drawing Pad button's middle is across the window (pixels): its menu opens under it. */
     var padButtonCentre by mutableStateOf(0f)
-    val blendModeList: List<BlendModeInfo> = blendModes()
+    var blendModeList: List<BlendModeInfo> = blendModes()
+        private set
     /** The modes a brush and its burnt edges blend by, as the studio lists them (the layers' and behind). */
-    val brushBlendModeList: List<BlendModeInfo> = brushBlendModes()
+    var brushBlendModeList: List<BlendModeInfo> = brushBlendModes()
+        private set
     /** The modes a brush's grain blends by, as the studio lists them. */
-    val grainBlendModeList: List<BlendModeInfo> = grainBlendModes()
-    val combineBlendModeList: List<BlendModeInfo> = io.github.artcraftandroid.procraft.core.combineBlendModes()
+    var grainBlendModeList: List<BlendModeInfo> = grainBlendModes()
+        private set
+    var combineBlendModeList: List<BlendModeInfo> = io.github.artcraftandroid.procraft.core.combineBlendModes()
+        private set
+
+    // Android can keep this model when changing the activity's language.
+    internal fun refreshBlendLabels() {
+        blendModeList = blendModes()
+        brushBlendModeList = brushBlendModes()
+        grainBlendModeList = grainBlendModes()
+        combineBlendModeList = io.github.artcraftandroid.procraft.core.combineBlendModes()
+    }
 
     init {
         refreshGallery()
+        // artworks kept that the gallery can't show (a newer version's, or damaged) are told once
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { runCatching { store.takeUnreadableSaid() }.getOrNull() }?.let { message = it }
+        }
         // (nothing is being saved yet as the app starts)
         viewModelScope.launch { bringIn() }
         // the GPU made while the gallery shows, so the first artwork opens at once
@@ -2417,9 +2894,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             return false
         }
         savePresets(canvasPresets + p)
+        // the next new one opens as this one is
+        presetPrefs.edit().putString(CUSTOM_LAST, io.github.artcraftandroid.procraft.core.customCanvasKept(p.core())).apply()
         newPresetArtwork(p)
         return true
     }
+
+    /** What Custom Canvas opens with for a new canvas: the size, DPI and profile of the last made there (the shared core decides). */
+    fun customCanvasStart(): CanvasPreset = CanvasPreset.from(io.github.artcraftandroid.procraft.core.customCanvasStart(presetPrefs.getString(CUSTOM_LAST, null)))
 
     fun deletePreset(index: Int) {
         if (index in canvasPresets.indices) savePresets(canvasPresets.filterIndexed { i, _ -> i != index })
@@ -2432,7 +2914,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val rgb = listOf(((p.background shr 16) and 255) / 255f, ((p.background shr 8) and 255) / 255f, (p.background and 255) / 255f)
         viewModelScope.launch {
             val s = withContext(Dispatchers.IO) {
-                CanvasSession.newCustom(p.width.toUInt(), p.height.toUInt(), p.dpi, rgb, !p.backgroundHidden, "Untitled Artwork").also {
+                CanvasSession.newCustom(p.width.toUInt(), p.height.toUInt(), p.dpi, rgb, !p.backgroundHidden, tr("Untitled Artwork")).also {
                     it.madeWithScreenTurned(screenTurns().toUInt())
                     it.setNewProfile(p.profile)
                     loadBrushes(it)
@@ -2462,7 +2944,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Says the canvas holds no more layers, and how many it holds. */
     private fun noRoom(): String {
         val (w, h) = canvasSize()
-        return "This canvas holds at most ${layersFor(w, h)} layers."
+        return tr("This canvas holds at most {0} layers.", layersFor(w, h))
     }
 
     /** The layers a canvas [width] × [height] holds on this device (the core's cap). */
@@ -2490,7 +2972,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             }
             opening = false
             if (s == null) {
-                message = "The plugin couldn't make this artwork."
+                message = tr("The plugin couldn't make this artwork.")
                 return@launch
             }
             start(s, store.newFolder(galleryDir), brushesLoaded = true)
@@ -2550,10 +3032,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         applyFitInsets()
     }
 
-    /** The settings the canvas itself keeps: simplified undos, the speed distance, wide colour and orientation memory. */
+    /** The settings the canvas itself keeps: simplified undos, paint kept off the canvas, the speed distance, wide colour and orientation memory. */
     private fun applyAppSettings(s: CanvasSession) {
         s.setOrientationMemory(orientationMemory)
         s.setSimplifiedUndos(interfacePrefs.getBoolean(SIMPLIFIED_UNDOS, true))
+        s.setKeepOffCanvasPaint(interfacePrefs.getBoolean(KEEP_OFF_CANVAS, false))
         s.setSpeedDistance(interfacePrefs.getFloat(SPEED_DISTANCE, 1f))
         s.setWideColour(wideColorAllowed())
         refreshWideColor(s)
@@ -2595,12 +3078,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** [newFromPicture], the artwork called [title] (an imported file's name). */
-    private suspend fun pictureArtwork(uri: android.net.Uri, title: String = "Untitled Artwork") {
+    private suspend fun pictureArtwork(uri: android.net.Uri, title: String = tr("Untitled Artwork"), from: String = GALLERY_PICKER) {
         // in Display P3 if the picture is, else in sRGB
         val p3 = withContext(Dispatchers.IO) { pictureIsP3(uri) }
         val image = withContext(Dispatchers.IO) { decodePicture(uri, p3) }
         if (image == null) {
-            message = "This picture can't be opened."
+            logRefused(from, uri, null, withContext(Dispatchers.IO) { fileName(uri) }, listOf("artworks of ours", "PSD", "PDF", "pictures"), "not a kind of file the gallery imports, or a picture that can't be decoded")
+            message = tr("This picture can't be opened.")
             return
         }
         val s = withContext(Dispatchers.IO) {
@@ -2682,13 +3166,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Adds a light above the model; at the most there can be, says so instead. */
     fun addLight() {
         val s = session ?: return
-        if (!s.addModelLight()) message = "A model can have four lights at most."
+        if (!s.addModelLight()) message = tr("A model can have four lights at most.")
         modelLights = s.modelLights()
     }
 
     fun duplicateLight(index: Int) {
         val s = session ?: return
-        if (!s.duplicateModelLight(index.toUInt())) message = "A model can have four lights at most."
+        if (!s.duplicateModelLight(index.toUInt())) message = tr("A model can have four lights at most.")
         modelLights = s.modelLights()
     }
 
@@ -2795,7 +3279,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val hide = submeshesHidden.getOrNull(index) != true
         s.setSubmeshHidden(index.toUInt(), hide)
         readMeshes()
-        showDone(if (hide) "Hide Submesh" else "Show Submesh")
+        showDone(if (hide) tr("Hide Submesh") else tr("Show Submesh"))
     }
 
     /** Locks submesh [index] (or unlocks it), saying which. */
@@ -2804,14 +3288,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val lock = submeshesLocked.getOrNull(index) != true
         s.setSubmeshLocked(index.toUInt(), lock)
         readMeshes()
-        showDone(if (lock) "Lock mesh" else "Unlock mesh")
+        showDone(if (lock) tr("Lock mesh") else tr("Unlock mesh"))
     }
 
     /** Adds submesh [index] to those picked, or takes it away; meshes picked share a texture set. */
     fun pickMoreSubmeshes(index: Int) {
         val s = session ?: return
         if (s.pickMoreSubmeshes(index.toUInt())) readMeshes()
-        else showNotice("Those meshes aren't in the same texture set", warning = true)
+        else showNotice(tr("Those meshes aren't in the same texture set"), warning = true)
     }
 
     /** What is hidden, locked and picked, as the core has it (after undo and redo too). */
@@ -2888,10 +3372,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val image = withContext(Dispatchers.IO) { decodePicture(uri, io.github.artcraftandroid.procraft.ui.CanvasSpace.p3) }
             if (image == null) {
-                message = "This picture can't be opened."
+                message = tr("This picture can't be opened.")
                 return@launch
             }
-            if (s.replaceMaterialMap(l.id, channel.toUInt(), image)) showDone("Replace Material Map Content")
+            if (s.replaceMaterialMap(l.id, channel.toUInt(), image)) showDone(tr("Replace Material Map Content"))
             followModelChannel()
             loadThumbnail(l.id)
             refreshChannelThumbnails(l.id)
@@ -2999,7 +3483,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 val files = picked.mapNotNull { (u, n) ->
                     runCatching { resolver.openInputStream(u)?.use { ModelFile(n, it.readBytes()) } }.getOrNull()
                 }
-                val artwork = (title ?: name.substringBeforeLast('.')).ifBlank { "Untitled Artwork" }
+                val artwork = (title ?: name.substringBeforeLast('.')).ifBlank { tr("Untitled Artwork") }
                 CanvasSession.openModel(file, name, files, artwork, 0u)
                     .also(::loadModelTextures).also(::loadBrushes)
             }.onFailure {
@@ -3008,7 +3492,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             }.getOrNull()
         }
         if (s == null) {
-            message = why?.takeIf { it.isNotEmpty() }?.let { "This model can't be opened: $it." } ?: "This model can't be opened."
+            message = why?.takeIf { it.isNotEmpty() }?.let { tr("This model can't be opened: {0}.", it) } ?: tr("This model can't be opened.")
             return
         }
         start(s, store.newFolder(galleryDir), brushesLoaded = true)
@@ -3028,18 +3512,18 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * A file from elsewhere into the gallery, with the import card: an artwork file (opened once
      * in, as the gallery's Import does), or a picture as a new artwork.
      */
-    fun importFile(uri: android.net.Uri) {
-        viewModelScope.launch { importWithCard(uri, open = true) }
+    fun importFile(uri: android.net.Uri, from: String = GALLERY_PICKER) {
+        viewModelScope.launch { importWithCard(uri, open = true, from = from) }
     }
 
     /**
      * [uri] brought in with the import card showing its name; the one artwork it made opened if
      * [open]. Cancel throws away what it made.
      */
-    private suspend fun importWithCard(uri: android.net.Uri, open: Boolean) {
+    private suspend fun importWithCard(uri: android.net.Uri, open: Boolean, from: String = GALLERY_PICKER) {
         if (importBusy || exportShown != null) return
-        val name = withContext(Dispatchers.IO) { fileName(uri) } ?: "Untitled"
-        val made = withImportCard(name) { importOne(uri) } ?: return
+        val name = withContext(Dispatchers.IO) { fileName(uri) } ?: tr("Untitled")
+        val made = withImportCard(name) { importOne(uri, from) } ?: return
         if (open && session == null && made.size == 1) openImported(made.first())
     }
 
@@ -3048,7 +3532,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * once [done]; [title] what it is doing ("Importing brushes" while a plugin's brush engine reads
      * the file, the name then with the file's size).
      */
-    data class ImportShown(val name: String, val progress: Float, val done: Boolean = false, val title: String = "Importing")
+    data class ImportShown(val name: String, val progress: Float, val done: Boolean = false, val title: String = tr("Importing"))
 
     /** The import card, while a file is brought in (null without one). */
     var importShown by mutableStateOf<ImportShown?>(null)
@@ -3110,7 +3594,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     } else {
                         // a plugin's brush engine reading the file: how much of it it has read
                         val progress = importReading?.engineProgress() ?: 0f
-                        ImportShown("$name · ${fileSize(size.toLong())}", progress, title = "Importing brushes")
+                        ImportShown("$name · ${fileSize(size.toLong())}", progress, title = tr("Importing brushes"))
                     }
                 }
                 kotlinx.coroutines.delay(EXPORT_POLL_MS)
@@ -3176,13 +3660,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun isModelName(name: String) = MODEL_EXTENSIONS.any { name.endsWith(".$it", ignoreCase = true) }
 
-    private suspend fun importOne(uri: android.net.Uri) {
+    private suspend fun importOne(uri: android.net.Uri, from: String) {
         val resolver = getApplication<Application>().contentResolver
         val head = withContext(Dispatchers.IO) { runCatching { resolver.openInputStream(uri)?.use { s -> ByteArray(4).also { s.read(it) } } }.getOrNull() }
         val name = withContext(Dispatchers.IO) { fileName(uri) }
         // a file that can't be read at all (one the app isn't allowed to) is no picture either
         if (head == null) {
-            message = "This file can't be opened."
+            logRefused(from, uri, null, name, listOf("reading its first bytes"), "it can't be read (not allowed, or gone)")
+            message = tr("This file can't be opened.")
             return
         }
         // another program's palette
@@ -3192,27 +3677,29 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // isn't read into memory to find out what it is
         val zipFile = if (zip) withContext(Dispatchers.IO) { cacheCopy(uri) } else null
         if (zip && zipFile == null) {
-            if (!importCancelled) message = if (copyNoRoom) NO_ROOM_TO_IMPORT else "This file can't be opened."
+            if (!importCancelled) logRefused(from, uri, null, name, listOf("copying the zip"), if (copyNoRoom) "no room to copy it" else "its copy couldn't be read")
+            if (!importCancelled) message = if (copyNoRoom) NO_ROOM_TO_IMPORT else tr("This file can't be opened.")
             return
         }
         try {
-            importOne(uri, head, name, foreign, zipFile)
+            importOne(uri, head, name, foreign, zipFile, from)
         } finally {
             zipFile?.delete()
         }
     }
 
     /** [importOne] past the file's first bytes: [zipFile], a copy of a zip, read as what it holds. */
-    private suspend fun importOne(uri: android.net.Uri, head: ByteArray?, name: String?, foreign: Boolean, zipFile: File?) {
+    private suspend fun importOne(uri: android.net.Uri, head: ByteArray?, name: String?, foreign: Boolean, zipFile: File?, from: String) {
         val kind = zipFile?.let { f -> withContext(Dispatchers.IO) { io.github.artcraftandroid.procraft.core.zipFileKind(f.path) } }
         // the zip whole, read only for what needs all of it (a model's files)
         suspend fun zipBytes() = zipFile?.let { f -> withContext(Dispatchers.IO) { runCatching { f.readBytes() }.getOrNull() } }
         if (kind == io.github.artcraftandroid.procraft.core.ZipKind.Brushes && zipFile != null) {
-            addBrushesFile(zipFile, name)
+            addBrushesFile(zipFile, name, from)
         } else if ((foreign || kind == io.github.artcraftandroid.procraft.core.ZipKind.Swatches) && importSwatches(uri)) {
-            message = "Palette added."
+            message = tr("Palette added.")
         } else if (foreign) {
-            message = "This palette can't be read."
+            logRefused(from, uri, zipFile, name, listOf("palettes"), "the palette can't be read")
+            message = tr("This palette can't be read.")
         } else if (name != null && isModelName(name)) {
             newFromModel(uri, name)
         } else if (kind == io.github.artcraftandroid.procraft.core.ZipKind.ModelArtwork && zipFile != null) {
@@ -3221,7 +3708,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 val dir = importFolder()
                 io.github.artcraftandroid.procraft.core.unpackModelArtwork(zipFile.path, dir.path).also { if (!it) dir.deleteRecursively() }
             }
-            if (ok) refreshGallery() else message = "This file can't be opened."
+            if (!ok) logRefused(from, uri, zipFile, name, listOf("a model's artwork"), "the model's artwork couldn't be unpacked")
+            if (ok) refreshGallery() else message = tr("This file can't be opened.")
         } else if (kind is io.github.artcraftandroid.procraft.core.ZipKind.Model) {
             // a model zipped with its material file and images (as a folder of them)
             val title = kind.name.substringAfterLast('/').substringBeforeLast('.')
@@ -3230,10 +3718,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             // another app's brushes, read from a copy (a zip's is made already)
             val copy = zipFile ?: withContext(Dispatchers.IO) { cacheCopy(uri) }
             if (copy == null) {
-                if (!importCancelled) message = if (copyNoRoom) NO_ROOM_TO_IMPORT else "This file has no brushes in it."
+                if (!importCancelled) logRefused(from, uri, null, name, listOf("other apps' brush files"), if (copyNoRoom) "no room to copy it" else "its copy couldn't be read", brushes = true)
+                if (!importCancelled) message = if (copyNoRoom) NO_ROOM_TO_IMPORT else tr("This file has no brushes in it.")
             } else {
                 try {
-                    addBrushesFile(copy, name)
+                    addBrushesFile(copy, name, from)
                 } finally {
                     if (copy !== zipFile) withContext(Dispatchers.IO) { copy.delete() }
                 }
@@ -3252,10 +3741,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 failure = read.exceptionOrNull()
                 (read.getOrNull() == true || importPackage(zipFile, dir)).also { if (!it) dir.deleteRecursively() }
             }
-            if (ok) refreshGallery() else message = if (noRoom(fullBefore, failure)) NO_ROOM_TO_IMPORT else "This file can't be opened."
+            if (!ok) logRefused(from, uri, zipFile, name, listOf("artworks of ours", "layered packages"), if (noRoom(fullBefore, failure)) "no room to keep it" else "neither read it${failure?.let { " ($it)" } ?: ""}")
+            if (ok) refreshGallery() else message = if (noRoom(fullBefore, failure)) NO_ROOM_TO_IMPORT else tr("This file can't be opened.")
         } else {
             // named after its file, as a picture opened on the computer is
-            pictureArtwork(uri, name?.substringBeforeLast('.')?.trim()?.ifBlank { null } ?: "Untitled Artwork")
+            pictureArtwork(uri, name?.substringBeforeLast('.')?.trim()?.ifBlank { null } ?: tr("Untitled Artwork"), from)
         }
     }
 
@@ -3315,9 +3805,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         when (outcome) {
             io.github.artcraftandroid.procraft.core.PagesOutcome.Imported -> refreshGallery()
             is io.github.artcraftandroid.procraft.core.PagesOutcome.TooManyPages ->
-                message = "This PDF has more pages than a canvas its size can hold as layers (${outcome.most})."
+                message = tr("This PDF has more pages than a canvas its size can hold as layers ({0}).", outcome.most)
             io.github.artcraftandroid.procraft.core.PagesOutcome.Unreadable ->
-                message = if (noRoom(fullBefore, failure)) NO_ROOM_TO_IMPORT else "This PDF can't be opened."
+                message = if (noRoom(fullBefore, failure)) NO_ROOM_TO_IMPORT else tr("This PDF can't be opened.")
         }
     }
 
@@ -3343,11 +3833,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         when (outcome) {
             io.github.artcraftandroid.procraft.core.PsdOutcome.Imported -> refreshGallery()
             is io.github.artcraftandroid.procraft.core.PsdOutcome.TooManyLayers ->
-                message = "This file has more layers than a canvas its size can hold (${outcome.most})."
-            io.github.artcraftandroid.procraft.core.PsdOutcome.TooLarge -> message = "This file's canvas is larger than this device can hold."
-            io.github.artcraftandroid.procraft.core.PsdOutcome.Unsupported -> message = "This kind of PSD can't be opened."
+                message = tr("This file has more layers than a canvas its size can hold ({0}).", outcome.most)
+            io.github.artcraftandroid.procraft.core.PsdOutcome.TooLarge -> message = tr("This file's canvas is larger than this device can hold.")
+            io.github.artcraftandroid.procraft.core.PsdOutcome.Unsupported -> message = tr("This kind of PSD can't be opened.")
             io.github.artcraftandroid.procraft.core.PsdOutcome.Unreadable ->
-                message = if (noRoom(fullBefore, failure)) NO_ROOM_TO_IMPORT else "This file can't be opened."
+                message = if (noRoom(fullBefore, failure)) NO_ROOM_TO_IMPORT else tr("This file can't be opened.")
         }
     }
 
@@ -3431,15 +3921,31 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** The open artwork as a layered package in the cache, to share, named with [extension] (ours or the other app's). */
-    suspend fun exportPackageFile(extension: String = OWN_EXTENSION): File? = withExportCard("The artwork couldn't be exported.") { s ->
-        withContext(Dispatchers.IO) {
-            runCatching {
+    /**
+     * The open artwork as a layered package in the cache, to share, named with [extension] (ours or
+     * the other app's). Its time-lapse's frames not yet in videos are made into them first, which
+     * can take minutes for a long one: the card's pie fills half with that (else none of it), and
+     * Cancel stops it as it does the package.
+     */
+    suspend fun exportPackageFile(extension: String = OWN_EXTENSION): File? {
+        val s = session ?: return null
+        val t = timeLapse
+        val videos = VideosMade()
+        return withExportCard(
+            tr("The artwork couldn't be exported."),
+            what = "package",
+            progress = { videos.share(s.exportProgress()) },
+            stage = { videos.stage ?: s.exportStage() },
+        ) {
+            withContext(Dispatchers.IO) {
                 val base = io.github.artcraftandroid.procraft.core.exportFileName(s.name(), true)
                 val out = File(File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }, "$base.$extension")
-                s.exportPackage(out.path, System.nanoTime().toULong(), timeLapse?.forPackage())
-                out
-            }.onFailure { AppLog.e("ProCraft", "exporting a package", it) }.getOrNull()
+                val lapse = t?.let { lapse -> videos.made(lapse) { !exportCancelled } ?: return@withContext null }
+                runCatching {
+                    s.exportPackage(out.path, System.nanoTime().toULong(), lapse)
+                    out
+                }.onFailure { if (!exportCancelled) AppLog.e("ProCraft", "exporting a package", it) }.getOrNull()
+            }
         }
     }
 
@@ -3512,7 +4018,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 else -> null
             }
         } ?: false
-        if (failed && session === s) message = "This device's graphics can't draw the canvas."
+        if (failed && session === s) message = tr("This device's graphics can't draw the canvas.")
     }
 
     /**
@@ -3564,7 +4070,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 galleryZoom = cell?.let { c -> GalleryZoom(c, canvasPlace(it, m), opening = true, turns = a.turns) }
                 start(it, a.dir, brushesLoaded = true)
                 then?.invoke()
-            }.onFailure { message = "This artwork can't be opened." }
+            }.onFailure { message = tr("This artwork can't be opened.") }
         }
     }
 
@@ -3584,30 +4090,68 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         return io.github.artcraftandroid.procraft.core.androidRunEnd(ended.reason)
     }
 
-    /** How many of the gallery's artworks being shared are written, as a share of them. */
+    /** How many of the gallery's artworks being shared are written. */
     @Volatile
-    private var galleryShared = 0f
+    private var galleryShared = 0
+
+    /** The gallery's artwork being written, opened just for it (its stage and progress are the export's). */
+    @Volatile
+    private var galleryOpen: CanvasSession? = null
+
+    /** Its time-lapse's videos being made (a package's). */
+    @Volatile
+    private var galleryVideos = VideosMade()
+
+    /** How far the gallery's share of [count] artworks has come (0..1), within the one being written too. */
+    private fun galleryProgress(count: Int): Float {
+        val within = galleryOpen?.let { s -> runCatching { s.exportProgress() }.getOrNull() }?.let(galleryVideos::share) ?: 0f
+        return ((galleryShared + within) / count.coerceAtLeast(1)).coerceIn(0f, 1f)
+    }
+
+    /** Where the gallery's share is, for the log: which artwork, and its own stage. */
+    private fun galleryStage(): String {
+        val within = galleryVideos.stage ?: galleryOpen?.let { s -> runCatching { s.exportStage() }.getOrNull() }.orEmpty()
+        return listOf(exportStage, within).filter { it.isNotEmpty() }.joinToString(": ")
+    }
 
     /**
      * Artworks from the gallery written as [format] (as [shareableFiles]) with the export card, its
-     * pie filling an artwork at a time; its Cancel stops after the artwork being written. Null if
-     * cancelled or none could be written (that is told).
+     * pie filling as each artwork is written; its Cancel stops the one being written. Null if
+     * cancelled or none could be written (that is told); some left out are told too.
      */
     suspend fun shareFromGallery(list: List<Artwork>, format: String, pdfQuality: Int = 100, group: String = GROUP_NAME): Pair<List<File>, String>? {
-        galleryShared = 0f
-        return withCard("The artwork couldn't be exported.", { galleryShared }) {
-            shareableFiles(list, format, pdfQuality, group) { written -> galleryShared = written / list.size.coerceAtLeast(1).toFloat() }
+        galleryShared = 0
+        val missed = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val made = withCard(
+            tr("The artwork couldn't be exported."),
+            { galleryProgress(list.size) },
+            what = tr("{0} of {1} from the gallery", format, list.size),
+            stage = ::galleryStage,
+            discard = { (files, _) -> files.forEach { it.delete() } },
+        ) {
+            shareableFiles(list, format, pdfQuality, group, missed) { written -> galleryShared = written }
                 .takeIf { it.first.isNotEmpty() }
         }
+        // some written, some not: those left out said, not shared as if all were
+        if (made != null && missed.isNotEmpty()) showNotice(galleryMissedNote(missed.size, list.size), warning = true)
+        return made
     }
 
     /**
      * Artworks from the gallery written as [format] (one of [SHARE_FORMATS] but the animated ones)
      * into the cache, to share; with the type they are. Several as a PDF are one file named
-     * [group], a page each in their order. [written] hears how many are done after each; a
-     * cancelled export stops before the next.
+     * [group], a page each in their order. [written] hears how many are done after each; [missed]
+     * hears the name of each that couldn't be written. A cancelled export stops the one being
+     * written.
      */
-    suspend fun shareableFiles(list: List<Artwork>, format: String, pdfQuality: Int = 100, group: String = GROUP_NAME, written: (Int) -> Unit = {}): Pair<List<File>, String> = withContext(Dispatchers.IO) {
+    suspend fun shareableFiles(
+        list: List<Artwork>,
+        format: String,
+        pdfQuality: Int = 100,
+        group: String = GROUP_NAME,
+        missed: MutableList<String>? = null,
+        written: (Int) -> Unit = {},
+    ): Pair<List<File>, String> = withContext(Dispatchers.IO) {
         val (extension, mime) = when (format) {
             "PSD" -> "psd" to "image/vnd.adobe.photoshop"
             "PDF" -> "pdf" to "application/pdf"
@@ -3618,19 +4162,43 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             else -> OWN_EXTENSION to "application/octet-stream"
         }
         val dir = File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }
-        if (format == "PDF" && list.size >= 2) return@withContext groupPdf(list, File(dir, "${io.github.artcraftandroid.procraft.core.exportFileName(group, false)}.$extension"), pdfQuality, written) to mime
+        if (format == "PDF" && list.size >= 2) return@withContext groupPdf(list, File(dir, "${io.github.artcraftandroid.procraft.core.exportFileName(group, false)}.$extension"), pdfQuality, missed, written) to mime
         val used = mutableSetOf<String>()
         val files = mutableListOf<File>()
         for ((i, a) in list.withIndex()) {
             if (exportCancelled) break
+            exportStage = "artwork ${i + 1} of ${list.size}"
             val base = io.github.artcraftandroid.procraft.core.exportFileName(a.name, false)
             var name = base
             var n = 2
             while (!used.add(name)) name = "$base ${n++}"
-            File(dir, "$name.$extension").takeIf { io.github.artcraftandroid.procraft.gallery.exportArtwork(a.dir, format, it, pdfQuality) }?.let(files::add)
+            val file = File(dir, "$name.$extension")
+            galleryVideos = VideosMade()
+            val why = io.github.artcraftandroid.procraft.gallery.exportArtwork(
+                a.dir, format, file, pdfQuality,
+                opened = ::openedToExport,
+                going = { !exportCancelled },
+                videos = galleryVideos,
+            )
+            if (why == null) {
+                files.add(file)
+            } else if (!exportCancelled) {
+                missed?.add(a.name)
+                AppLog.w(TAG, "artwork ${i + 1} of ${list.size} wasn't exported as $format: $why")
+            }
             written(i + 1)
         }
         files to mime
+    }
+
+    /**
+     * An artwork just opened to be exported from the gallery ([s]; null once it is closed): the
+     * card's Cancel reaches it, even one that came as it opened.
+     */
+    private fun openedToExport(s: CanvasSession?) {
+        galleryOpen = s
+        exportStops = if (s != null) ({ s.cancelExport() }) else null
+        if (s != null && exportCancelled) s.cancelExport()
     }
 
     /**
@@ -3638,17 +4206,32 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * size, kept at [quality]); one that can't be read is left out. Nothing if cancelled or none
      * could be written. [written] hears how many are done after each.
      */
-    private fun groupPdf(list: List<Artwork>, out: File, quality: Int, written: (Int) -> Unit): List<File> =
+    private fun groupPdf(list: List<Artwork>, out: File, quality: Int, missed: MutableList<String>?, written: (Int) -> Unit): List<File> =
         runCatching {
             io.github.artcraftandroid.procraft.core.PdfBook.create(out.path, quality.coerceIn(1, 100).toUByte()).use { book ->
                 for ((i, a) in list.withIndex()) {
                     // left unfinished, the book leaves nothing
                     if (exportCancelled) return@runCatching emptyList<File>()
-                    runCatching { CanvasSession.open(a.dir.path).use { s -> if (s.prepareOffscreen()) book.add(s) } }
-                        .onFailure { AppLog.e("ProCraft", "a page of a PDF", it) }
+                    exportStage = "page ${i + 1} of ${list.size}"
+                    val added = runCatching {
+                        CanvasSession.open(a.dir.path).use { s ->
+                            s.resetExportProgress()
+                            openedToExport(s)
+                            try {
+                                if (!s.prepareOffscreen()) error("its canvas couldn't be made (the lines above say why)")
+                                book.add(s)
+                            } finally {
+                                openedToExport(null)
+                            }
+                        }
+                    }
+                    added.exceptionOrNull()?.takeIf { !exportCancelled }?.let {
+                        missed?.add(a.name)
+                        AppLog.e("ProCraft", "page ${i + 1} of ${list.size} of a PDF", it)
+                    }
                     written(i + 1)
                 }
-                if (book.pages() == 0u) return@runCatching emptyList<File>()
+                if (exportCancelled || book.pages() == 0u) return@runCatching emptyList<File>()
                 book.finish()
                 listOf(out)
             }
@@ -3663,8 +4246,23 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             exportingFromGallery = true
             val s = session ?: return@openArtwork
             viewModelScope.launch {
-                while (session === s && !s.canvasMade()) kotlinx.coroutines.delay(16)
-                if (session === s) animatedExport = kind
+                val started = android.os.SystemClock.uptimeMillis()
+                while (session === s && !s.canvasMade()) {
+                    // one never made (its device lost, or no memory for it) is told, and the
+                    // gallery comes back, rather than the artwork shown with no export for good
+                    val waited = android.os.SystemClock.uptimeMillis() - started
+                    if (waited > CANVAS_WAIT_MS) {
+                        AppLog.w(TAG, "the animated export ($kind) given up on: the artwork's canvas wasn't made in $waited ms")
+                        showNotice(tr("This artwork can't be exported."), warning = true)
+                        endAnimatedExport()
+                        return@launch
+                    }
+                    kotlinx.coroutines.delay(16)
+                }
+                if (session === s) {
+                    AppLog.i(TAG, "the animated export ($kind) shows: the artwork's canvas made in ${android.os.SystemClock.uptimeMillis() - started} ms")
+                    animatedExport = kind
+                }
             }
         }
     }
@@ -3787,6 +4385,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     resumeTracking()
                     leaveUnsaved = LeaveUnsaved(outcome.title, outcome.message, then)
                 }
+                is io.github.artcraftandroid.procraft.core.Leaving.Lost -> {
+                    // the graphics stopped: nothing more can be saved, nor would staying save it; left
+                    // as last saved (its folder never written over), and said so once
+                    leave(s, dir, saved = false, then)
+                    message = outcome.message
+                }
             }
         }
     }
@@ -3821,14 +4425,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             val shown = Artwork(d, "", info.width.toInt(), info.height.toInt(), 0, turns)
             thumbBoxAt[d.name]?.let { io.github.artcraftandroid.procraft.ui.fittedIn(it, shown.ratio) } ?: thumbAt[d.name]
         }
-        galleryZoom = cell?.let { c ->
-            val picture = s.canvasThumbnail(CLOSING_PICTURE_SIDE.toUInt())?.let { t ->
-                val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
-                bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
-                bitmap.asImageBitmap()
-            }
-            GalleryZoom(c, canvasPlace(s, s.viewMatrix()), opening = false, picture = picture, turns = turns)
+        // the canvas as it is left: what the gallery zooms out of, and once saved the artwork's thumbnail until its file
+        // is read (unturned: a thumbnail is turned as it shows)
+        val meanwhile = saved && dir != null && turns == 0
+        val picture = if (cell == null && !meanwhile) null else s.canvasThumbnail(CLOSING_PICTURE_SIDE.toUInt())?.let { t ->
+            val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
+            bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
+            bitmap.asImageBitmap()
         }
+        galleryZoom = cell?.let { c -> GalleryZoom(c, canvasPlace(s, s.viewMatrix()), opening = false, picture = picture, turns = turns) }
+        if (meanwhile && picture != null) io.github.artcraftandroid.procraft.ui.showThumbnailMeanwhile(File(dir, "thumbnail.png").path, picture)
         // a plugin's panel goes with the artwork it was open over
         closePluginPanel()
         val lapse = timeLapse
@@ -3841,18 +4447,30 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         closingSaves.incrementAndGet()
         viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) {
-                    // (saved: its autosave ended already; left without saving: it ends now)
-                    s.stopAutosave()
-                    // its memory free at once, not when the object is collected
-                    s.releaseCanvas()
-                    // the frames it recorded made into one more video, their pictures then gone, as
-                    // the artwork file keeps a time-lapse
-                    lapse?.let {
-                        if (saved) runCatching { it.forPackage() }
-                        it.close()
-                    }
-                }
+                backInGallery(
+                    saved,
+                    list = {
+                        val entries = withContext(Dispatchers.IO) { store.list(openStack?.dir ?: store.root) }
+                        if (screen == Screen.GALLERY) {
+                            galleryEntries = entries
+                            artworks = entries.filterIsInstance<Artwork>()
+                        }
+                    },
+                    tidy = {
+                        withContext(Dispatchers.IO) {
+                            // (saved: its autosave ended already; left without saving: it ends now)
+                            s.stopAutosave()
+                            // its memory free at once, not when the object is collected
+                            s.releaseCanvas()
+                            // the frames it recorded made into one more video, their pictures then gone, as
+                            // the artwork file keeps a time-lapse
+                            lapse?.let {
+                                if (saved) runCatching { it.forPackage() }
+                                it.close()
+                            }
+                        }
+                    },
+                )
             } finally {
                 closingSaves.decrementAndGet()
             }
@@ -3920,14 +4538,24 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun systemTookFingers() {
         if (!fingersTakenTold.first()) return
-        showNotice("The tablet took that three-finger touch: turn off its three-finger screenshot to use three fingers here.", warning = true)
+        showNotice(tr("The tablet took that three-finger touch: turn off its three-finger screenshot to use three fingers here."), warning = true)
     }
 
     /** The canvas view's ear for a pen's side button that comes as a key (true: the second), and what it did. */
     var penKeyHeard: ((second: Boolean, action: PenKeyAction) -> Unit)? = null
 
+    /** When the pen's last event came over the canvas (the input clock, milliseconds; never: 0), for the log to tell a key that comes with it near. */
+    var penHeardAt = 0L
+
     /** The canvas view's touch input, for what covers the canvas and passes its touches on (the guide editor). */
     var canvasTouch: ((android.view.MotionEvent) -> Boolean)? = null
+
+    /**
+     * The canvas view's input for a touch it joins late (see [JoinedTouch]): one whose first
+     * pointer went down elsewhere (holding the modify button), which the view holding the canvas
+     * never passes on.
+     */
+    var canvasJoined: ((android.view.MotionEvent) -> Unit)? = null
 
     /**
      * Hides the system's bars again (set by the activity). A drag down from the top bar can show
@@ -3946,14 +4574,30 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The modify button tapped: what Tap □ is set to do (open or close the eyedropper at first). */
     fun tapModify() {
-        when (gestures.purposeOf(Trigger.TAP_MODIFY)) {
-            GesturePurpose.EYEDROPPER -> pickNext = !pickNext
-            GesturePurpose.QUICKMENU -> toggleQuickMenu(Offset(screenCentre.x, screenCentre.y))
-            GesturePurpose.COPY_PASTE -> copyPasteOpen = true
-            GesturePurpose.QUICKSHAPE -> quickShapeLast()
-            else -> Unit
+        when (gestures.modifyTap()) {
+            io.github.artcraftandroid.procraft.core.ModifyTap.EYEDROPPER -> pickNext = !pickNext
+            io.github.artcraftandroid.procraft.core.ModifyTap.ASSIST -> toggleLayerAssist()
+            io.github.artcraftandroid.procraft.core.ModifyTap.QUICK_MENU -> toggleQuickMenu(Offset(screenCentre.x, screenCentre.y))
+            io.github.artcraftandroid.procraft.core.ModifyTap.COPY_PASTE -> copyPasteOpen = true
+            io.github.artcraftandroid.procraft.core.ModifyTap.QUICK_SHAPE -> quickShapeLast()
+            io.github.artcraftandroid.procraft.core.ModifyTap.NOTHING -> Unit
         }
     }
+
+    /** The current layer's drawing assist turned over (Tap □ set to it), said under the top bar. */
+    private fun toggleLayerAssist() {
+        val s = session ?: return
+        showDone(s.toggleLayerAssist())
+        guide = s.guide()
+        refresh()
+    }
+
+    /**
+     * Whether the modify button shows lit: while the eyedropper its tap opened waits, and, Tap □ set
+     * to drawing assist, while the current layer is assisted.
+     */
+    val modifyLit: Boolean
+        get() = io.github.artcraftandroid.procraft.core.modifyLit(gestures.modifyTap(), pickNext, layers.any { it.current && it.assisted })
 
     /** □ is held down: a canvas touch now does what □ + Touch (or □ + Pen) is set to. */
     var modifyHeld = false
@@ -4093,8 +4737,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 }.isSuccess
                 val signed = runCatching { io.github.artcraftandroid.procraft.core.writeSignature(dir.path, signature) }.isSuccess
                 when {
-                    !photoKept -> "The photo couldn't be kept."
-                    !signed -> "The signature couldn't be kept."
+                    !photoKept -> tr("The photo couldn't be kept.")
+                    !signed -> tr("The signature couldn't be kept.")
                     else -> null
                 }
             }
@@ -4174,6 +4818,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (!brushesLoaded) loadBrushes(s)
         s.useColourHistory(colourHistory)
         session = s
+        reopenedSeen = s.reopenedAfterLoss()
         val model = s.modelInfo()
         modelOpen = model != null
         textureSets = model?.textureSets ?: emptyList()
@@ -4207,7 +4852,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         activeSince = android.os.SystemClock.elapsedRealtime()
         thumbnails.clear()
         thumbnailVersions.clear()
-        letGoOfPreviews()
+        keepPreviewsStillLooking(s)
         panel = Panel.NONE
         barsHidden = false
         restoreReference(s)
@@ -4310,6 +4955,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         guide = session?.setGuideLook(opacity ?: g.opacity, thickness ?: g.thickness, size ?: g.size, hue ?: g.hue)
     }
 
+    /** The shown grid's size slider moved to [at] (0..1): the core makes it a size. */
+    fun setGuideSizeSlider(at: Float) {
+        guide = session?.setGuideSizeSlider(at)
+    }
+
     /** The shown grid's size typed on its keypad: [typed] so far, in [unit]. It changes at once. */
     fun setGuideLength(typed: String, unit: GuideUnit) {
         guide = session?.setGuideLength(typed, unit)
@@ -4353,7 +5003,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
         val copied = session?.copyLayer()
         closePanels()
-        if (copied != null) showDone("Layer copied")
+        if (copied != null) showDone(tr("Layer copied"))
         return copied
     }
 
@@ -4365,7 +5015,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             val copied = withContext(Dispatchers.IO) { runCatching { s.copyCanvas() }.getOrNull() }
             clipboard = copied ?: clipboard
             offerPaste()
-            if (copied != null) showDone("Canvas copied")
+            if (copied != null) showDone(tr("Canvas copied"))
         }
     }
 
@@ -4384,7 +5034,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val cut = session?.cutLayer()
         closePanels()
         refresh()
-        if (cut != null) showDone("Layer cut")
+        if (cut != null) showDone(tr("Layer cut"))
         return cut
     }
 
@@ -4436,8 +5086,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** A copy ([image]) on a new layer; a [private] one is left out of the gallery's thumbnail. */
-    private fun paste(image: io.github.artcraftandroid.procraft.core.ThumbnailImage, private: Boolean) {
+    /**
+     * A copy ([image]) on a new layer, ready to move (Transform on) as a picture brought in is; a
+     * [private] one is left out of the gallery's thumbnail. A copy of what is selected put back at
+     * once ([fromSelection]: Cut & Paste, Duplicate) is named for it and just placed.
+     */
+    private fun paste(image: io.github.artcraftandroid.procraft.core.ThumbnailImage, private: Boolean, fromSelection: Boolean = false) {
         val s = session
         // on a model it is placed on the surface, not in the texture
         if (s != null && modelOpen && !modelFlat) {
@@ -4455,10 +5109,18 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             }
             return
         }
-        if ((if (private) s?.pastePrivate(image) else s?.paste(image)) == null) message = noRoom()
+        // a move under way is kept first: the new layer is what moves next
+        if (!fromSelection && transforming) endTransform(true)
+        val pasted = when {
+            fromSelection -> s?.pasteFromSelection(image)
+            private -> s?.pastePrivate(image)
+            else -> s?.paste(image)
+        }
+        if (pasted == null) message = noRoom()
         closePanels()
         refresh()
         if (layersShown) refreshThumbnails()
+        if (pasted != null && !fromSelection) toggleTransform()
     }
 
     /** Layer Select: the layers drawn under a point (top first), listed there to choose from. */
@@ -4482,7 +5144,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             val ids = withContext(Dispatchers.Default) { s.layersAt(at.x, at.y) }
             if (session !== s) return@launch
             if (ids.isEmpty()) {
-                message = "Nothing is drawn there."
+                message = tr("Nothing is drawn there.")
                 return@launch
             }
             selectLayer(ids.first())
@@ -4548,7 +5210,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             chooseBrush(it)
             return
         }
-        quickMenuSlots.getOrNull(i)?.let { runQuickAction(it, at) }
+        quickMenuSlots.getOrNull(i)?.let { runQuickByPerson(it, at) }
     }
 
     /** Adds a menu ("QuickMenu N", every button No Action) and shows it; the active one stays until a menu is chosen. Returns its index. */
@@ -4647,6 +5309,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val nudges = transforming || takenBox.isNotEmpty()
         val shortcut = plugins.keyShortcut(name, command, shift, alt, nudges) ?: return pluginPress(press, repeat)
         if (repeat && !movesView(shortcut)) return false
+        throughPlugins(io.github.artcraftandroid.procraft.core.AppCommand.Key(shortcut)) { runKeyShortcut(shortcut) }
+        return true
+    }
+
+    /** Does what keyboard shortcut [shortcut] says: a key pressed, or a plugin running its command. */
+    private fun runKeyShortcut(shortcut: KeyShortcut) {
         when (shortcut) {
             KeyShortcut.Undo -> undo()
             KeyShortcut.Redo -> redo()
@@ -4688,7 +5356,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 followView()
             }
         }
-        return true
     }
 
     /** A press none of the app's shortcuts take, as a plugin gives it one of its switches (flipped, kept as the card keeps it) or actions (run as its row runs it); false if no plugin's. */
@@ -4732,6 +5399,23 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (screen != Screen.CANVAS || session == null) return false
         if (down) modifyPressed() else modifyReleased(true)
         return true
+    }
+
+    /** Does [a] as a person asked for it (a QuickMenu button, a pen's button) at window point [at]: through the plugins stepping in on the app's commands. */
+    fun runQuickByPerson(a: QuickAction, at: Offset) =
+        throughPlugins(io.github.artcraftandroid.procraft.core.AppCommand.Quick(a, at.x, at.y)) { runQuickAction(a, at) }
+
+    /** Undo as a person asked for it (a two-finger tap, a button): through the plugins stepping in on the app's commands, as Undo's QuickMenu button. */
+    fun undoByPerson() = throughPlugins(io.github.artcraftandroid.procraft.core.AppCommand.Quick(QuickAction.UNDO, 0f, 0f)) { undo() }
+
+    /** Redo as a person asked for it (a three-finger tap, a button): through the plugins stepping in on the app's commands, as Redo's QuickMenu button. */
+    fun redoByPerson() = throughPlugins(io.github.artcraftandroid.procraft.core.AppCommand.Quick(QuickAction.REDO, 0f, 0f)) { redo() }
+
+    /** A command a person ran ([run] does it): the plugins stepping in on it told, and the app's own done unless one replaced it (then it comes back with the plugins' commands if it goes ahead after all). */
+    private fun throughPlugins(command: io.github.artcraftandroid.procraft.core.AppCommand, run: () -> Unit) {
+        if (!plugins.dispatch(command)) return
+        run()
+        plugins.commandDone(command)
     }
 
     /** Does [a], a QuickMenu button opened at window point [at]. */
@@ -4886,6 +5570,37 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleQuickMenu(at: Offset) {
         if (quickMenuAt == null) quickMenuShown = quickMenuActive
         quickMenuAt = if (quickMenuAt == null) at else null
+        quickMenuAimed = null
+    }
+
+    /**
+     * Where the QuickMenu's ring is drawn while its buttons take aim (none while a button's Set
+     * Action or the menus' list shows): set by the ring as it lays out.
+     */
+    var quickRing: QuickRing? = null
+
+    /** The button the touch that opened the QuickMenu aims at (it shows pressed). */
+    var quickMenuAimed by mutableStateOf<Int?>(null)
+        private set
+
+    /** The touch that opened the QuickMenu, still down, is at window point [at]. */
+    fun aimQuickMenu(at: Offset) {
+        val opened = quickMenuAt
+        quickMenuAimed = if (opened == null) null else quickRing?.aim(at, opened)
+    }
+
+    /**
+     * That touch let go at window point [at]: the button it aims at is tapped, which closes the
+     * menu; aiming at none (a tap), the menu stays open. Called off ([run] false), nothing is tapped.
+     */
+    fun quickMenuLetGo(at: Offset, run: Boolean) {
+        aimQuickMenu(at)
+        val slot = quickMenuAimed.takeIf { run }
+        quickMenuAimed = null
+        val opened = quickMenuAt ?: return
+        if (slot == null) return
+        quickMenuAt = null
+        runQuickSlot(slot, opened)
     }
 
     /** The Copy & Paste panel (three fingers swiped down) is open. */
@@ -4893,13 +5608,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Cut & Paste: what is selected (or the layer) cut out and put back as a new layer; what is on the clipboard stays there. */
     fun cutAndPaste() {
-        layerCut()?.let { paste(it, private = false) }
+        layerCut()?.let { paste(it, private = false, fromSelection = true) }
     }
 
     /** Duplicate: the selection copied to a new layer (what is on the clipboard stays there), or without one the current layer. */
     fun duplicateCurrent() {
         if (hasSelection) {
-            layerCopied()?.let { paste(it, private = false) }
+            layerCopied()?.let { paste(it, private = false, fromSelection = true) }
         } else {
             layers.firstOrNull { it.current }?.let(::duplicate)
         }
@@ -4965,18 +5680,18 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             val done = bytes?.let { withContext(Dispatchers.Default) { runCatching { s.insertGifFrames(it, private) }.getOrNull() } }
             if (done != null) {
                 if (done.added == 0u) {
-                    message = if (done.full) noRoom() else "This picture can't be opened."
+                    message = if (done.full) noRoom() else tr("This picture can't be opened.")
                     return false
                 }
                 refresh()
-                showDone("Frames saved to timeline")
+                showDone(tr("Frames saved to timeline"))
                 if (done.full) message = noRoom()
                 return !done.full
             }
         }
         val image = withContext(Dispatchers.IO) { decodePicture(uri, io.github.artcraftandroid.procraft.ui.CanvasSpace.p3) }
         if (image == null) {
-            message = "This picture can't be opened."
+            message = tr("This picture can't be opened.")
             return false
         }
         // on a model it is placed on the surface, not in the texture
@@ -5052,7 +5767,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     val frame = retriever.getFrameAtTime(us, android.media.MediaMetadataRetriever.OPTION_CLOSEST) ?: continue
                     val image = frameImage(frame)
                     frame.recycle()
-                    if (s.insertImage(image, private) == null) {
+                    if (s.insertFrame(image, private) == null) {
                         full = true
                         break
                     }
@@ -5065,11 +5780,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         if (added == 0) {
-            message = if (full) noRoom() else "This video can't be opened."
+            message = if (full) noRoom() else tr("This video can't be opened.")
             return false
         }
         if (animation == null || animation?.pages == true) changeAnimationAssist(true) else refresh()
-        showDone("Frames saved to timeline")
+        showDone(tr("Frames saved to timeline"))
         if (full) message = noRoom()
         return true
     }
@@ -5103,8 +5818,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val resolver = getApplication<Application>().contentResolver
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > MAX_PICTURE) sample *= 2
+        val sample = halvingsToFit(bounds.outWidth, bounds.outHeight, MAX_PICTURE)
         val options = BitmapFactory.Options().apply {
             inSampleSize = sample
             inPremultiplied = false
@@ -5119,27 +5833,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     // QuickShape
 
-    /** What a stroke snapped to, for the band under the top bar. */
-    private fun snappedTo(kind: QuickShapeKind): String = "Snapped to " + when (kind) {
-        QuickShapeKind.LINE -> "a line"
-        QuickShapeKind.POLYLINE -> "a polyline"
-        QuickShapeKind.ARC -> "an arc"
-        QuickShapeKind.CURVE -> "a curve"
-        QuickShapeKind.ELLIPSE -> "an ellipse"
-        QuickShapeKind.CIRCLE -> "a circle"
-        QuickShapeKind.TRIANGLE -> "a triangle"
-        QuickShapeKind.EQUILATERAL_TRIANGLE -> "an equilateral triangle"
-        QuickShapeKind.QUADRILATERAL -> "a quadrilateral"
-        QuickShapeKind.RECTANGLE -> "a rectangle"
-        QuickShapeKind.SQUARE -> "a square"
-    }
-
     /** The stroke held still snapped to a shape (the canvas's touches did it). */
     fun quickShapeSnapped() {
         val info = session?.quickshapeInfo() ?: return
         quickShape = info
         quickShapeEditing = false
-        showDone(snappedTo(info.kind))
+        showDone(quickshapeSnappedNotice(info.kind))
     }
 
     /** The snapped shape changed (dragged, or a finger down while it is held). */
@@ -5165,7 +5864,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val info = session?.quickshapeLast() ?: return
         quickShape = info
         quickShapeEditing = false
-        showDone(snappedTo(info.kind))
+        showDone(quickshapeSnappedNotice(info.kind))
         refreshFlags()
     }
 
@@ -5220,10 +5919,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (panel == Panel.BRUSHES) panel = Panel.NONE
         showDone(
             when (target) {
-                ToolKind.PAINT -> "Painting"
-                ToolKind.SMUDGE -> "Smudging"
-                ToolKind.ERASE -> "Erasing"
-            } + " with the current brush",
+                ToolKind.PAINT -> tr("Painting with the current brush")
+                ToolKind.SMUDGE -> tr("Smudging with the current brush")
+                ToolKind.ERASE -> tr("Erasing with the current brush")
+            },
         )
     }
 
@@ -5327,10 +6026,17 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile
     private var exportCancelled = false
 
-    /** The export card's Cancel: the export stops, and nothing is shared. */
+    /** The exports, one at a time, each apart from its card (see [ExportRunner]). */
+    private val exports = ExportRunner(viewModelScope, { AppLog.i(TAG, it) })
+
+    /** The stage an export made here (not by the core) is at, for the log. */
+    @Volatile
+    private var exportStage = ""
+
+    /** The export card's Cancel: the card goes at once, the export stops, and nothing is shared. */
     fun cancelExport() {
         exportCancelled = true
-        exportStops?.invoke()
+        exports.cancel()
     }
 
     /**
@@ -5346,36 +6052,56 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             AppLog.i(TAG, "a time-lapse export asked while another export runs: not begun")
             return null
         }
+        if (exports.busy) {
+            AppLog.i(TAG, "a time-lapse export asked while the one before still ends: not begun")
+            showNotice(EXPORT_STILL_ENDING, warning = true)
+            return null
+        }
         timeLapseExporting = true
         exportCancelled = false
+        exportStage = ""
         exportShown = ExportShown(0f)
         try {
-            val made = withContext(Dispatchers.IO) {
-                val dir = File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }
-                val base = io.github.artcraftandroid.procraft.core.exportFileName(s.name(), false)
-                val out = File(dir, "$base.mp4")
-                out.delete()
-                var shownAt = -1
-                val ok = runCatching {
-                    t.export(out, seconds) { done ->
-                        // a step a hundredth, so the card isn't redrawn for every frame
-                        val step = (done * 100).toInt()
-                        if (step != shownAt) {
-                            shownAt = step
-                            exportShown = ExportShown(done)
+            // (how far it has come, a step a hundredth, read by the card as the runner asks)
+            var done = 0f
+            val ended = exports.run(
+                "time-lapse",
+                progress = { done },
+                stage = { exportStage },
+                shown = { exportShown = ExportShown(it) },
+                stop = { exportCancelled = true },
+                discard = { it.delete() },
+            ) {
+                withContext(Dispatchers.IO) {
+                    val dir = File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }
+                    val base = io.github.artcraftandroid.procraft.core.exportFileName(s.name(), false)
+                    val out = File(dir, "$base.mp4")
+                    out.delete()
+                    val ok = runCatching {
+                        t.export(out, seconds) { now ->
+                            done = (now * 100).toInt() / 100f
+                            exportStage = "making the video (${(now * 100).toInt()}%)"
+                            !exportCancelled
                         }
-                        !exportCancelled
-                    }
-                }.onFailure { AppLog.e(TAG, "exporting the time-lapse", it) }.getOrDefault(false)
-                out.takeIf { ok }
+                    }.onFailure { AppLog.e(TAG, "exporting the time-lapse", it) }.getOrDefault(false)
+                    // (a video cut short by Cancel, or none: never left behind)
+                    if (!ok || exportCancelled) out.delete()
+                    out.takeIf { ok && !exportCancelled }
+                }
+            } ?: return null
+            when (ended) {
+                is ExportRunner.Ended.Cancelled -> return null.also { AppLog.i(TAG, "the time-lapse export was cancelled at ${ended.stage.ifEmpty { "its start" }} after ${ended.ms} ms: its card went at once") }
+                is ExportRunner.Ended.Stuck -> return null.also { showNotice(EXPORT_STUCK, warning = true) }
+                else -> {}
             }
-            if (exportCancelled) return null.also { AppLog.i(TAG, "the time-lapse export was cancelled") }
+            if (exportCancelled) return null.also { (ended as? ExportRunner.Ended.Made)?.value?.delete() }
+            val made = (ended as? ExportRunner.Ended.Made)?.value
             if (made == null) {
                 // which of the three: they are different faults, in a report too
                 val why = withContext(Dispatchers.IO) {
                     when {
-                        t.frame(0)?.also { it.recycle() } != null -> "The time-lapse video couldn't be made."
-                        t.kept(0) -> "The time-lapse can't be read on this device."
+                        t.frame(0)?.also { it.recycle() } != null -> tr("The time-lapse video couldn't be made.")
+                        t.kept(0) -> tr("The time-lapse can't be read on this device.")
                         else -> TIME_LAPSE_MISSING
                     }
                 }
@@ -5384,7 +6110,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 return null
             }
             // frames left in their place, not left out silently
-            if (t.unread > 0) showNotice("${t.unread} frames of the time-lapse can't be read on this device: the one before each shows in its place.", warning = true)
+            if (t.unread > 0) showNotice(tr("{0} frames of the time-lapse can't be read on this device: the one before each shows in its place.", t.unread), warning = true)
             // a copy for the folder a plugin keeps them in, if one does
             plugins.videoExported(made.path, s.name())
             // full, then the check drawn in it before the card goes
@@ -5420,13 +6146,37 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** While a corner or side of the frame is dragged: the size it frames, by the touch. */
     var cropReadout by mutableStateOf<io.github.artcraftandroid.procraft.core.CropReadout?>(null)
         private set
+    /**
+     * While the frame is dragged with snapping on: the lines it lies on, across the canvas (x0, y0,
+     * x1, y1 in turn, window pixels), each running on [cropSnapFade] window pixels past both ends.
+     */
+    var cropSnapLines by mutableStateOf<List<Float>>(emptyList())
+        private set
+    var cropSnapFade by mutableStateOf(0f)
+        private set
+    /** The window outside the frame (convex polygons, x and y in turn, window pixels), darkened by [cropVeilColour]. */
+    var cropVeil by mutableStateOf<List<List<Float>>>(emptyList())
+        private set
+    var cropVeilColour by mutableStateOf(0)
+        private set
+    /** The frame where it reaches past the canvas (convex polygons), in the background's colour [cropSurroundColour]: the canvas as it would grow. */
+    var cropSurround by mutableStateOf<List<List<Float>>>(emptyList())
+        private set
+    var cropSurroundColour by mutableStateOf(0)
+        private set
 
     /** The crop as the core has it now. */
     private fun readCrop() {
         val c = session?.cropShown()
         cropRect = c?.let { androidx.compose.ui.geometry.Rect(it.x, it.y, it.x + it.width, it.y + it.height) }
         cropReadout = c?.readout
+        cropSnapLines = c?.snapLines ?: emptyList()
+        cropVeil = c?.veil ?: emptyList()
+        cropSurround = c?.surround ?: emptyList()
         if (c == null) return
+        cropVeilColour = c.veilColour.toInt()
+        cropSurroundColour = c.surroundColour.toInt()
+        cropSnapFade = c.snapFade
         cropAngle = c.angle
         cropResample = c.resample
         cropSize = c.sizeWidth.toInt() to c.sizeHeight.toInt()
@@ -5443,40 +6193,30 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The canvas's size, pixels. */
     fun canvasSize(): Pair<Int, Int> = session?.info()?.let { it.width.toInt() to it.height.toInt() } ?: (0 to 0)
 
-    fun beginCrop() {
+    fun beginCrop() = startCrop(reset = false)
+
+    /** Reset: as Crop and Resize starts, but snapping stays as it is. */
+    fun resetCrop() = startCrop(reset = true)
+
+    private fun startCrop(reset: Boolean) {
         closePanels()
         val (w, _) = canvasSize()
         if (w == 0) return
         // the canvas fitted to the screen and shrunk, in the middle, so the frame's handles are clear
-        session?.cropBegin()
+        if (reset) session?.cropReset() else session?.cropBegin()
         refreshView()
         followView()
         readCrop()
         cropSettingsOpen = false
     }
 
-    fun resetCrop() = beginCrop()
+    /** The canvas's touches moved the crop's frame or let it go (they drag it; two fingers move the canvas with it). */
+    fun cropTouched() = readCrop()
 
-    /** A press on the frame at window point [at]: near a corner or a side's middle it takes that, else the whole frame. */
-    fun cropPress(at: Offset) {
-        session?.cropPress(at.x, at.y)
-        readCrop()
-    }
-
-    /** The drag on the frame reached window point [at]. */
-    fun cropDrag(at: Offset) {
-        session?.cropDrag(at.x, at.y)
-        readCrop()
-    }
-
-    fun cropRelease() {
-        session?.cropRelease()
-        readCrop()
-    }
-
+    /** The turn: the picture turns under the frame, which stays where it shows. */
     fun changeCropAngle(radians: Float) {
         session?.cropSetAngle(radians)
-        readCrop()
+        refreshView()
     }
 
     fun changeCropResample(on: Boolean) {
@@ -5789,7 +6529,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     }.getOrNull()
                 }
                 if (image == null) {
-                    message = "This picture can't be opened."
+                    logRefused("Insert a picture (picker)", uri, null, withContext(Dispatchers.IO) { fileName(uri) }, listOf("pictures"), "a picture that can't be decoded")
+                    message = tr("This picture can't be opened.")
                 } else if (s != null && session === s) {
                     stopReading()
                     this@ReferenceWindow.image = image.asImageBitmap()
@@ -6021,7 +6762,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     private var textBeforeStyle: TextInfo? = null
 
     /** The canvas's dots per inch. */
-    fun canvasDpi(): Float = session?.info()?.dpi?.coerceAtLeast(1f) ?: 132f
+    fun canvasDpi(): Float = session?.info()?.dpi?.takeIf { it.isFinite() }?.coerceAtLeast(1f) ?: 132f
 
     fun openTextStyle() {
         textBeforeStyle = textInfo
@@ -6044,7 +6785,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (part.isEmpty()) return
         // a system clipboard that refuses it: the words stay where they are, cut or not
         if (runCatching { systemClipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Text", part)) }.isFailure) {
-            showNotice("The system clipboard didn't take the text.", warning = true)
+            showNotice(tr("The system clipboard didn't take the text."), warning = true)
             return
         }
         if (cut) changeTextField(TextFieldValue(v.text.removeRange(sel.min, sel.max), TextRange(sel.min)))
@@ -6064,7 +6805,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             val families = withContext(Dispatchers.IO) { uris.mapNotNull { importFont(it) } }
             val family = families.firstOrNull() ?: return@launch
             restyleText(TextStyleChange.Font(family))
-            showDone(if (families.size > 1) "Fonts imported" else "Font imported")
+            showDone(if (families.size > 1) tr("Fonts imported") else tr("Font imported"))
         }
     }
 
@@ -6094,7 +6835,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // a medium sans, sized and placed as new text looks on screen (above the keyboard, about
         // a quarter of the way down)
         var info = TextInfo(
-            text = "Text", font = "sans-serif", style = "Medium",
+            text = tr("Text"), font = "sans-serif", style = TextRenderer.medium.name,
             size = 0f,
             kerning = 0f, tracking = 0f, leading = 0f, baseline = 0f, opacity = 1f,
             align = TextAlignment.CENTER, underline = false, outline = false, vertical = false, allCaps = false,
@@ -6110,12 +6851,28 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Edits a text layer's text again. */
-    fun editText(l: LayerInfo) {
+    fun editText(l: LayerInfo) = editTextOf(l.id)
+
+    private fun editTextOf(id: ULong) {
         val s = session ?: return
-        val info = s.layerText(l.id) ?: return
+        val info = s.layerText(id) ?: return
         closePanels()
-        s.textBegin(l.id, info) ?: return
+        s.textBegin(id, info) ?: return
         startText(info)
+    }
+
+    /**
+     * A stroke or tap on a text layer lifted (the shared core decides what it touched): on text, [edit] is that
+     * text's layer, made current if it isn't, and its text is edited; elsewhere it asks to rasterize the current
+     * layer, or a locked or hidden one says why it takes nothing.
+     */
+    fun textTouched(edit: ULong?) {
+        if (edit == null) {
+            if (currentTakesChanges(paint = true)) askRasterize = true
+            return
+        }
+        if (layers.firstOrNull { it.current }?.id != edit) selectLayer(edit)
+        editTextOf(edit)
     }
 
     /** Text layer [id] back in its box, selected but with the keyboard away (undo and redo of it). */
@@ -6321,7 +7078,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     fun rasterize(l: LayerInfo) {
         layerChange { it.rasterizeLayer(l.id) }
-        showDone(if (l.text) "Text rasterized" else "Layer rasterized", warning = true)
+        showDone(if (l.text) tr("Text rasterized") else tr("Layer rasterized"), warning = true)
     }
 
     /**
@@ -6341,9 +7098,19 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The studio is open on a brush just made: cancelling throws it away. */
     private var studioNew = false
 
-    /** After a change to the library: read it again, keep it, and draw previews again (they go by place). */
-    private fun libraryChanged() {
+    /**
+     * After a change to the library: read it again, keep it, and draw previews again (they go by place); or, with the
+     * core's [moved] places of a drop, keep each sample stroke with its brush (a copy its original's), drawing none again.
+     */
+    private fun libraryChanged(moved: List<io.github.artcraftandroid.procraft.core.BrushPlaceChange>? = null) {
         val s = session ?: return
+        // the strokes going with their brushes, taken before they are let go
+        val key = { p: io.github.artcraftandroid.procraft.core.BrushPlace -> "${p.set}-${p.index}" }
+        val kept = moved?.let { changes ->
+            previewsAfterDrop(previewOrder.toList(), changes.map { key(it.was) to key(it.now) }).mapNotNull { (was, now) ->
+                previews[was]?.let { Triple(now, it, shadedNames[was] == true) to previewLooks[was] }
+            }
+        }
         // picks go by place, which may hold another brush now, and so do sample strokes being drawn
         pickedBrushes.clear()
         previewRound++
@@ -6354,6 +7121,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         recentBrushes = s.recentBrushes()
         readSliders()
         letGoOfPreviews()
+        kept?.forEach { (made, look) -> keepPreview(made.first, made.second, made.third, look) }
         keepBrushLibrary(s)
     }
 
@@ -6364,6 +7132,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deleteBrush(b: BrushInfo) {
         if (session?.deleteBrush(b.set, b.index) == true) libraryChanged()
+    }
+
+    /** The places in set [set] of the brushes that came with the app and are changed: their library rows offer Reset. */
+    fun resettableBrushes(set: Int): Set<UInt> = session?.resettableBrushes(set.toUInt())?.toSet() ?: emptySet()
+
+    /** A changed brush that came with the app back to how it came (its name kept); a tool using it paints so. */
+    fun resetBrush(b: BrushInfo) {
+        if (session?.resetBrush(b.set, b.index) != true) return
+        libraryChanged()
+        readSliders()
     }
 
     /** The brush whose name is being edited in place, from its menu (its place, "set-index"). */
@@ -6395,7 +7173,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         return set to index
     }
 
-    /** The picked brush becomes the current brush's second; a tool on either has the pair. Either a pair already: said so, nothing done. */
+    /** The picked brush becomes the current brush's second; a tool on either has the pair. Either a pair already, or one the app comes with: said so, nothing done. */
     fun combinePicked() {
         val s = session ?: return
         val c = currentBrush ?: return
@@ -6426,9 +7204,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * `brushDropPlace` says where).
      */
     fun dropBrushesOver(brushes: List<BrushInfo>, over: io.github.artcraftandroid.procraft.core.BrushDropOver) {
+        val s = session ?: return
         val first = brushes.firstOrNull() ?: return
         val indices = brushes.filter { it.set == first.set }.map { it.index }
-        if (session?.dropBrushesOver(first.set, indices, over) == true) libraryChanged()
+        // the sample strokes held go with their brushes, none drawn again (the rows would show blank meanwhile)
+        val kept = previews.keys.mapNotNull(::pickedPlace).map { (set, index) -> io.github.artcraftandroid.procraft.core.BrushPlace(set, index) }
+        libraryChanged(s.dropBrushesOverKeeping(first.set, indices, over, kept) ?: return)
     }
 
     /** A new brush at the top of the shown set, opened in the studio. */
@@ -6455,7 +7236,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var deletingLibrary by mutableStateOf<Int?>(null)
 
     /** The library in use's name, and its place. */
-    val libraryName: String get() = brushLibraries.firstOrNull { it.current }?.name ?: "Brush library"
+    val libraryName: String get() = brushLibraries.firstOrNull { it.current }?.name ?: tr("Brush library")
     val libraryPlace: Int get() = brushLibraries.indexOfFirst { it.current }.coerceAtLeast(0)
 
     private fun readLibraries() {
@@ -6495,7 +7276,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val ok = withContext(Dispatchers.IO) { brushLibraryWrites.withLock { runCatching { work(s) }.getOrDefault(false) } }
             if (!ok) message = failure
-            if (ok && changed) {
+            if (ok && changed && session === s) {
                 libraryChanged()
                 shownSet = currentBrush?.set?.toInt()?.coerceIn(0, (brushSets.size - 1).coerceAtLeast(0)) ?: 0
             }
@@ -6507,26 +7288,26 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun openLibrary(i: Int) {
         showingLibraries = false
         if (brushLibraries.getOrNull(i)?.current == true) return
-        libraryWork(true, "This library can't be opened.") { it.openBrushLibrary(i.toUInt()) }
+        libraryWork(true, tr("This library can't be opened.")) { it.openBrushLibrary(i.toUInt()) }
     }
 
     fun renameLibrary(i: Int, name: String) {
         renamingLibrary = null
         if (name.isBlank() || brushLibraries.getOrNull(i)?.name == name.trim()) return
-        libraryWork(false, "The library couldn't be renamed.") { it.renameBrushLibrary(i.toUInt(), name) }
+        libraryWork(false, tr("The library couldn't be renamed.")) { it.renameBrushLibrary(i.toUInt(), name) }
     }
 
-    fun newLibrary() = libraryWork(false, "A new library couldn't be made.") { it.newBrushLibrary() != null }
+    fun newLibrary() = libraryWork(false, tr("A new library couldn't be made.")) { it.newBrushLibrary() != null }
 
-    fun duplicateLibrary(i: Int) = libraryWork(false, "The library couldn't be copied.") { it.duplicateBrushLibrary(i.toUInt()) != null }
+    fun duplicateLibrary(i: Int) = libraryWork(false, tr("The library couldn't be copied.")) { it.duplicateBrushLibrary(i.toUInt()) != null }
 
     fun deleteLibrary(i: Int) {
         deletingLibrary = null
-        libraryWork(brushLibraries.getOrNull(i)?.current == true, "The library couldn't be deleted.") { it.deleteBrushLibrary(i.toUInt()) }
+        libraryWork(brushLibraries.getOrNull(i)?.current == true, tr("The library couldn't be deleted.")) { it.deleteBrushLibrary(i.toUInt()) }
     }
 
     /** The library as it ships, back beside the others. */
-    fun restoreLibraries() = libraryWork(false, "The library couldn't be put back.") { it.restoreStockBrushLibrary() != null }
+    fun restoreLibraries() = libraryWork(false, tr("The library couldn't be put back.")) { it.restoreStockBrushLibrary() != null }
 
     /** A new set at the top of the library, shown, with its name ready to edit. */
     fun newBrushSet() {
@@ -6590,12 +7371,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             val written = withContext(Dispatchers.IO) {
                 runCatching { s.writeBrushFile(b.set, b.index, file.path) }.onFailure { AppLog.e(TAG, "sharing a brush", it) }.isSuccess
             }
-            if (!written) showNotice("This brush couldn't be shared.", warning = true)
+            if (!written) showNotice(tr("This brush couldn't be shared."), warning = true)
             return file.takeIf { written }
         }
         val set = shownSet.toUInt()
         val writing = io.github.artcraftandroid.procraft.core.BrushFileWriting()
-        return withCard("This brush set couldn't be shared.", writing::progress, writing::cancel) {
+        return withCard(tr("This brush set couldn't be shared."), writing::progress, writing::cancel, what = tr("brush set"), discard = { it.delete() }) {
             withContext(Dispatchers.IO) {
                 runCatching { s.writeBrushSetFile(set, file.path, writing) }
                     .onFailure { if (!exportCancelled) AppLog.e(TAG, "sharing a brush set", it) }
@@ -6610,10 +7391,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      */
     suspend fun libraryFileToShare(): File? {
         val s = session ?: return null
-        val safe = libraryName.replace(Regex("[^A-Za-z0-9 _-]"), "_").ifBlank { "Brushes" }
+        val safe = brushShareStem(libraryName).ifBlank { tr("Brushes") }
         val file = File(exportFolder(), "$safe.$BRUSH_LIBRARY_EXTENSION")
         val writing = io.github.artcraftandroid.procraft.core.BrushFileWriting()
-        return withCard("This library couldn't be shared.", writing::progress, writing::cancel) {
+        return withCard(tr("This library couldn't be shared."), writing::progress, writing::cancel, what = tr("brush library"), discard = { it.delete() }) {
             withContext(Dispatchers.IO) {
                 runCatching { s.writeBrushLibraryFile(file.path, writing) }
                     .onFailure { if (!exportCancelled) AppLog.e(TAG, "sharing a brush library", it) }
@@ -6634,16 +7415,82 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var pickBrushFile: (() -> Unit)? = null
 
     /**
+     * Prefs' Pocket / Full: the switch to the phone interface, given by the activity (an app with
+     * both); it hears the folder of the artwork that was open, saved and closed first. None given, no row.
+     */
+    var switchToPhone: ((String?) -> Unit)? = null
+
+    /**
+     * Leaves for the other interface: the artwork open saved and closed as the gallery's button
+     * closes it (a save that fails asks first: staying, nothing switches), then [then] hears its
+     * folder, none if the gallery showed.
+     */
+    fun leaveForSwitch(then: (String?) -> Unit) {
+        if (session == null) return then(null)
+        val dir = artworkDir?.path
+        closeArtwork { then(dir) }
+    }
+
+    /**
+     * Opens the artwork saved in [dir] (one the phone interface had open as it switched here) once
+     * the window has its size, as the Recent artwork widget's; nothing if it isn't in the gallery
+     * or one is open.
+     */
+    fun openFolder(dir: File) {
+        if (opening || session != null) return
+        viewModelScope.launch {
+            var waited = 0L
+            while (windowPx.width <= 1 && waited < WINDOW_WAIT_MS) {
+                kotlinx.coroutines.delay(CANVAS_POLL_MS)
+                waited += CANVAS_POLL_MS
+            }
+            val a = withContext(Dispatchers.IO) { store.artworkAt(dir) } ?: return@launch
+            openArtwork(a)
+        }
+    }
+
+    /**
      * A brush, set or library file from elsewhere, with the import card: it joins the library and
      * its set is shown, or comes in as a library of its own, in use (not if the card's Cancel was
      * tapped meanwhile).
      */
-    fun importBrushes(uri: android.net.Uri) {
+    /**
+     * The log told, in one line, of a file an import didn't take: [from] where it came from (the
+     * picker, a share, an open), its [name] and size, what its first bytes say it is (read from
+     * [file], else [uri]), which readers [tried] it and [why] it didn't come in. With [brushes],
+     * whether a plugin switched off reads that kind of brush file, never naming it.
+     */
+    private suspend fun logRefused(
+        from: String,
+        uri: android.net.Uri?,
+        file: File?,
+        name: String?,
+        tried: List<String>,
+        why: String,
+        brushes: Boolean = false,
+    ) {
+        val line = withContext(Dispatchers.IO) {
+            runCatching {
+                val resolver = getApplication<Application>().contentResolver
+                val size = file?.takeIf { it.isFile }?.length() ?: uri?.let { u ->
+                    runCatching { resolver.openAssetFileDescriptor(u, "r")?.use { it.length.takeIf { l -> l >= 0 } } }.getOrNull()
+                }
+                val head = runCatching {
+                    (file?.takeIf { it.isFile }?.inputStream() ?: uri?.let { resolver.openInputStream(it) })?.use { firstBytes(it, 32) }
+                }.getOrNull() ?: ByteArray(0)
+                val endings = if (brushes) runCatching { plugins.offBrushFileEndings() }.getOrNull() ?: emptyList() else null
+                io.github.artcraftandroid.procraft.core.importRefusedLine(from, name, size?.toULong(), head, tried, why, endings)
+            }.getOrElse { "import refused, from $from: \"$name\"; tried ${tried.joinToString()}; $why (its facts unread: $it)" } // i18n: literal
+        }
+        AppLog.w("import", line)
+    }
+
+    fun importBrushes(uri: android.net.Uri, from: String = "the brush library's Import (picker)") { // i18n: literal (where it came from, for the log)
         viewModelScope.launch {
             if (importBusy || exportShown != null) return@launch
             val name = withContext(Dispatchers.IO) { fileName(uri) }
             importNotice = null
-            val made = withImportCard(name ?: "Untitled") { importBrushesFrom(uri, name) }
+            val made = withImportCard(name ?: tr("Untitled")) { importBrushesFrom(uri, name, from) }
             // once the card has gone: what came in, or what a plugin's brush engine couldn't do
             if (made != null) importNotice?.let { tellImport(it) }
             importNotice = null
@@ -6687,14 +7534,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * through, so a set of a gigabyte and more is never held in memory), then read from there a
      * brush at a time (see [addBrushesFile]).
      */
-    private suspend fun importBrushesFrom(uri: android.net.Uri, name: String?) {
+    private suspend fun importBrushesFrom(uri: android.net.Uri, name: String?, from: String) {
         val copy = withContext(Dispatchers.IO) { cacheCopy(uri) }
         if (copy == null) {
-            if (!importCancelled) message = if (copyNoRoom) NO_ROOM_TO_IMPORT else "This file could not be read."
+            if (!importCancelled) logRefused(from, uri, null, name, listOf("copying it"), if (copyNoRoom) "no room to copy it" else "it can't be read", brushes = true)
+            if (!importCancelled) message = if (copyNoRoom) NO_ROOM_TO_IMPORT else tr("This file could not be read.")
             return
         }
         try {
-            addBrushesFile(copy, name)
+            addBrushesFile(copy, name, from)
         } finally {
             withContext(Dispatchers.IO) { copy.delete() }
         }
@@ -6707,24 +7555,29 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * and reads a brush, set or library file a brush at a time off the main thread, the import
      * card's pie following it; they join the library here, once nothing holds a place in it.
      */
-    private suspend fun addBrushesFile(file: File, name: String?) {
+    private suspend fun addBrushesFile(file: File, name: String?, from: String) {
         val s = session
         if (s == null) {
             // ours are told by the names in the zip; another app's file is read to see that it holds any
             val ours = withContext(Dispatchers.IO) { io.github.artcraftandroid.procraft.core.zipFileKind(file.path) } ==
                 io.github.artcraftandroid.procraft.core.ZipKind.Brushes
-            val any = ours || readBrushesFile(file, name)?.also { it.destroy() } != null
+            // what the core says of a file it read none in (a picture without codes it could read)
+            var said: String? = null
+            val any = ours || io.github.artcraftandroid.procraft.core.BrushFileReading().let { reading ->
+                try {
+                    (readBrushesFile(file, name, reading)?.also { it.destroy() } != null).also { said = reading.notice() }
+                } finally {
+                    reading.destroy()
+                }
+            }
             if (importCancelled) return
             if (!any) {
-                message = "This file has no brushes in it."
+                logRefused(from, null, file, name, BRUSH_READERS, said ?: "no brushes in it", brushes = true)
+                message = said ?: tr("This file has no brushes in it.")
                 return
             }
-            val kept = withContext(Dispatchers.IO) {
-                pendingBrushDir.mkdirs()
-                val to = File(pendingBrushDir, pendingBrushFileName(System.nanoTime(), name ?: "Imported.$BRUSH_EXTENSION"))
-                file.renameTo(to) || runCatching { file.copyTo(to) }.isSuccess
-            }
-            message = if (kept) "Brushes will be added to the library when a canvas opens." else NO_ROOM_TO_IMPORT
+            val kept = withContext(Dispatchers.IO) { keepPendingBrushFile(pendingBrushDir, file, name ?: "Imported.$BRUSH_EXTENSION") }
+            message = if (kept) tr("Brushes will be added to the library when a canvas opens.") else NO_ROOM_TO_IMPORT
             return
         }
         val reading = io.github.artcraftandroid.procraft.core.BrushFileReading()
@@ -6736,7 +7589,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 return
             }
             if (read == null) {
-                message = "This file has no brushes in it."
+                logRefused(from, null, file, name, BRUSH_READERS, reading.notice() ?: "no brushes in it", brushes = true)
+                message = reading.notice() ?: tr("This file has no brushes in it.")
                 return
             }
             // plugins' brush engines make theirs of the file here too, off the main thread, with what an
@@ -6813,7 +7667,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         for (read in brushesRead.toList()) {
             // a library of its own is brought into use off the main thread (its files written)
             if (read.isLibrary()) {
-                libraryWork(true, "This library couldn't be added.") { it.addBrushesRead(read, 0u) != null }
+                libraryWork(true, tr("This library couldn't be added.")) { it.addBrushesRead(read, 0u) != null }
                 continue
             }
             s.addBrushesRead(read, shownSet.toUInt())?.let { shownSet = it.toInt() }
@@ -6831,46 +7685,55 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * Brush files kept while no canvas was open, each joining the library once read: off the main
      * thread, as a big set takes seconds. A file stays for the next canvas if this one closes first.
+     * One that closed the app as it was read is let go, not read again at every canvas opened.
      */
     private fun addPendingBrushes() {
         if (pendingBrushesReading?.isActive == true) return
         pendingBrushesReading = viewModelScope.launch {
             var any = false
-            var unread = false
+            // (no other reading of them goes on: one still marked as read closed the app)
+            var unread = withContext(Dispatchers.IO) { dropUnreadPendingBrushFiles(pendingBrushDir) } > 0
             while (session != null) {
-                val f = withContext(Dispatchers.IO) { pendingBrushDir.listFiles()?.minByOrNull { it.name } } ?: break
-                tellMemoryAvailable()
-                val reading = io.github.artcraftandroid.procraft.core.BrushFileReading()
-                val read = withContext(Dispatchers.Default) {
-                    // named after the set, for another app's (kept as .abr by earlier versions); a
-                    // big set read a brush at a time, never whole
-                    runCatching {
-                        io.github.artcraftandroid.procraft.core.readBrushesFile(f.path, f.name.substringAfter('-'), null)
-                            ?.also { r -> session?.makeEngineBrushes(r, reading) }
-                    }.getOrNull()
+                val (f, name) = withContext(Dispatchers.IO) { takePendingBrushFile(pendingBrushDir) } ?: break
+                var done = false
+                try {
+                    tellMemoryAvailable()
+                    val reading = io.github.artcraftandroid.procraft.core.BrushFileReading()
+                    val read = withContext(Dispatchers.Default) {
+                        // named after the set, for another app's (kept as .abr by earlier versions); a
+                        // big set read a brush at a time, never whole
+                        runCatching {
+                            io.github.artcraftandroid.procraft.core.readBrushesFile(f.path, name.substringAfter('-'), null)
+                                ?.also { r -> session?.makeEngineBrushes(r, reading) }
+                        }.getOrNull()
+                    }
+                    // what a plugin's brush engine couldn't do with it is told (what came in is said below)
+                    noticeOf(reading)?.takeIf { it.first != null }?.let { tellImport(it) }
+                    reading.destroy()
+                    if (session == null) break
+                    if (read != null) {
+                        brushesRead += read
+                        addBrushesRead()
+                        any = true
+                    } else {
+                        unread = true
+                    }
+                    done = true
+                    withContext(Dispatchers.IO) { f.delete() }
+                } finally {
+                    // the canvas closed (or the reading was stopped) first: it waits for the next
+                    if (!done) withContext(NonCancellable + Dispatchers.IO) { putBackPendingBrushFile(f, name) }
                 }
-                // what a plugin's brush engine couldn't do with it is told (what came in is said below)
-                noticeOf(reading)?.takeIf { it.first != null }?.let { tellImport(it) }
-                reading.destroy()
-                if (session == null) break
-                if (read != null) {
-                    brushesRead += read
-                    addBrushesRead()
-                    any = true
-                } else {
-                    unread = true
-                }
-                withContext(Dispatchers.IO) { f.delete() }
             }
             if (unread) {
-                message = "A brush file couldn't be read."
+                message = tr("A brush file couldn't be read.")
             } else if (any) {
-                message = "Brushes added to the library."
+                message = tr("Brushes added to the library.")
             }
         }
     }
 
-    private val pendingBrushDir get() = File(getApplication<Application>().filesDir, "pending-brushes")
+    private val pendingBrushDir get() = File(getApplication<Application>().filesDir, PENDING_BRUSH_FOLDER)
 
     fun chooseBrush(b: BrushInfo) {
         val s = session ?: return
@@ -6955,7 +7818,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             libraryFailing = false
         } else if (!libraryFailing) {
             libraryFailing = true
-            message = "The brush library couldn't be kept. The storage may be full."
+            message = tr("The brush library couldn't be kept. The storage may be full.")
         }
     }
 
@@ -6967,7 +7830,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     // the brush studio
 
-    fun studio(key: String): Float = studioValues[key] ?: 0f
+    fun studio(key: String): Float = studioValues[key]
 
     /** The rows the plugins that are on add to the brush studio, kept with each brush. */
     fun pluginBrushControls(): List<io.github.artcraftandroid.procraft.core.PluginBrushControl> =
@@ -7021,7 +7884,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
-            if (studioOpen) studioParts = parts
+            // (a part whose ask gave way to a newer one keeps the stroke it shows)
+            if (studioOpen) studioParts = parts.mapIndexed { i, part -> part ?: studioParts.getOrNull(i) }
         }
     }
 
@@ -7111,9 +7975,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The editor open for the studio brush's source of this kind, if one is. */
     var sourceEditing by mutableStateOf<SourceKind?>(null)
 
-    /** The shipped shape and grain images, by name, for the source library. */
-    val shapeLibrary by lazy { io.github.artcraftandroid.procraft.core.sourceLibrary(false).map { it.name to grayBitmap(it.pixels) } }
-    val grainLibrary by lazy { io.github.artcraftandroid.procraft.core.sourceLibrary(true).map { it.name to grayBitmap(it.pixels) } }
+    val studioShapeLibrary by lazy { io.github.artcraftandroid.procraft.core.studioSourceLibrary(false) }
+    val studioGrainLibrary by lazy { io.github.artcraftandroid.procraft.core.studioSourceLibrary(true) }
+
+    /** The grains for plugin controls, in the order of their saved indices. */
+    val grainLibrary by lazy {
+        io.github.artcraftandroid.procraft.core.sourceLibrary(true).map { it.name to sourceBitmap(it.pixels, shape = false) }
+    }
 
     private fun readStudioSources() {
         val s = session ?: return
@@ -7131,14 +7999,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         var b = image.asAndroidBitmap()
         while (b.width >= side * 2) b = Bitmap.createScaledBitmap(b, b.width / 2, b.height / 2, true)
         return b.asImageBitmap()
-    }
-
-    /** A square greyscale image (white = paint) as a bitmap, white on black; none if it is empty. */
-    private fun grayBitmap(pixels: ByteArray): ImageBitmap? {
-        val n = kotlin.math.sqrt(pixels.size.toDouble()).toInt()
-        if (n <= 0 || n * n != pixels.size) return null
-        val argb = IntArray(n * n) { i -> (pixels[i].toInt() and 0xFF).let { v -> (0xFF shl 24) or (v shl 16) or (v shl 8) or v } }
-        return Bitmap.createBitmap(argb, n, n, Bitmap.Config.ARGB_8888).asImageBitmap()
     }
 
     /** The image the studio brush's [kind] of source uses now: square greyscale, white = paint; empty for the round tip, no grain or the amount all over. */
@@ -7162,12 +8022,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         return Bitmap.createBitmap(argb, n, n, Bitmap.Config.ARGB_8888).asImageBitmap()
     }
 
-    /** Library image [index]'s place among the shipped images: none for the grains' Blank, which isn't one. */
-    fun shippedOf(grain: Boolean, index: Int): Int? = if (grain) (index - 1).takeIf { it >= 0 } else index
+    suspend fun libraryThumbnail(grain: Boolean, index: Int): ImageBitmap? = withContext(Dispatchers.Default) {
+        sourceBitmap(io.github.artcraftandroid.procraft.core.studioLibraryImage(grain, index.toUInt(), false), shape = false)
+    }
 
-    /** Shipped image [index] of the source library. */
-    fun librarySource(grain: Boolean, index: Int): ByteArray =
-        io.github.artcraftandroid.procraft.core.sourceLibrary(grain).getOrNull(index)?.pixels ?: ByteArray(0)
+    suspend fun librarySource(grain: Boolean, index: Int): ByteArray = withContext(Dispatchers.Default) {
+        io.github.artcraftandroid.procraft.core.studioLibraryImage(grain, index.toUInt(), true)
+    }
 
     /** [bitmap] fitted into the square on black, by its lightness (the shared core's). */
     private fun sourceFrom(bitmap: Bitmap): ByteArray {
@@ -7197,7 +8058,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         throw e
     } catch (e: Throwable) {
         AppLog.e(TAG, doing, e)
-        message = "This picture couldn't be used."
+        message = tr("This picture couldn't be used.")
         null
     }
 
@@ -7213,7 +8074,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             }.getOrNull()
         }
         if (bitmap == null) {
-            message = "This picture can't be opened."
+            message = tr("This picture can't be opened.")
             return null
         }
         return withContext(Dispatchers.Default) { sourceFrom(bitmap) }
@@ -7233,7 +8094,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             if (source.isNotEmpty()) return source
         }
         if (uri == null) {
-            message = "There's no picture to paste."
+            message = tr("There's no picture to paste.")
             return null
         }
         return decodedSource(uri)
@@ -7243,7 +8104,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun keepStudioSource(kind: SourceKind, pixels: ByteArray, shipped: Int?) {
         val s = session ?: return
         val changed = when {
-            shipped != null -> s.setStudioShippedSource(kind, shipped.toUInt())
+            shipped != null -> s.setStudioLibrarySource(kind, shipped.toUInt())
             pixels.isNotEmpty() -> s.setStudioSource(kind, pixels)
             else -> false
         }
@@ -7364,6 +8225,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // the pad's canvas goes with the studio
         val p = pad
         pad = null
+        padHolder = null
         p?.detachWindow()
         p?.destroy()
         studioPreview = null
@@ -7394,8 +8256,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** The sample strokes are drawn one at a time (the core draws them so), waited for here without holding a thread. */
-    private val previewTurn = Mutex()
+    /**
+     * The sample strokes asked of the core, [PREVIEWS_AT_ONCE] at a time (it draws those it must one at a time, and reads
+     * those kept or bundled side by side), waited for here without holding a thread. One at a time, a screen of rows
+     * took each one's turn and the main thread's twice over.
+     */
+    private val previewTurns = kotlinx.coroutines.sync.Semaphore(PREVIEWS_AT_ONCE)
 
     /**
      * A sample stroke from the core, or none if drawing it failed there (said in the log): a brush
@@ -7419,11 +8285,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (previews.containsKey(key)) return
         val s = session ?: return
         val round = previewRound
-        previewTurn.withLock {
+        previewTurns.withPermit {
             if (previews.containsKey(key) || round != previewRound) return
             // once begun it is drawn and kept, even if the row has gone meanwhile
             withContext(kotlinx.coroutines.NonCancellable) {
-                val made = withContext(Dispatchers.Default) {
+                // (on the threads made for waiting: one may wait its turn to be drawn in the core)
+                val made = withContext(Dispatchers.IO) {
                     // half the sample stroke's own canvas: the cell shows it across its width
                     val t = previewOf { s.brushPreview(b.set, b.index, 530u, 162u) } ?: return@withContext null
                     // whether the stroke runs under the name: the name's box (19.5 in, 14 to 26 down, about
@@ -7439,9 +8306,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     val under = x1 > x0 && cover > 2L * (x1 - x0) * (y1 - y0)
                     val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
                     bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
-                    bitmap.asImageBitmap() to under
+                    val look = runCatching { s.brushPreviewLook(b.set, b.index) }.getOrNull()
+                    Triple(bitmap.asImageBitmap(), under, look)
                 }
-                if (made != null && round == previewRound) keepPreview(key, made.first, made.second)
+                if (made != null && round == previewRound) keepPreview(key, made.first, made.second, made.third)
             }
         }
     }
@@ -7505,11 +8373,19 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     enum class SliderPanel { SIZE, OPACITY }
 
     /**
-     * The panel beside a slider: it comes up as the slider is dragged or held, and stays up when
-     * the finger lifts, for its + to be tapped, until the next touch off it and the side bar
-     * ([keepsSliderPanel]), a tap on the slider's thumb or a tap elsewhere on its track.
+     * The panel beside a slider: it comes up as the slider is dragged or held. Held still, or
+     * brought up by a tap on the thumb, it stays up when the finger lifts, for its + to be tapped,
+     * until the next touch off it and the side bar ([keepsSliderPanel]), a tap on the slider's thumb
+     * or a tap elsewhere on its track. Let go after a drag, it fades away ([sliderPanelFading]).
      */
     var sliderPanel by mutableStateOf<SliderPanel?>(null)
+
+    /**
+     * Whether the slider's panel is going: let go after a drag, it shrinks and fades away
+     * ([io.github.artcraftandroid.procraft.ui.Motion.sliderPanelOut]), then goes (#546). Shown
+     * again meanwhile, it stays.
+     */
+    var sliderPanelFading by mutableStateOf(false)
 
     /** Where the side bar and a slider's panel last were on the window (its own pixels, from its corner). */
     var sideBarOnWindow = androidx.compose.ui.geometry.Rect.Zero
@@ -7637,7 +8513,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         setRgb(before)
         closePanels()
         if (tool != ToolKind.PAINT) select(ToolKind.PAINT)
-        showDone("Previous colour")
+        showDone(tr("Previous colour"))
     }
 
     /** The current and second colours trade places. */
@@ -7684,11 +8560,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * Cancel leaves the files unshared (none returned). A failure is told.
      */
     suspend fun export(kind: Export, pdfQuality: Int = 100): List<File> =
-        withExportCard("The artwork couldn't be exported.") { s -> exportFiles(s, kind, pdfQuality).takeIf { it.isNotEmpty() } }.orEmpty()
+        withExportCard(tr("The artwork couldn't be exported."), what = kind.name) { s -> exportFiles(s, kind, pdfQuality).takeIf { it.isNotEmpty() } }.orEmpty()
 
     /** The file a plugin makes of the artwork's layers of a kind it adds ([e]), written into the cache to share. */
     suspend fun exportPlugin(e: io.github.artcraftandroid.procraft.core.PluginExport): File? =
-        withExportCard("The artwork couldn't be exported.") { s ->
+        withExportCard(tr("The artwork couldn't be exported."), what = tr("a plugin's {0}", e.extension)) { s ->
             withContext(Dispatchers.IO) {
                 val dir = File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }
                 val base = io.github.artcraftandroid.procraft.core.exportFileName(s.name(), false)
@@ -7705,44 +8581,88 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Runs [work], an export by the core, with the export card showing how far it has come (as the
-     * core tells it) and a check once made: what it made, or null if it was cancelled (its result
-     * left unshared) or made nothing ([failed] is then told). One export at a time.
+     * core tells it, or [progress]) and a check once made: what it made, or null if it was cancelled
+     * (its result left unshared) or made nothing ([failed] is then told). Cancel stops the core's
+     * export. One export at a time.
      */
-    private suspend fun <T : Any> withExportCard(failed: String, work: suspend (CanvasSession) -> T?): T? {
+    private suspend fun <T : Any> withExportCard(
+        failed: String,
+        what: String = "a file",
+        progress: (() -> Float)? = null,
+        stage: (() -> String)? = null,
+        work: suspend (CanvasSession) -> T?,
+    ): T? {
         val s = session ?: return null
         if (exportShown != null || timeLapseExporting) return null
         s.resetExportProgress()
-        return withCard(failed, s::exportProgress) { work(s) }
+        return withCard(
+            failed,
+            progress ?: s::exportProgress,
+            { s.cancelExport() },
+            what = what,
+            stage = stage ?: s::exportStage,
+            discard = { made -> deleteExported(made) },
+        ) { work(s) }
     }
 
     /**
-     * As [withExportCard], how far it has come told by [progress] (0..1); the card's Cancel calls
-     * [cancel] too, if given, to stop the work.
+     * As [withExportCard], how far it has come told by [progress] (0..1) and where it is by [stage];
+     * the card's Cancel calls [cancel] too, if given, to stop the work. The card waits on the work
+     * apart from it (see [ExportRunner]): Cancel takes it away at once, and what the work still
+     * makes goes to [discard]; one that makes no progress for two minutes is given up on, told.
      */
-    private suspend fun <T : Any> withCard(failed: String, progress: () -> Float, cancel: (() -> Unit)? = null, work: suspend () -> T?): T? {
+    private suspend fun <T : Any> withCard(
+        failed: String,
+        progress: () -> Float,
+        cancel: (() -> Unit)? = null,
+        what: String = "a file",
+        stage: () -> String = { exportStage },
+        discard: (T) -> Unit = {},
+        work: suspend () -> T?,
+    ): T? {
         if (exportShown != null || timeLapseExporting) return null
+        if (exports.busy) {
+            AppLog.i(TAG, "an export ($what) asked while the one before still ends: not begun")
+            showNotice(EXPORT_STILL_ENDING, warning = true)
+            return null
+        }
         exportCancelled = false
         exportStops = cancel
+        exportStage = ""
         exportShown = ExportShown(0f)
-        val following = viewModelScope.launch {
-            while (true) {
-                exportShown = ExportShown(progress())
-                kotlinx.coroutines.delay(EXPORT_POLL_MS)
-            }
-        }
         try {
-            val made = work()
-            following.cancel()
-            if (exportCancelled) return null
-            if (made == null) {
-                showNotice(failed, warning = true)
-                return null
+            val ended = exports.run(
+                what,
+                progress,
+                stage,
+                shown = { exportShown = ExportShown(it) },
+                stop = {
+                    exportCancelled = true
+                    exportStops?.invoke()
+                },
+                discard = discard,
+                work = work,
+            ) ?: return null
+            when (ended) {
+                is ExportRunner.Ended.Made -> {
+                    // (a Cancel as it ended: nothing shared, as asked)
+                    if (exportCancelled) return null.also { discard(ended.value) }
+                    AppLog.i(TAG, "the export ($what) ready to share in ${ended.ms} ms")
+                    exportShown = ExportShown(1f, done = true)
+                    kotlinx.coroutines.delay(EXPORT_DONE_MS)
+                    return ended.value
+                }
+                is ExportRunner.Ended.Failed -> {
+                    if (exportCancelled) return null
+                    AppLog.w(TAG, "the export ($what) made nothing in ${ended.ms} ms", ended.error)
+                    showNotice(failed, warning = true)
+                }
+                is ExportRunner.Ended.Cancelled ->
+                    AppLog.i(TAG, "the export ($what) was cancelled at ${ended.stage.ifEmpty { "its start" }} after ${ended.ms} ms: its card went at once")
+                is ExportRunner.Ended.Stuck -> showNotice(EXPORT_STUCK, warning = true)
             }
-            exportShown = ExportShown(1f, done = true)
-            kotlinx.coroutines.delay(EXPORT_DONE_MS)
-            return made
+            return null
         } finally {
-            following.cancel()
             exportStops = null
             exportShown = null
         }
@@ -7751,6 +8671,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** What stops the export under way, if it can be stopped (see [withCard]). */
     @Volatile
     private var exportStops: (() -> Unit)? = null
+
+    /** What an export made that won't be shared (cancelled, or given up on), gone from the cache. */
+    private fun deleteExported(made: Any) {
+        when (made) {
+            is File -> made.delete()
+            is List<*> -> made.forEach { (it as? File)?.delete() }
+        }
+    }
 
     private suspend fun exportFiles(s: CanvasSession, kind: Export, pdfQuality: Int): List<File> =
         withContext(Dispatchers.IO) {
@@ -7781,7 +8709,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 listOf(file)
             } catch (e: MobileException) {
-                AppLog.e(TAG, "exporting", e)
+                if (!exportCancelled) AppLog.e(TAG, "exporting", e)
                 emptyList()
             }
         }
@@ -7814,7 +8742,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val s = session ?: return null
         s.resetExportProgress()
         videoDone = 0f
-        return withCard("The animation could not be exported.", { if (format.video) videoDone else s.exportProgress() }) {
+        return withCard(
+            tr("The animation could not be exported."),
+            { if (format.video) videoDone else s.exportProgress() },
+            { s.cancelExport() },
+            what = tr("turntable {0}", format.name),
+            stage = { if (format.video) tr("making the video ({0}%)", (videoDone * 100).toInt()) else s.exportStage() },
+            discard = { it.delete() },
+        ) {
             exportModelAnimation(format) { exportCancelled }
         }
     }
@@ -7859,12 +8794,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** The layers as an animation, a frame each: the formats, by name, extension and type. */
-    enum class Animated(val title: String, val extension: String, val mime: String) {
-        GIF("Animated GIF", "gif", "image/gif"),
-        PNG("Animated PNG", "png", "image/png"),
-        MP4("Animated MP4", "mp4", "video/mp4"),
-        HEVC("Animated HEVC", "mp4", "video/mp4"),
+    enum class Animated(private val sourceTitle: String, val extension: String, val mime: String) {
+        GIF(message("Animated GIF"), "gif", "image/gif"),
+        PNG(message("Animated PNG"), "png", "image/png"),
+        MP4(message("Animated MP4"), "mp4", "video/mp4"),
+        HEVC(message("Animated HEVC"), "mp4", "video/mp4"),
         ;
+
+        val title get() = tr(sourceTitle)
 
         /** Made by the system's encoder a frame at a time (its progress counted here), not by the core. */
         val video get() = this == MP4 || this == HEVC
@@ -7900,7 +8837,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** The artwork's name, or the name an unnamed one shows. */
-    fun artworkTitle(): String = session?.name()?.trim()?.takeIf { it.isNotEmpty() } ?: "Untitled Artwork"
+    fun artworkTitle(): String = session?.name()?.trim()?.takeIf { it.isNotEmpty() } ?: tr("Untitled Artwork")
 
     /** One animation export at a time: they write the same file. */
     private val animationExports = Mutex()
@@ -7956,7 +8893,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 file
             } catch (e: MobileException) {
-                AppLog.e(TAG, "exporting an animation", e)
+                if (!exportCancelled) AppLog.e(TAG, "exporting an animation", e)
                 null
             }
         } }
@@ -7967,13 +8904,20 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val s = session ?: return null
         s.resetExportProgress()
         videoDone = 0f
-        return withCard("The animation could not be exported.", { if (format.video) videoDone else s.exportProgress() }) {
+        return withCard(
+            tr("The animation could not be exported."),
+            { if (format.video) videoDone else s.exportProgress() },
+            { s.cancelExport() },
+            what = tr("animated {0}", format.name),
+            stage = { if (format.video) tr("making the video ({0}%)", (videoDone * 100).toInt()) else s.exportStage() },
+            discard = { it.delete() },
+        ) {
             exportAnimation(format, webReady, dither, perFramePalette, transparent, fps) { exportCancelled }
         }
     }
 
     /** The flattened picture as a JPEG or PNG in the cache, to share, with the export card. */
-    suspend fun exportImage(jpeg: Boolean): File? = withExportCard("The picture couldn't be exported.") { s ->
+    suspend fun exportImage(jpeg: Boolean): File? = withExportCard(tr("The picture couldn't be exported."), what = if (jpeg) "JPEG" else "PNG") { s ->
         withContext(Dispatchers.IO) {
             val dir = File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }
             val base = io.github.artcraftandroid.procraft.core.exportFileName(s.name(), false)
@@ -7981,7 +8925,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 if (jpeg) s.exportJpeg(file.path) else s.exportPng(file.path)
             } catch (e: MobileException) {
-                AppLog.e(TAG, "exporting", e)
+                if (!exportCancelled) AppLog.e(TAG, "exporting", e)
                 return@withContext null
             }
             file
@@ -7994,7 +8938,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     private fun refreshPalettes() {
         palettes = paletteStore.list().map { p -> Palette(p.name, p.colors.map { it?.toInt() }) }
         // a change that couldn't be written out (the storage full, say) told, once until one is
-        if (paletteStore.takeFailure() != null) message = "The palettes couldn't be kept."
+        if (paletteStore.takeFailure() != null) message = tr("The palettes couldn't be kept.")
         defaultPalette = paletteStore.defaultPalette().toInt()
     }
 
@@ -8037,7 +8981,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 }.getOrNull() == true
             }
             if (!added) {
-                message = "This picture can't be read."
+                message = tr("This picture can't be read.")
                 return@launch
             }
             refreshPalettes()
@@ -8260,6 +9204,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val could = canUndo
         val name = session?.let { s -> if (recoloring) pourNow { s.undo() } else s.undo() }
         if (could || name != null) session?.stepNotice(true, name)?.let { showNotice(it) }
+        // a freehand selection being drawn: the core took its last stretch or point back; a kept
+        // selection deleted comes back
+        if (selecting) freehandChanged()
+        followSavedSelections()
         followQuickShape()
         // a model's tile chosen before comes back, with its channel's colour
         if (modelOpen) {
@@ -8334,6 +9282,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // recoloring, the core steps the open fill aside and makes it again over what comes back
         val name = session?.let { s -> if (recoloring) pourNow { s.redo() } else s.redo() }
         if (could) session?.stepNotice(false, name)?.let { showNotice(it) }
+        if (selecting) freehandChanged()
+        followSavedSelections()
         followQuickShape()
         if (modelOpen) followModelChannel()
         refresh()
@@ -8352,7 +9302,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         pluginFilter = a.plugin
         adjustAmount = a.amount
         adjustPencil = a.pencil
-        adjustPreview = a.preview
         hue50 = a.hsb.getOrElse(0) { 0.5f }
         saturation50 = a.hsb.getOrElse(1) { 0.5f }
         brightness50 = a.hsb.getOrElse(2) { 0.5f }
@@ -8466,7 +9415,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         adjustMenuAt = null
         val painted = adjustPencil
         session?.adjustmentEnd(commit)
-        if (commit) showDone("Adjustment applied")
+        if (commit) showDone(tr("Adjustment applied"))
         adjustModesOpen = false
         readAdjust()
         adjustment = null
@@ -8517,7 +9466,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun chooseCurveChannel(channel: Int) {
-        session?.adjustmentCurveChannel(channel.coerceIn(0, 3).toUInt())
+        session?.adjustmentCurveChannel(curveChannelChosen(channel, curveChannels).toUInt())
         readAdjust()
     }
 
@@ -8689,7 +9638,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (adjustment == null) return
         adjustMenuAt = null
         session?.adjustmentApply()
-        showDone("Adjustment applied")
+        showDone(tr("Adjustment applied"))
         readAdjust()
         refresh()
         if (layersShown) refreshThumbnails()
@@ -8704,10 +9653,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (layersShown) refreshThumbnails()
     }
 
-    fun togglePreview() {
-        session?.adjustmentPreview(!adjustPreview)
-        readAdjust()
-        adjustMenuAt = null
+    fun previewAdjustment(held: Boolean) {
+        session?.adjustmentPreview(held)
     }
 
     fun cancelAdjustment() = endAdjustment(false)
@@ -8775,7 +9722,21 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         showSelectionLook()
     }
 
+    /**
+     * The Selection button held: the selection last made is selected again (the tool opening if it
+     * isn't open), and a notice says so.
+     */
+    fun reloadSelection() {
+        val s = session ?: return
+        if (!selecting) toggleSelecting()
+        if (!s.reloadSelection()) return
+        feedback()
+        selectionChanged()
+        showDone(tr("Selection reloaded"))
+    }
+
     fun closeSelecting() {
+        selectMarkAt = null
         if (!selecting) return
         // a freehand path still open closes into the selection; with Color Fill, what is selected
         // is filled and the selection ends with it (one undo step, which brings it back)
@@ -8791,14 +9752,23 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun chooseSelectionKind(kind: SelectionKind) {
-        closeFreehand()
+        // the freehand shapes waiting (an open path closed first) are settled as they joined
+        settleSelectionShapes()
         selectionKind = kind
         transformPrefs.edit().putString(SELECTION_KIND, kind.name).apply()
         showSelectionLook()
     }
 
+    /** Add or Remove: what comes next joins so, and the freehand shapes waiting (an open path closed first) are joined so now. */
     fun chooseSelectionRemoves(removes: Boolean) {
         selectionRemoves = removes
+        settleSelectionShapes()
+    }
+
+    /** The freehand path still open closed, and the shapes waiting joined to the selection as Add or Remove now says: their dashed paths go. */
+    private fun settleSelectionShapes() {
+        closeFreehand()
+        if (session?.settleSelectionShapes(join) == true) selectionChanged()
     }
 
     /** How a selection joins the one there is: selecting by colour always adds, and so does anything with nothing selected yet (Remove greyed). */
@@ -8870,11 +9840,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (drawn) selectionChanged()
     }
 
-    /** Selects by colour at window point [p] with [threshold], shown filled while the threshold is dragged. */
+    /** Selects by colour at window point [p] with [threshold], shown covered while the threshold is dragged (the engine decides the look meanwhile). */
     private fun selectByColour(p: Offset, threshold: Float, live: Boolean) {
         val s = session ?: return
         thresholdDrag = if (live) p to threshold else null
-        s.setSelectionDisplay(if (live) SelectionDisplay.FILL else SelectionDisplay.TINT)
         s.selectByColour(p.x, p.y, threshold, join, live)
         selectionChanged()
     }
@@ -9186,7 +10155,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 kotlinx.coroutines.delay(16)
                 if (!said && android.os.SystemClock.uptimeMillis() - since >= FILL_SAYS_MS) {
                     said = true
-                    showNotice("Finishing the fill…")
+                    showNotice(tr("Finishing the fill…"))
                 }
             }
             fillFinishing = false
@@ -9350,6 +10319,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         loadSavedThumbnails()
     }
 
+    /** Undo or redo may have brought a deleted kept selection back, or deleted it again: the list reads again. */
+    private fun followSavedSelections() {
+        val now = session?.savedSelectionCount()?.toInt() ?: return
+        if (now == savedSelections) return
+        savedSelections = now
+        loadSavedThumbnails()
+    }
+
     /** Color Fill on or off: what is selected shows covered by the colour, filled as the tool closes. */
     fun toggleColorFill() {
         colorFill = !colorFill
@@ -9470,12 +10447,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleAdvancedMesh() {
         advancedMesh = !advancedMesh
         transformPrefs.edit().putBoolean(ADVANCED_MESH, advancedMesh).apply()
-        showDone("Advanced mesh " + if (advancedMesh) "on" else "off")
+        showDone(if (advancedMesh) tr("Advanced mesh on") else tr("Advanced mesh off"))
     }
 
     fun changeGuides(g: GuideSettings) {
-        if (g.snapping != guides.snapping) showDone("Snapping " + if (g.snapping) "on" else "off")
-        else if (g.magnetics != guides.magnetics) showDone("Magnetics " + if (g.magnetics) "on" else "off")
+        if (g.snapping != guides.snapping) showDone(if (g.snapping) tr("Snapping on") else tr("Snapping off"))
+        else if (g.magnetics != guides.magnetics) showDone(if (g.magnetics) tr("Magnetics on") else tr("Magnetics off"))
         guides = g
         session?.transformSetGuides(g)
         transformPrefs.edit()
@@ -9540,6 +10517,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             // the guide's lines follow the canvas
             guide = it.guide()
         }
+        // and the crop's frame, what it darkens and what it shows past the canvas
+        if (cropRect != null) readCrop()
         // the shape's handles follow the canvas
         if (quickShape != null) quickShape = session?.quickshapeInfo()
     }
@@ -9548,7 +10527,65 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleBars() {
         if (!switchModes(ModeButton.Bars)) return
         barsHidden = !barsHidden
+        autoHidBars = false
         if (barsHidden) panel = Panel.NONE
+    }
+
+    /** Automatic Full Screen hid the bars (they come back after its delay; hidden by hand they stay). */
+    private var autoHidBars = false
+
+    /** When a stroke was last laid ([System.nanoTime]). */
+    private var lastLaid = 0L
+
+    /** The look, the delay after the last stroke, whether the bars come back. */
+    private var autoBarsBack: kotlinx.coroutines.Job? = null
+
+    /**
+     * Automatic Full Screen, after each touch: while a stroke is laid the bars step aside if they
+     * cover any of the canvas; once none has been laid for the delay set they come back (the shared
+     * core decides: [io.github.artcraftandroid.procraft.core.autoBarsStep]).
+     */
+    fun followAutoBars() {
+        val s = session ?: return
+        if (!barsHidden) autoHidBars = false
+        val on = gestures.isOn(GesturePurpose.FULL_SCREEN, "AUTO")
+        if (!on && !autoHidBars) return
+        val painting = s.layingStroke()
+        val now = System.nanoTime()
+        if (painting) lastLaid = now
+        val delay = gestures.delay(GesturePurpose.FULL_SCREEN).toDouble()
+        val step = io.github.artcraftandroid.procraft.core.autoBarsStep(
+            on, painting, !barsHidden, autoHidBars, painting && !barsHidden && barsCoverCanvas(), (now - lastLaid) / 1e9, delay,
+        )
+        when (step) {
+            io.github.artcraftandroid.procraft.core.BarsStep.HIDE -> {
+                barsHidden = true
+                autoHidBars = true
+            }
+            io.github.artcraftandroid.procraft.core.BarsStep.SHOW -> {
+                barsHidden = false
+                autoHidBars = false
+            }
+            io.github.artcraftandroid.procraft.core.BarsStep.STAY -> {}
+        }
+        // let go: looked at again once the delay has gone
+        autoBarsBack?.cancel()
+        if (autoHidBars && !painting) {
+            autoBarsBack = viewModelScope.launch {
+                kotlinx.coroutines.delay((delay * 1000).toLong().coerceAtLeast(0L) + 1L)
+                followAutoBars()
+            }
+        }
+    }
+
+    /** Whether the top bar or the side bar covers any of the canvas on the window. */
+    private fun barsCoverCanvas(): Boolean {
+        val (w, h) = canvasSize()
+        if (w <= 0 || h <= 0) return false
+        val corners = listOf(Offset(0f, 0f), Offset(w.toFloat(), 0f), Offset(0f, h.toFloat()), Offset(w.toFloat(), h.toFloat())).map(::canvasToWindow)
+        val box = listOf(corners.minOf { it.x }, corners.minOf { it.y }, corners.maxOf { it.x }, corners.maxOf { it.y })
+        val side = sideBarBounds?.let { listOf(it.left, it.top, it.right, it.bottom) }.orEmpty()
+        return io.github.artcraftandroid.procraft.core.barsCoverCanvas(box, io.github.artcraftandroid.procraft.ui.Pc.barShown.value * density, side)
     }
 
     /** A stroke finished: its layer's thumbnail and the undo state changed. */
@@ -9650,19 +10687,45 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     private var frameThumbJob: Job? = null
 
+    /**
+     * Reads every frame's picture for the timeline again. One the core has none of yet (the artwork
+     * just opened, its canvas not made yet, or a stroke still being laid) keeps the picture it shows
+     * and is asked for again shortly, until it comes: asked for once as the artwork opened, the
+     * timeline stayed blank until the layers next changed (#445).
+     */
     private fun refreshFrameThumbnails() {
         val s = session ?: return
         val ids = animationFrames
         frameThumbJob?.cancel()
         frameThumbJob = viewModelScope.launch {
-            for (id in ids) {
-                val image = withContext(Dispatchers.Default) {
-                    val t = s.frameThumbnail(id, FRAME_THUMB_SIDE.toUInt()) ?: return@withContext null
-                    val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
-                    bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
-                    bitmap.asImageBitmap()
+            var asking = ids
+            var wait = FRAME_THUMB_AGAIN_MS
+            val until = android.os.SystemClock.uptimeMillis() + FRAME_THUMB_GIVE_UP_MS
+            while (asking.isNotEmpty() && session === s) {
+                val later = mutableListOf<ULong>()
+                for (id in asking) {
+                    val picture = withContext(Dispatchers.Default) {
+                        when (val p = runCatching { s.framePicture(id, FRAME_THUMB_SIDE.toUInt()) }.getOrNull()) {
+                            is io.github.artcraftandroid.procraft.core.FramePicture.Shown -> {
+                                val t = p.picture
+                                val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
+                                bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
+                                bitmap.asImageBitmap()
+                            }
+                            else -> p
+                        }
+                    }
+                    when (picture) {
+                        is androidx.compose.ui.graphics.ImageBitmap -> frameThumbnails[id] = picture
+                        io.github.artcraftandroid.procraft.core.FramePicture.Blank -> frameThumbnails.remove(id)
+                        // none yet: the one shown stays until it comes
+                        else -> later += id
+                    }
                 }
-                if (image != null) frameThumbnails[id] = image else frameThumbnails.remove(id)
+                if (later.isEmpty() || android.os.SystemClock.uptimeMillis() > until) break
+                kotlinx.coroutines.delay(wait)
+                wait = (wait * 2).coerceAtMost(FRAME_THUMB_AGAIN_MOST_MS)
+                asking = later
             }
         }
     }
@@ -9735,7 +10798,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val s = session ?: return
         viewModelScope.launch {
             val made = withContext(Dispatchers.Default) { s.addInbetween(layer.id) }
-            if (made == null) message = "An in-between goes between two frames of one layer each, with something drawn." else layerChange { }
+            if (made == null) message = tr("An in-between goes between two frames of one layer each, with something drawn.") else layerChange { }
         }
     }
 
@@ -9787,15 +10850,23 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         animationSettingsOpen = false
         frameOptionsOpen = false
         playJob?.cancel()
+        val played = synchronized(playLock) { ++playRound }
         playJob = viewModelScope.launch {
             var at = 0
             var step = 1
+            // each frame on the beat, however long the one before took to show (#445)
+            var due = android.os.SystemClock.uptimeMillis().toDouble()
             while (true) {
                 val frame = places[order[at]]
                 playingFrame = frame
                 playingSlot = order[at]
-                s.setPlayFrame(frame.toUInt())
-                kotlinx.coroutines.delay(1000L / (animation?.fps ?: a.fps).toInt().coerceAtLeast(1))
+                // off the main thread: it waits while the canvas draws a frame
+                withContext(Dispatchers.Default) {
+                    synchronized(playLock) { if (playRound == played) s.setPlayFrame(frame.toUInt()) }
+                }
+                val fps = (animation?.fps ?: a.fps).toInt().coerceAtLeast(1)
+                due = io.github.artcraftandroid.procraft.core.animationNextDue(due, android.os.SystemClock.uptimeMillis().toDouble(), fps.toUInt())
+                kotlinx.coroutines.delay((due - android.os.SystemClock.uptimeMillis()).toLong().coerceAtLeast(0L))
                 // round again, turned back, or (a single pass) done
                 val next = io.github.artcraftandroid.procraft.core.animationNextStep(a.playback, order.size.toUInt(), at.toUInt(), step) ?: break
                 at = next.at.toInt()
@@ -9805,13 +10876,21 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Held while a frame is put on the canvas to play, so one played late never lands after playing stops. */
+    private val playLock = Any()
+    /** Counted up each time playing starts or stops: a frame of a round that ended isn't shown. */
+    private var playRound = 0
+
     fun stopPlaying() {
         playJob?.cancel()
         playJob = null
         if (playingFrame != null) {
             playingFrame = null
             playingSlot = null
-            session?.setPlayFrame(null)
+            synchronized(playLock) {
+                playRound++
+                session?.setPlayFrame(null)
+            }
         }
     }
 
@@ -9853,7 +10932,30 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // no layer's pixels change, so the thumbnails stay (an artwork's hundreds would load again)
-    fun selectLayer(id: ULong) = layerChange(thumbs = false) { it.selectLayer(id) }
+    fun selectLayer(id: ULong) {
+        val s = session ?: return
+        s.selectLayer(id)
+        refreshChosen(s)
+    }
+
+    /**
+     * After another layer is chosen, nothing else changed: the layers, the drawing assist and the
+     * undo state read again; the reference windows, the time-lapse, the background and the colour
+     * space stay as they were (their pictures don't change), so a choice made again and again in
+     * the Layers panel reads no more than it must (#484). With Animation Assist on the frame shown
+     * follows the choice: read in full.
+     */
+    private fun refreshChosen(s: CanvasSession) {
+        if (animation != null) {
+            refresh()
+            return
+        }
+        failureWatch.poke()
+        layers = s.layers()
+        followMaskColour()
+        if (guide != null) guide = s.guide()
+        refreshFlags()
+    }
 
     /**
      * [l]'s box tapped: it shows or hides, saying so in the notice band as measured ("Hide layer"), or, with a
@@ -9905,18 +11007,23 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun movingWith(l: LayerInfo): Set<ULong> = session?.movingWith(l.id)?.toSet() ?: setOf(l.id)
 
     /**
-     * Where layer [id] (with what goes with it), dragged in the layers panel, lands if let go with
-     * its middle at window height [y], by the panel's [rows] where they are laid out; [held]: the
-     * row it has been held over for [rowHoldSeconds] (the shared core decides). With no [id],
-     * layers brought in from elsewhere.
+     * Where layers brought in from elsewhere ([id] none), or layer [id] with what goes with it, land
+     * if let go at window height [y], by the panel's [rows] where they are laid out; [held]: a row
+     * held over long enough to go onto it (the shared core decides).
      */
-    fun rowDrop(id: ULong?, rows: Map<ULong, androidx.compose.ui.geometry.Rect>, y: Float, held: ULong?): io.github.artcraftandroid.procraft.core.RowDrop {
-        val shown = rows.map { (k, r) -> io.github.artcraftandroid.procraft.core.ShownRow(k, r.top, r.bottom) }
-        return session?.rowDrop(id, shown, y, held) ?: io.github.artcraftandroid.procraft.core.RowDrop.Stays
-    }
+    fun rowDrop(id: ULong?, rows: Map<ULong, androidx.compose.ui.geometry.Rect>, y: Float, held: ULong?): io.github.artcraftandroid.procraft.core.RowDrop =
+        session?.rowDrop(id, shownRows(rows), y, held) ?: io.github.artcraftandroid.procraft.core.RowDrop.Stays
 
-    /** How long a dragged row is held over another to go onto it when let go, seconds. */
-    val rowHoldSeconds = io.github.artcraftandroid.procraft.core.rowHoldSeconds()
+    /** The panel's [rows] where they are laid out (window pixels), as the shared core takes them. */
+    fun shownRows(rows: Map<ULong, androidx.compose.ui.geometry.Rect>): List<io.github.artcraftandroid.procraft.core.ShownRow> =
+        rows.map { (k, r) -> io.github.artcraftandroid.procraft.core.ShownRow(k, r.top, r.bottom) }
+
+    /**
+     * Layer [id] (with what goes with it) dragged in the layers panel, followed by the shared core:
+     * told where its middle is each frame, it says where it lands, how far the other rows stand
+     * aside to show it, and a row held over. None without a canvas.
+     */
+    fun dragRows(id: ULong): io.github.artcraftandroid.procraft.core.RowDragging? = session?.dragRows(id)
 
     /**
      * Moves [l] (with what goes with it) to [place], as [rowDrop] placed it; a chosen layer with
@@ -9981,7 +11088,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * The layers held let go at [at] in the window. Over a row of the layers panel they go next to
      * it (back among their own rows, moved there); over another artwork's canvas, above its current
      * layer, one ready to transform as a picture brought in is; over the canvas they came from,
-     * copied to the top. Anywhere else (the gallery) they go nowhere.
+     * copied to the top. Anywhere else (the gallery) they go nowhere. Brought into another artwork,
+     * the import card shows the top one's name with its check as they land.
      */
     fun dropHeld(at: Offset) {
         val h = heldLayers ?: return
@@ -10008,8 +11116,18 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             }
             refresh()
             if (layersShown) refreshThumbnails()
+            if (!same) showBroughtIn(h.name)
             if (place == io.github.artcraftandroid.procraft.core.LayerDrop.AboveCurrent && h.items == 1) toggleTransform()
         }
+    }
+
+    /**
+     * The import card over layers brought in from another artwork: [name] under "Importing", the
+     * pie full with its check at once (they are in already), gone after a moment as an import's is.
+     */
+    private fun showBroughtIn(name: String) {
+        if (importBusy || exportShown != null) return
+        viewModelScope.launch { withImportCard(name) {} }
     }
 
     /** The layers held let go of where they can't land (the finger taken away by the system). */
@@ -10094,26 +11212,29 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Whether the chosen layers include a locked one (Delete then removes nothing). */
     fun chosenLocked(): Boolean = session?.chosenLocked() == true
 
-    /** The current and picked layers each as a PNG in the cache, to share. */
-    suspend fun chosenLayerFiles(): List<File> {
-        val s = session ?: return emptyList()
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                val folder = File(File(getApplication<Application>().cacheDir, "exports"), "layers").apply {
-                    deleteRecursively()
-                    mkdirs()
-                }
-                s.exportChosenPngs(folder.path).map { File(it) }
-            }.onFailure { AppLog.e(TAG, "exporting layers", it) }.getOrDefault(emptyList())
-        }
-    }
+    /**
+     * The current and picked layers each as a PNG in the cache, to share, with the export card (as
+     * every export has: a failure was only in the log, the share never coming).
+     */
+    suspend fun chosenLayerFiles(): List<File> =
+        withExportCard(tr("The layers couldn't be exported."), what = tr("chosen layers as PNGs")) { s ->
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val folder = File(File(getApplication<Application>().cacheDir, "exports"), "layers").apply {
+                        deleteRecursively()
+                        mkdirs()
+                    }
+                    s.exportChosenPngs(folder.path).map { File(it) }
+                }.onFailure { if (!exportCancelled) AppLog.e(TAG, "exporting layers", it) }.getOrNull()?.takeIf { it.isNotEmpty() }
+            }
+        }.orEmpty()
 
     fun clearCurrentLayer() {
         refresh()
         layers.firstOrNull { it.current }?.let {
             if (currentTakesChanges()) {
                 clear(it)
-                showDone("Layer cleared")
+                showDone(tr("Layer cleared"))
             }
         }
     }
@@ -10213,8 +11334,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val versions = withContext(Dispatchers.Default) { runCatching { s.layerVersions() }.getOrNull() } ?: return@launch
             if (session !== s) return@launch
-            for (v in versions) {
-                if (v.id !in thumbnails || thumbnailVersions[v.id] != v.version) loadThumbnail(v.id, v.version)
+            // one at a time, the current layer's first: read all at once, they queued for the
+            // canvas together and the Layers panel waited for the last of them (#484)
+            val current = layers.firstOrNull { it.current }?.id
+            val stale = versions.filter { it.id !in thumbnails || thumbnailVersions[it.id] != it.version }
+                .sortedBy { if (it.id == current) 0 else 1 }
+            for (v in stale) {
+                if (session !== s) return@launch
+                readThumbnail(s, v.id, v.version)
             }
         }
     }
@@ -10222,24 +11349,27 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Reads layer [id]'s thumbnail; [version], its pixels' version when asked (none: not known). */
     private fun loadThumbnail(id: ULong, version: ULong? = null) {
         val s = session ?: return
-        viewModelScope.launch {
-            val image = withContext(Dispatchers.Default) {
-                // one the core fails to read keeps the one shown, and goes in the log
-                val t = try {
-                    s.layerThumbnail(id, THUMB_SIDE.toUInt())
-                } catch (fault: io.github.artcraftandroid.procraft.core.InternalException) {
-                    AppLog.e("layers", "a layer's thumbnail failed in the core", fault)
-                    null
-                }
-                if (t == null || t.width == 0u || t.height == 0u || t.rgba.size < t.width.toInt() * t.height.toInt() * 4) return@withContext null
-                val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
-                bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
-                bitmap.asImageBitmap()
+        viewModelScope.launch { readThumbnail(s, id, version) }
+    }
+
+    /** Reads layer [id]'s thumbnail from [s] off the main thread, and shows it (see [loadThumbnail]). */
+    private suspend fun readThumbnail(s: CanvasSession, id: ULong, version: ULong?) {
+        val image = withContext(Dispatchers.Default) {
+            // one the core fails to read keeps the one shown, and goes in the log
+            val t = try {
+                s.layerThumbnail(id, THUMB_SIDE.toUInt())
+            } catch (fault: io.github.artcraftandroid.procraft.core.InternalException) {
+                AppLog.e("layers", "a layer's thumbnail failed in the core", fault)
+                null
             }
-            if (image != null && session === s) {
-                thumbnails[id] = image
-                if (version != null) thumbnailVersions[id] = version else thumbnailVersions.remove(id)
-            }
+            if (t == null || t.width == 0u || t.height == 0u || t.rgba.size < t.width.toInt() * t.height.toInt() * 4) return@withContext null
+            val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
+            bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
+            bitmap.asImageBitmap()
+        }
+        if (image != null && session === s) {
+            thumbnails[id] = image
+            if (version != null) thumbnailVersions[id] = version else thumbnailVersions.remove(id)
         }
     }
 
@@ -10267,10 +11397,19 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         const val EXPORT_DONE_MS = 450L
 
         /** What the replay and the export say when a frame isn't kept at all (not one this device can't decode). */
-        const val TIME_LAPSE_MISSING = "Part of the time-lapse is missing from the artwork."
+        val TIME_LAPSE_MISSING get() = tr("Part of the time-lapse is missing from the artwork.")
 
         /** How often the export card asks the core how far an export has come (ms). */
         private const val EXPORT_POLL_MS = 50L
+
+        /** What is said when an export is asked while a cancelled one is still ending. */
+        private val EXPORT_STILL_ENDING get() = tr("The last export is still stopping. Try again in a moment.")
+
+        /** What is said when an export made no progress for two minutes and was given up on. */
+        private val EXPORT_STUCK get() = tr("The export stopped responding and was cancelled. Try again, or restart the app.")
+
+        /** How long an animated export opened from the gallery waits for its artwork's canvas (ms). */
+        private const val CANVAS_WAIT_MS = 60_000L
 
         /**
          * The import card's pie: the copy in fills this share of it; while the file is read it
@@ -10282,13 +11421,31 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private const val COPY_ROOM_SPARE = 64L shl 20
 
         /** Told once when the device has no room for a file brought in. */
-        private const val NO_ROOM_TO_IMPORT = "There isn't enough room on this device to import this file."
+        /** Where a file picked in the gallery comes from, as a refused import's log line says it. */
+        const val GALLERY_PICKER = "the gallery's Import (picker)" // i18n: literal (for the log)
+
+        /** What reads a brush file in turn, as a refused import's log line says it. */
+        private val BRUSH_READERS = listOf("brush files of ours", "other apps' brush files", "plugins' brush engines") // i18n: literal (for the log)
+
+        /** Up to [most] of [input]'s first bytes (fewer if it is shorter). */
+        fun firstBytes(input: java.io.InputStream, most: Int): ByteArray {
+            val head = ByteArray(most)
+            var have = 0
+            while (have < most) {
+                val read = input.read(head, have, most - have)
+                if (read < 0) break
+                have += read
+            }
+            return head.copyOf(have)
+        }
+
+        private val NO_ROOM_TO_IMPORT get() = tr("There isn't enough room on this device to import this file.")
         private const val IMPORT_CREEP_TO = 0.95f
 
         private const val IMPORT_CREEP = 0.03f
 
         /** What a brush import stopped with Cancel says. */
-        private const val IMPORT_CANCELLED = "Import cancelled. No brushes were added."
+        private val IMPORT_CANCELLED get() = tr("Import cancelled. No brushes were added.")
 
         /** A file's size as the import card shows it: "199 MB", "4.2 MB", "380 KB". */
         fun fileSize(bytes: Long): String {
@@ -10359,8 +11516,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         const val COLOR_MODE = "color_mode"
         const val COLOUR_MODEL = "colour_model"
 
-        /** How often a hovering brush cursor reads its size again, ms. */
+        /** How often a brush cursor reads its size again, ms. */
         const val CURSOR_REREAD_MS = 100L
+
+        /** While a hovering cursor fades in, it is shown again this often though no moves come, ms. */
+        const val CURSOR_FADE_STEP_MS = 16L
+
+        /** A hover's cursor has faded in by this long after it began (the core's fade, a little over), ms. */
+        const val CURSOR_FADE_MS = 300L
 
         /** The hover fill's stamp is made at most this many pixels across (larger, it is drawn bigger). */
         const val CURSOR_FILL_MOST = 256
@@ -10383,6 +11546,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         const val FIT_INSIDE = "fit_inside"
         const val NO_TIME_LAPSE = "no_time_lapse"
         const val SIMPLIFIED_UNDOS = "simplified_undos"
+        const val KEEP_OFF_CANVAS = "keep_off_canvas"
 
         /** The picture of the canvas the gallery zooms out of, at most this many pixels on a side. */
         const val CLOSING_PICTURE_SIDE = 768
@@ -10413,7 +11577,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         const val BRUSH_SET_EXTENSION = "brushset"
         const val BRUSH_LIBRARY_EXTENSION = "brushlibrary"
         /** Other apps' brush files: Photoshop's, GIMP's brushes, pipes and generated brushes, Krita's presets and bundles, Clip Studio's sub tools and their groups. */
-        val OTHER_BRUSH_EXTENSIONS = listOf("abr", "gbr", "gih", "vbr", "kpp", "bundle", "sut", "sutg")
+        val OTHER_BRUSH_EXTENSIONS = OTHER_BRUSH_FILE_EXTENSIONS
         val PACKAGE_LABEL = PACKAGE_EXTENSION.replaceFirstChar(Char::titlecase)
 
         /** Several artworks shared as one PDF from the gallery itself (not a stack) are named so. */
@@ -10451,6 +11615,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         /** A press of □ this short, used by nothing, is a tap. */
         const val MODIFY_TAP_MS = 500L
         const val PRESETS = "presets"
+        const val CUSTOM_LAST = "custom_last"
         const val INPUT_STABILIZATION = "input_stabilization"
         const val INPUT_MOTION = "input_motion_filtering"
         const val INPUT_EXPRESSION = "input_motion_expression"
@@ -10462,6 +11627,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         /** The timeline's frame pictures' longest side, pixels; a frame's longest hold. */
         const val FRAME_THUMB_SIDE = 96
         const val MAX_HOLD = 60
+        /**
+         * A frame's picture the core has none of yet is asked for again this soon, twice as long
+         * after each time up to the most, and given up on after the last (a canvas that never draws).
+         */
+        const val FRAME_THUMB_AGAIN_MS = 100L
+        const val FRAME_THUMB_AGAIN_MOST_MS = 1000L
+        const val FRAME_THUMB_GIVE_UP_MS = 120_000L
         /** A Web Ready animation's longest side, pixels. */
         const val WEB_READY_SIDE = 480
         /** An animated video's longest side at most, pixels. */
@@ -10536,3 +11708,5 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 }
 
+/** The curves channel a tap on row [row] of [channels] chooses: Gamma, Red, Green, Blue, and Alpha when there are five. */
+internal fun curveChannelChosen(row: Int, channels: Int): Int = row.coerceIn(0, (channels - 1).coerceAtLeast(0))

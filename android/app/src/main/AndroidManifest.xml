@@ -10,12 +10,18 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
 
+    <!-- Plugins' HTTP requests (docs/plugins/v2.md): only a plugin someone turned on, with
+         Restricted mode off, makes one; the app itself goes online for nothing -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <application
+        android:name=".ProCraftApplication"
         android:allowBackup="false"
         android:enableOnBackInvokedCallback="true"
         android:largeHeap="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:localeConfig="@xml/procraft_locales"
         android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="false"
         android:theme="@style/Theme.ProCraft">
@@ -61,6 +67,12 @@
                 <data android:pathSuffix=".procraft-plugin" />
                 <data android:pathPattern=".*\\.procraft-plugin" />
                 <data android:pathPattern=".*\\..*\\.procraft-plugin" />
+                <data android:pathSuffix=".craft-plugin" />
+                <data android:pathPattern=".*\\.craft-plugin" />
+                <data android:pathPattern=".*\\..*\\.craft-plugin" />
+                <data android:pathSuffix=".tooncraft-plugin" />
+                <data android:pathPattern=".*\\.tooncraft-plugin" />
+                <data android:pathPattern=".*\\..*\\.tooncraft-plugin" />
                 <data android:pathSuffix=".procraftplugin" />
                 <data android:pathPattern=".*\\.procraftplugin" />
                 <data android:pathPattern=".*\\..*\\.procraftplugin" />
@@ -127,6 +139,12 @@
                 <data android:pathSuffix=".procraft-plugin" />
                 <data android:pathPattern=".*\\.procraft-plugin" />
                 <data android:pathPattern=".*\\..*\\.procraft-plugin" />
+                <data android:pathSuffix=".craft-plugin" />
+                <data android:pathPattern=".*\\.craft-plugin" />
+                <data android:pathPattern=".*\\..*\\.craft-plugin" />
+                <data android:pathSuffix=".tooncraft-plugin" />
+                <data android:pathPattern=".*\\.tooncraft-plugin" />
+                <data android:pathPattern=".*\\..*\\.tooncraft-plugin" />
                 <data android:pathSuffix=".procraftplugin" />
                 <data android:pathPattern=".*\\.procraftplugin" />
                 <data android:pathPattern=".*\\..*\\.procraftplugin" />
@@ -180,6 +198,16 @@
                 <data android:pathPattern=".*\\..*\\.usdz" />
             </intent-filter>
         </activity>
+
+        <!-- the phone interface (Pocket), when it is the one chosen (Prefs' Pocket / Full): started by
+             MainActivity, which stays the launcher's and the files' way in; upright, the canvas
+             keeping its surface through other changes -->
+        <activity
+            android:name=".PocketActivity"
+            android:configChanges="screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.ProCraftPocket" />
 
         <!-- the app's settings: also what Android's page for the app links to -->
         <activity
@@ -228,6 +256,16 @@
             <meta-data
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/shared_files" />
+        </provider>
+        <!-- what the phone interface shares (palettes, layers, artworks): from the cache's share folder only -->
+        <provider
+            android:name="io.github.artcraftandroid.procraftpocket.PocketShareProvider"
+            android:authorities="${applicationId}.pocketshare"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/pocket_share_paths" />
         </provider>
         <!-- artworks dragged out of the gallery, made when another app opens them -->
         <provider

@@ -47,17 +47,8 @@ private let barStops: [UInt32] = [
 ]
 
 private let units: [(unit: GuideUnit, label: String)] = [
-    (.millimeters, "Millimeters"), (.centimeters, "Centimeters"), (.inches, "Inches"), (.pixels, "Pixels"),
+    (.millimeters, tr("Millimeters")), (.centimeters, tr("Centimeters")), (.inches, tr("Inches")), (.pixels, tr("Pixels")),
 ]
-
-/// A grid size slider's position for a size, and back (canvas pixels, 10 to 500).
-private func sizeToSlider(_ px: Float) -> Float {
-    (min(max((px - 10) / 490, 0), 1)).squareRoot()
-}
-
-private func sliderToSize(_ v: Float) -> Float {
-    10 + v * v * 490
-}
 
 /// A handle tapped in the guide editor, at `at` (window points): a perspective guide's point
 /// (`point`, its place) offers Delete, the centre of the others Reset.
@@ -162,6 +153,11 @@ final class GuideTool {
         )
     }
 
+    /// The grid size's slider moved to `at` (0..1): the core makes it a size.
+    func setSizeSlider(_ at: Float) {
+        info = model.session.setGuideSizeSlider(at: at)
+    }
+
     /// The shown grid's size typed on its keypad: `typed` so far, in `unit`. It changes at once.
     func setLength(_ typed: String, unit: GuideUnit) {
         info = model.session.setGuideLength(typed: typed, unit: unit)
@@ -251,14 +247,14 @@ struct GuideEditor: View {
 
     private var header: some View {
         ZStack(alignment: .topLeading) {
-            Text(verbatim: "Drawing Guides")
+            Text(verbatim: tr("Drawing Guides"))
                 .font(.system(size: 20, weight: .bold))
                 .foregroundStyle(guideTitle)
                 .lineLimit(1)
                 .offset(x: 32, y: 29)
             HStack(spacing: 13) {
                 Spacer(minLength: 0)
-                Text(verbatim: "Cancel")
+                Text(verbatim: tr("Cancel"))
                     .font(.system(size: 17))
                     .foregroundStyle(Look.shared.light ? Color(argb: 0xFF58_5858) : guideTitle)
                     .lineLimit(1)
@@ -293,7 +289,7 @@ struct GuideEditor: View {
             ColorBar(hue: g.hue) { tool.setLook(hue: $0) }
                 .offset(y: 84)
             if g.kind == .perspective, g.vanishing.isEmpty {
-                Text(verbatim: "Tap to create vanishing points")
+                Text(verbatim: tr("Tap to create vanishing points"))
                     .font(.system(size: 12))
                     .foregroundStyle(guideTitle)
                     .lineLimit(1)
@@ -337,7 +333,7 @@ private struct GuideNodeMenuView: View {
     var body: some View {
         let below = menu.at.y < nodeMenuBelowUnder
         let top = below ? menu.at.y + nodeMenuGap : menu.at.y - nodeMenuGap - nodeMenuRow
-        Text(verbatim: menu.point != nil ? "Delete" : "Reset")
+        Text(verbatim: menu.point != nil ? tr("Delete") : tr("Reset"))
             .font(.system(size: 17))
             .foregroundStyle(Color.white)
             .lineLimit(1)
@@ -384,10 +380,10 @@ private struct GuideToolbar: View {
     let onChip: () -> Void
 
     private static let kinds: [(kind: GuideType, row: Kind)] = [
-        (.grid, Kind(icon: PcIcons.guideGrid, label: "2D Grid", width: 114)),
-        (.isometric, Kind(icon: PcIcons.guideIsometric, label: "Isometric", width: 123)),
-        (.perspective, Kind(icon: PcIcons.chromaPerspective, label: "Perspective", width: 138)),
-        (.symmetry, Kind(icon: PcIcons.guideSymmetry, label: "Symmetry", width: 129)),
+        (.grid, Kind(icon: PcIcons.guideGrid, label: tr("2D Grid"), width: 114)),
+        (.isometric, Kind(icon: PcIcons.guideIsometric, label: tr("Isometric"), width: 123)),
+        (.perspective, Kind(icon: PcIcons.chromaPerspective, label: tr("Perspective"), width: 138)),
+        (.symmetry, Kind(icon: PcIcons.guideSymmetry, label: tr("Symmetry"), width: 129)),
     ]
 
     private var kindsSwitch: some View {
@@ -401,21 +397,21 @@ private struct GuideToolbar: View {
     private func look(_ width: CGFloat) -> some View {
         let g = tool.info
         return Group {
-            OptionSlider(label: "Opacity", value: g.opacity, shown: reading(g.opacity, max: true), width: width) { tool.setLook(opacity: $0) }
-            OptionSlider(label: "Thickness", value: g.thickness, shown: reading(g.thickness, max: true), width: width) { tool.setLook(thickness: $0) }
+            OptionSlider(label: tr("Opacity"), value: g.opacity, shown: reading(g.opacity, max: true), width: width) { tool.setLook(opacity: $0) }
+            OptionSlider(label: tr("Thickness"), value: g.thickness, shown: reading(g.thickness, max: true), width: width) { tool.setLook(thickness: $0) }
         }
     }
 
     private func gridSize(_ width: CGFloat) -> some View {
         let g = tool.info
         return OptionSlider(
-            label: "Grid size", value: sizeToSlider(g.size), shown: g.sizeLabel, width: width, chip: true, onChip: onChip,
-            onChange: { tool.setLook(size: sliderToSize($0)) }
+            label: tr("Grid size"), value: g.sizeSlider, shown: g.sizeLabel, width: width, chip: true, onChip: onChip,
+            onChange: { tool.setSizeSlider($0) }
         )
     }
 
     private func optionsButton(_ width: CGFloat) -> some View {
-        Text(verbatim: "Options")
+        Text(verbatim: tr("Options"))
             .font(.system(size: 15))
             .foregroundStyle(guideLabel)
             .lineLimit(1)
@@ -427,7 +423,7 @@ private struct GuideToolbar: View {
 
     private var assisted: some View {
         HStack(spacing: 0) {
-            Text(verbatim: "Assisted Drawing")
+            Text(verbatim: tr("Assisted Drawing"))
                 .font(.system(size: 15))
                 .foregroundStyle(guideLabel)
                 .lineLimit(1)
@@ -527,7 +523,7 @@ private struct GridSizeKeypad: View {
         let w = min(max((screenWidth - 16 - keyGroups * 2 - keyGap * 2) / 5, 40), 150)
         VStack(spacing: 0) {
             ZStack(alignment: .leading) {
-                Text(verbatim: "Length")
+                Text(verbatim: tr("Length"))
                     .padding(.leading, 16)
                 Text(verbatim: typed)
                     .padding(.leading, 160)
@@ -561,8 +557,8 @@ private struct GridSizeKeypad: View {
                     }
                 }
                 VStack(spacing: keyGap) {
-                    key("Backspace", fill: sheetKey, ink: sheetInk, size: 16, width: w) { onKey("⌫") }
-                    key("Done", fill: sheetKey, ink: sheetInk, size: 16, width: w, height: keyHeight * 3 + keyGap * 2, tap: onDone)
+                    key(tr("Backspace"), fill: sheetKey, ink: sheetInk, size: 16, width: w) { onKey("⌫") }
+                    key(tr("Done"), fill: sheetKey, ink: sheetInk, size: 16, width: w, height: keyHeight * 3 + keyGap * 2, tap: onDone)
                 }
             }
             Spacer(minLength: 0)
@@ -582,7 +578,7 @@ private struct SymmetryOptions: View {
     let screen: CGSize
 
     private static let kinds: [(kind: SymmetryType, label: String)] = [
-        (.vertical, "Vertical"), (.horizontal, "Horizontal"), (.quadrant, "Quadrant"), (.radial, "Radial"),
+        (.vertical, tr("Vertical")), (.horizontal, tr("Horizontal")), (.quadrant, tr("Quadrant")), (.radial, tr("Radial")),
     ]
 
     private func switchRow(_ label: String, on: Bool, change: @escaping () -> Void) -> some View {
@@ -608,7 +604,7 @@ private struct SymmetryOptions: View {
             arrowX: middle - left, left: left, bottom: wide ? screen.height - 89 : screen.height - 98,
             screenWidth: screen.width
         ) {
-            ToolbarMenuTitle(text: "Guide Options")
+            ToolbarMenuTitle(text: tr("Guide Options"))
                 .padding(.bottom, 10)
             ToolbarMenuGroup {
                 ForEach(Self.kinds.indices, id: \.self) { i in
@@ -633,8 +629,8 @@ private struct SymmetryOptions: View {
                 }
             }
             .padding(.bottom, 14)
-            switchRow("Rotational Symmetry", on: g.rotational) { tool.setSymmetry(g.symmetry, rotational: !g.rotational) }
-            switchRow("Assisted Drawing", on: g.assisted) { tool.setAssisted(!g.assisted) }
+            switchRow(tr("Rotational Symmetry"), on: g.rotational) { tool.setSymmetry(g.symmetry, rotational: !g.rotational) }
+            switchRow(tr("Assisted Drawing"), on: g.assisted) { tool.setAssisted(!g.assisted) }
         }
     }
 }

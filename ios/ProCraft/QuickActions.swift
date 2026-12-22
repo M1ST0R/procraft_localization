@@ -88,6 +88,35 @@ extension CanvasModel {
             QuickMenus.shared.shown = QuickMenus.shared.active
         }
         quickMenuAt = quickMenuAt == nil ? at : nil
+        quickMenuAimed = nil
+    }
+
+    /// The touch that opened the QuickMenu, still down, is at window point `at` (in points): the
+    /// button it aims at shows pressed (the core's aim, read in points from the ring's middle: once
+    /// the touch has gone a little way from where it opened the menu, the button it is on, else the
+    /// one its way points to).
+    func aimQuickMenu(at: CGPoint) {
+        guard let opened = quickMenuAt, let middle = quickRing else {
+            quickMenuAimed = nil
+            return
+        }
+        let aimed = quickMenuAim(
+            x: Float(at.x - middle.x), y: Float(at.y - middle.y),
+            fromX: Float(opened.x - middle.x), fromY: Float(opened.y - middle.y)
+        )
+        quickMenuAimed = aimed.map { Int($0) }
+    }
+
+    /// That touch let go at window point `at` (in points): the button it aims at is tapped, which
+    /// closes the menu; aiming at none (a tap), the menu stays open. Called off (`run` false),
+    /// nothing is tapped.
+    func quickMenuLetGo(at: CGPoint, run: Bool) {
+        aimQuickMenu(at: at)
+        let slot = run ? quickMenuAimed : nil
+        quickMenuAimed = nil
+        guard let opened = quickMenuAt, let slot else { return }
+        quickMenuAt = nil
+        runQuickSlot(slot, at: opened)
     }
 
     /// The brush button `i` of the ring gives the current tool, if it is set to one still in the
@@ -123,7 +152,35 @@ extension CanvasModel {
             return
         }
         guard let menu = QuickMenus.shared.menu, menu.slots.indices.contains(i) else { return }
-        runQuickAction(menu.slots[i], at: at)
+        runQuickByPerson(menu.slots[i], at: at)
+    }
+
+    /// Does `a` as a person asked for it (a QuickMenu button, a Pencil gesture) at window point
+    /// `at`: through the plugins stepping in on the app's commands.
+    func runQuickByPerson(_ a: QuickAction, at: CGPoint) {
+        throughPlugins(.quick(action: a, x: Float(at.x), y: Float(at.y))) { runQuickAction(a, at: at) }
+    }
+
+    /// Undo as a person asked for it (a two-finger tap, a button): through the plugins stepping in
+    /// on the app's commands, as Undo's QuickMenu button.
+    func undoByPerson() {
+        throughPlugins(.quick(action: .undo, x: 0, y: 0)) { undo() }
+    }
+
+    /// Redo as a person asked for it (a three-finger tap, a button): through the plugins stepping in
+    /// on the app's commands, as Redo's QuickMenu button.
+    func redoByPerson() {
+        throughPlugins(.quick(action: .redo, x: 0, y: 0)) { redo() }
+    }
+
+    /// A command a person ran (`run` does it): the plugins stepping in on it told, and the app's own
+    /// done unless one replaced it (then it comes back with the plugins' commands if it goes ahead
+    /// after all).
+    func throughPlugins(_ command: AppCommand, _ run: () -> Void) {
+        let store = PluginsModel.shared.store
+        guard store.dispatch(command: command) else { return }
+        run()
+        store.commandDone(command: command)
     }
 
     /// Does `a`, a QuickMenu button opened at window point `at`. What has no screen on the iPad yet

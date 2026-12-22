@@ -18,7 +18,7 @@ use crate::reveal::{Reveal, Shake};
 use crate::{CanvasSession, Shared, State};
 
 /// What is said of a fill with more in it than can go through a plugin.
-const TOO_BIG: &str = "This fill is too big for a plugin: it stays as it is.";
+const TOO_BIG: &str = crate::message!("This fill is too big for a plugin: it stays as it is.");
 
 /// The side of the part of the canvas about its point a pour is measured on first: a small fill on
 /// a large canvas reads, measures and pours only there. One that comes within [`POUR_MARGIN`] of
@@ -336,7 +336,7 @@ pub(crate) fn closed_by(hooks: &Hooks, mut mask: Mask, seed: (u32, u32)) -> Opti
     let (right, bottom) = ((x + w + 1).min(mask.width), (y + h + 1).min(mask.height));
     let (width, height) = ((right - left) as usize, (bottom - top) as usize);
     if (width * height) as u64 > MOST_FILL {
-        hooks.say(TOO_BIG);
+        hooks.say(crate::tr(TOO_BIG));
         return None;
     }
     let (stride, words) = (mask.width as usize, width.div_ceil(64));
@@ -672,6 +672,7 @@ impl CanvasSession {
     /// The open pour redone from window point (`x`, `y`) instead, from the layer as it was: off
     /// the canvas it pours nothing until it comes back. False if no pour is open.
     pub fn pour_move(&self, x: f32, y: f32) -> bool {
+        self.frames_laid_first();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let seed = seed_at(st, x, y);
@@ -751,6 +752,8 @@ impl CanvasSession {
     fn begin_pour(&self, x: f32, y: f32, colour: [f32; 3], threshold: f32, spread: bool) -> bool {
         self.pour_end(true, None);
         self.await_pour();
+        // (the layer read once the frames have laid a stroke's end: not laid at once for the read)
+        self.frames_laid_first();
         let ahead = self.read_ahead(x, y);
         let mut guard = self.shared.lock();
         let st = &mut *guard;

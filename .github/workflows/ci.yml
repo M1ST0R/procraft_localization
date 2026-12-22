@@ -1,6 +1,8 @@
 name: CI
 
-# Fast validation only. Packaging is handled by the Android APK and Desktop builds workflows.
+# Run for pull requests and by hand (Actions > CI > Run workflow), not on every push to main. A
+# private copy pays for each minute, so there even a pull request's run skips every job.
+# contributors' pull requests, and by hand (Actions > CI > Run workflow); not every push to main
 on:
   push:
     branches:
@@ -20,6 +22,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_VERSION: "1.99.0"
+  NDK_VERSION: "29.0.14206865"
 
 jobs:
   translation-audit:
@@ -46,58 +49,118 @@ jobs:
               print(f"Syntax OK: {name}")
           PY
 
-  rust-quality:
-    name: Rust formatting and workspace Clippy
+
+  i18n:
+    name: Localizable app and plugin text
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned commit 2026-11-15
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: clippy,rustfmt
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # Existing upstream/localization sources are not yet fully rustfmt-normalized.
-      # Keep this visible as a warning while allowing Clippy and the tests to run independently.
-      - name: Rust formatting (advisory)
-        id: rust-format
-        continue-on-error: true
-        run: cargo fmt --all -- --check
-      - name: Report formatting debt
-        if: steps.rust-format.outcome == 'failure'
-        run: echo "::warning title=Rust formatting debt::Existing Rust files need rustfmt normalization; this does not block Clippy or tests."
-      - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+          fetch-depth: 2
+      - run: python3 tools/check_i18n.py --base "$BASE" --check-existing
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
 
-  desktop-tests:
-    name: Desktop translation and core tests
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned commit 2026-11-15
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Desktop translation tests
-        run: cargo test --locked -p procraft-desktop translation::tests
-      - name: Language-pack runtime tests
-        run: cargo test --locked -p procraft-desktop language_packs::tests
-      - name: Core PNG export tests
-        run: cargo test --locked -p procraft-core --lib project::signature_tests
-      - name: Full workspace tests
-        run: cargo test --locked --workspace
-
-  android-tests:
-    name: Android unit tests
+  rust:
+    name: Rust (format, clippy, tests)
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned commit 2026-11-15
         with:
-          persist-credentials: false
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all --check
+      # the release workflow's tag check and a nightly's notes
+      - run: bash packaging/release-test.sh
+      # Keep WebKitGTK's graphics dependencies off the workspace test runner.
+      - run: cargo clippy --workspace --exclude procraft-web-view --all-targets -- -D warnings
+      - name: Report headless graphics adapter
+        run: cargo test -p procraft-gpu --test gpu_choice report_headless_adapter -- --ignored --exact --nocapture
+      - run: cargo test --workspace --exclude procraft-web-view
+
+  web-view:
+    name: Linux WebKit view
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    env:
+      PROCRAFT_WEB_VIEW_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned commit 2026-11-15
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install WebKitGTK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev xvfb xauth
+      - run: cargo clippy -p procraft-web-view --all-targets -- -D warnings
+      - name: Report headless graphics adapter
+        run: cargo test -p procraft-gpu --test gpu_choice report_headless_adapter -- --ignored --exact --nocapture
+      - run: cargo test -p procraft-web-view
+      # the web view library on a virtual display: a page opened, served, loaded and posting back
+      - name: Web view on a virtual display
+        env:
+          WEBKIT_DISABLE_DMABUF_RENDERER: "1"
+        run: xvfb-run -a cargo test -p procraft-web-view
+
+  plugin-undo:
+    name: Linux plugin undo (software Vulkan)
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    env:
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned commit 2026-11-15
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - name: Report headless graphics adapter
+        run: cargo test -p procraft-gpu --test gpu_choice report_headless_adapter -- --ignored --exact --nocapture
+      - name: Plugin undo with software Vulkan
+        env:
+          PROCRAFT_TEST_PLUGIN_UNDO: "1"
+        run: >-
+          cargo test -p procraft-core --lib -- --exact
+          plugins::v2_tests::the_example_plugin_runs_a_command_edits_pixels_shows_a_panel_and_is_told_events
+          plugins::v2_tests::a_plugin_calls_the_app_s_own_methods_by_name
+          plugins::v2_tests::a_plugin_is_told_strokes_starting_layers_chosen_and_deleted_the_selection_the_brush_and_the_view
+
+  # The code only Apple's systems build (the Mac's pen, Finder, video, PDF and fonts; the iPad app's
+  # layer and render thread), checked as the Mac and iPad builds are made: on a Mac, with Apple's
+  # compiler, as the plugins' compiler builds a C part of its own for the Mac. Never in a private
+  # copy, where a Mac's minutes cost ten times a Linux runner's.
+  apple:
+    name: Clippy for macOS and iPadOS
+    if: ${{ !github.event.repository.private }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned commit 2026-11-15
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-apple-darwin, aarch64-apple-ios
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --target aarch64-apple-darwin -p procraft-desktop -- -D warnings
+      - run: cargo clippy --target aarch64-apple-ios -p procraft-core --lib -- -D warnings
+
+  android:
+    name: Android (clippy, lint, unit tests, release APK)
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -106,16 +169,38 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: aarch64-linux-android, x86_64-linux-android
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --version "4.1.2" --locked
-      - name: Install NDK
+      - name: cargo-ndk
+        run: cargo install cargo-ndk --version "^4" --locked
+      - name: NDK
         run: |
-          set +o pipefail
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;29.0.14206865" > /dev/null
-          set -o pipefail
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      # the code only Android builds (the surface and the render thread)
+      - name: Clippy for Android
+        run: cargo ndk -t arm64-v8a --platform 26 clippy -p procraft-core --lib -- -D warnings
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
-      - name: Android unit tests (x86_64)
+      - name: Release APK and lint
         working-directory: android
-        run: ./gradlew --no-daemon :app:testDebugUnitTest -Pprocraft.abis=x86_64
+        run: ./gradlew --no-daemon :app:assembleFullRelease :app:lintFullRelease
+      - name: Unit tests
+        working-directory: android
+        run: ./gradlew --no-daemon :app:testFullDebugUnitTest -Pprocraft.abis=x86_64
+      - name: 16 KB pages
+        run: |
+          apk=android/app/build/outputs/apk/full/release/app-full-release.apk
+          tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          "$tools/zipalign" -c -P 16 -v 4 "$apk" > /dev/null
+          readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          dir=$(mktemp -d)
+          unzip -q "$apk" 'lib/*' -d "$dir"
+          for so in "$dir"/lib/*/*.so; do
+            for align in $("$readelf" -lW "$so" | awk '$1 == "LOAD" { print $NF }'); do
+              if [ $((align)) -lt 16384 ]; then
+                echo "$so: a segment aligned to $align"
+                exit 1
+              fi
+            done
+          done
+          echo "every library's segments are aligned to 16 KB"

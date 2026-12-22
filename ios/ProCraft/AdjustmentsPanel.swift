@@ -39,7 +39,7 @@ struct AdjustmentsPanel: View {
     private var filterRows: some View {
         VStack(spacing: 10) {
             group {
-                row("Adjustments") { showFilters = false }
+                row(tr("Adjustments")) { showFilters = false }
                 ForEach(filters, id: \.id) { filter in
                     Rectangle().fill(Pc.actionsSeparator).frame(height: 1)
                     row(filter.name) { model.startPluginFilter(filter) }
@@ -58,54 +58,64 @@ struct AdjustmentsPanel: View {
         }
     }
 
+    /// The groups of rows (or the plugins' rows), 8 under the header and 10 in from the sides.
+    private var list: some View {
+        VStack(spacing: 10) {
+            if showFilters {
+                filterRows
+            } else {
+                ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
+                    VStack(spacing: 0) {
+                        ForEach(Array(group.enumerated()), id: \.offset) { i, adjustment in
+                            if i > 0 {
+                                Rectangle().fill(Pc.actionsSeparator).frame(height: 1)
+                            }
+                            Text(verbatim: adjustmentLabel(adjustment: adjustment))
+                                .font(.system(size: 17))
+                                .foregroundStyle(menuText)
+                                .lineLimit(1)
+                                .padding(.leading, 15)
+                                .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    model.startAdjustment(adjustment)
+                                }
+                        }
+                    }
+                    .background(RoundedRectangle(cornerRadius: 13, style: .circular).fill(Pc.actionsGroup))
+                    .clipShape(RoundedRectangle(cornerRadius: 13, style: .circular))
+                }
+                if !filters.isEmpty || !actions.isEmpty {
+                    group { row(tr("Plugins")) { showFilters = true } }
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+    }
+
     var body: some View {
         Popover(width: adjustmentsWidth, arrowX: arrowX) {
             VStack(alignment: .leading, spacing: 0) {
                 // a 52 header, the title's capitals from 28.5 below the panel's top; the groups 8
                 // into the list under it
-                Text(verbatim: showFilters ? "Plugins" : "Adjustments")
+                Text(verbatim: showFilters ? tr("Plugins") : tr("Adjustments"))
                     .font(.system(size: 24, weight: .bold))
                     .foregroundStyle(Pc.panelTitle)
                     .lineLimit(1)
                     .padding(.leading, 24)
                     .padding(.top, 22.5)
                     .frame(height: 52, alignment: .topLeading)
-                ScrollView {
-                    VStack(spacing: 10) {
-                        if showFilters {
-                            filterRows
-                        } else {
-                        ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
-                            VStack(spacing: 0) {
-                                ForEach(Array(group.enumerated()), id: \.offset) { i, adjustment in
-                                    if i > 0 {
-                                        Rectangle().fill(Pc.actionsSeparator).frame(height: 1)
-                                    }
-                                    Text(verbatim: adjustmentLabel(adjustment: adjustment))
-                                        .font(.system(size: 17))
-                                        .foregroundStyle(menuText)
-                                        .lineLimit(1)
-                                        .padding(.leading, 15)
-                                        .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44, alignment: .leading)
-                                        .contentShape(Rectangle())
-                                        .onTapGesture {
-                                            model.startAdjustment(adjustment)
-                                        }
-                                }
-                            }
-                            .background(RoundedRectangle(cornerRadius: 13, style: .circular).fill(Pc.actionsGroup))
-                            .clipShape(RoundedRectangle(cornerRadius: 13, style: .circular))
-                        }
-                        if !filters.isEmpty || !actions.isEmpty {
-                            group { row("Plugins") { showFilters = true } }
-                        }
-                        }
+                // as tall as its rows, scrolling only where the room under the button is less
+                // (a scroll view alone took all the room, leaving it empty under the last group)
+                ViewThatFits(in: .vertical) {
+                    list
+                    ScrollView {
+                        list
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.top, 8)
-                    .padding(.bottom, 10)
+                    .scrollIndicators(.hidden)
                 }
-                .scrollIndicators(.hidden)
             }
         }
         #if DEBUG

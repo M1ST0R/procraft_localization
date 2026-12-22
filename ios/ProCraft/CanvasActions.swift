@@ -57,28 +57,67 @@ struct PickedMovie: Transferable {
 
 /// The Actions panel's work on the open artwork: what it shares, and what it brings in.
 extension CanvasModel {
+    /// The export card's Cancel: the card goes at once (it waited for the work before, however long
+    /// that took), the core's export stops at its next layer or frame, and nothing is shared.
+    func cancelExport() {
+        guard exportShown != nil, !exportCancelled else { return }
+        exportCancelled = true
+        session.cancelExport()
+        AppLog.info("ProCraft", "the export was cancelled at \(Self.said(session.exportStage())): its card went at once")
+        exportShown = nil
+    }
+
+    /// An export may begin: none is under way, nor one cancelled still ending (that is told).
+    func exportMayBegin() -> Bool {
+        guard exportShown == nil else { return false }
+        guard !exportBusy else {
+            AppLog.info("ProCraft", "an export asked while the one before still ends: not begun")
+            showNotice(tr("The last export is still stopping. Try again in a moment."), warning: true)
+            return false
+        }
+        return true
+    }
+
+    /// A cancelled export's end: what it made goes, said in the log.
+    func cancelledExportEnded(_ files: [URL], since: Date) {
+        for file in files {
+            try? FileManager.default.removeItem(at: file)
+        }
+        AppLog.info("ProCraft", "the cancelled export ended \(Int(Date().timeIntervalSince(since) * 1000)) ms after it began")
+    }
+
+    /// A stage as the log says it.
+    static func said(_ stage: String) -> String {
+        stage.isEmpty ? "its start" : stage
+    }
+
     /// Runs `work`, an export by the core, off the main thread with the export card showing how far
-    /// it has come and a check once made; what it made goes to the share sheet. Cancelled, nothing
-    /// is shared; made nothing, `failed` is told.
+    /// it has come and a check once made; what it made goes to the share sheet. Cancelled, the card
+    /// goes at once and nothing is shared; made nothing, `failed` is told.
     private func exporting(
         failed: @escaping @autoclosure () -> String, progress: (() -> Float)? = nil,
         _ work: @escaping (CanvasSession) -> [URL]
     ) {
-        guard exportShown == nil else { return }
+        guard exportMayBegin() else { return }
         let session = session
         session.resetExportProgress()
         exportCancelled = false
+        exportBusy = true
         exportShown = ProgressShown(progress: 0)
+        let began = Date()
         let poll = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            self?.exportShown = ProgressShown(progress: progress?() ?? session.exportProgress())
+            guard let self, !self.exportCancelled else { return }
+            self.exportShown = ProgressShown(progress: progress?() ?? session.exportProgress())
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let files = work(session)
             DispatchQueue.main.async {
                 poll.invalidate()
                 guard let self else { return }
+                self.exportBusy = false
                 if self.exportCancelled {
                     self.exportShown = nil
+                    self.cancelledExportEnded(files, since: began)
                 } else if files.isEmpty {
                     self.exportShown = nil
                     self.showNotice(failed(), warning: true)
@@ -99,7 +138,7 @@ extension CanvasModel {
     func shareTimeLapse(seconds: Int?) {
         let lapse = timeLapse.lapse
         guard lapse.count > 0 else {
-            saying = ("Time-lapse", "There is no time-lapse to export yet.")
+            saying = (tr("Time-lapse"), tr("There is no time-lapse to export yet."))
             return
         }
         let meter = ExportMeter()
@@ -118,7 +157,7 @@ extension CanvasModel {
                 // frames left in their place, not left out silently
                 DispatchQueue.main.async {
                     self?.showNotice(
-                        "\(unread) frames of the time-lapse can't be read on this device: the one before each shows in its place.",
+                        tr("{0} frames of the time-lapse can't be read on this device: the one before each shows in its place.", unread),
                         warning: true
                     )
                 }
@@ -130,16 +169,21 @@ extension CanvasModel {
     /// The layered package, named with `suffix`.
     func sharePackage(suffix: String) {
         let lapse = timeLapse.lapse
-        exporting(failed: "The artwork couldn't be exported.") { session in
+        exporting(failed: tr("The artwork couldn't be exported.")) { session in
             let base = exportFileName(name: session.name(), package: true)
             let out = Sharing.exportsDir.appendingPathComponent(base + suffix)
-            let made = (try? session.exportPackage(path: out.path, seed: UInt64.random(in: 0 ... UInt64.max), timeLapse: lapse.forPackage())) != nil
-            return made ? [out] : []
+            do {
+                try session.exportPackage(path: out.path, seed: UInt64.random(in: 0 ... UInt64.max), timeLapse: lapse.forPackage())
+                return [out]
+            } catch {
+                AppLog.warn("ProCraft", "exporting a package: \(error)")
+                return []
+            }
         }
     }
 
     func share(_ kind: ShareKind, quality: UInt8 = PdfQuality.best) {
-        exporting(failed: "The artwork couldn't be exported.") { session in
+        exporting(failed: tr("The artwork couldn't be exported.")) { session in
             let dir = Sharing.exportsDir
             let base = exportFileName(name: session.name(), package: false)
             func file(_ suffix: String) -> URL {
@@ -175,6 +219,8 @@ extension CanvasModel {
                     return try session.exportLayerPngs(dir: folder.path).map { URL(fileURLWithPath: $0) }
                 }
             } catch {
+                // (the core's own line says the stage it got to)
+                AppLog.warn("ProCraft", "exporting \(kind): \(error)")
                 return []
             }
         }
@@ -183,7 +229,7 @@ extension CanvasModel {
     /// The model, a picture of it or its textures, to share.
     func shareModel(_ kind: ModelShareKind) {
         let dir = dir
-        exporting(failed: "The model couldn't be exported.") { session in
+        exporting(failed: tr("The model couldn't be exported.")) { session in
             let exports = Sharing.exportsDir
             let base = exportFileName(name: session.name(), package: false)
             func file(_ suffix: String) -> URL {
@@ -231,7 +277,7 @@ extension CanvasModel {
                 if made {
                     Sharing.viewInRoom(out)
                 } else {
-                    self?.showNotice("The model couldn't be exported.", warning: true)
+                    self?.showNotice(tr("The model couldn't be exported."), warning: true)
                 }
             }
         }
@@ -279,24 +325,29 @@ extension CanvasModel {
 
     /// The model's turntable made and shared, with the export card showing how far it has come.
     func shareTurntable(_ format: AnimatedFormat, done: @escaping () -> Void) {
-        guard exportShown == nil else { return }
+        guard exportMayBegin() else { return }
         let session = session
         let t = scene.turntable
         let size = scene.turntablePixels
         session.resetExportProgress()
         exportCancelled = false
+        exportBusy = true
         exportShown = ProgressShown(progress: 0)
+        let began = Date()
         let meter = ExportMeter()
         let poll = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            self?.exportShown = ProgressShown(progress: format.video ? meter.share : session.exportProgress())
+            guard let self, !self.exportCancelled else { return }
+            self.exportShown = ProgressShown(progress: format.video ? meter.share : session.exportProgress())
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let url = Self.exportTurntable(session, format, t, size: size, meter: meter) { self?.exportCancelled == true }
             DispatchQueue.main.async {
                 poll.invalidate()
                 guard let self else { return }
+                self.exportBusy = false
                 if self.exportCancelled {
                     self.exportShown = nil
+                    self.cancelledExportEnded(url.map { [$0] } ?? [], since: began)
                 } else if let url {
                     self.exportShown = ProgressShown(progress: 1, done: true)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
@@ -306,7 +357,7 @@ extension CanvasModel {
                     }
                 } else {
                     self.exportShown = nil
-                    self.showNotice("The animation could not be exported.", warning: true)
+                    self.showNotice(tr("The animation could not be exported."), warning: true)
                 }
             }
         }
@@ -314,7 +365,7 @@ extension CanvasModel {
 
     /// The file a plugin makes of the artwork's layers of a kind it adds (`e`), to share.
     func sharePlugin(_ e: PluginExport) {
-        exporting(failed: "The artwork couldn't be exported.") { session in
+        exporting(failed: tr("The artwork couldn't be exported.")) { session in
             let base = exportFileName(name: session.name(), package: false)
             let out = Sharing.exportsDir.appendingPathComponent(base).appendingPathExtension(e.`extension`)
             let made = (try? session.exportPlugin(key: e.key, path: out.path)) != nil
@@ -329,24 +380,24 @@ extension CanvasModel {
     func insertPicture(_ data: Data?, name: String?, isPrivate: Bool, transform: Bool = true) -> Bool {
         closePanels()
         guard let data else {
-            showNotice("This picture can't be opened.", warning: true)
+            showNotice(tr("This picture can't be opened."), warning: true)
             return false
         }
         // a moving GIF: its frames (a still one is a picture)
         if name?.lowercased().hasSuffix(".gif") == true, let done = session.insertGifFrames(bytes: data, private: isPrivate) {
             if done.added == 0 {
-                showNotice(done.full ? noRoomSaid() : "This picture can't be opened.", warning: true)
+                showNotice(done.full ? noRoomSaid() : tr("This picture can't be opened."), warning: true)
                 return false
             }
             refresh()
-            showDone("Frames saved to timeline")
+            showDone(tr("Frames saved to timeline"))
             if done.full {
                 showNotice(noRoomSaid(), warning: true)
             }
             return !done.full
         }
         guard let image = GalleryModel.decode(data, p3: CanvasSpace.shared.p3)?.image else {
-            showNotice("This picture can't be opened.", warning: true)
+            showNotice(tr("This picture can't be opened."), warning: true)
             return false
         }
         // on a model it is placed on the surface, not in the texture
@@ -373,7 +424,7 @@ extension CanvasModel {
     func insertVideo(_ url: URL, isPrivate: Bool, done: @escaping (Bool) -> Void = { _ in }) {
         closePanels()
         guard !scene.open else {
-            showNotice("A video can't be placed on a model.", warning: true)
+            showNotice(tr("A video can't be placed on a model."), warning: true)
             done(false)
             return
         }
@@ -381,14 +432,14 @@ extension CanvasModel {
         let fps = min(max(animationAssist.settings?.fps ?? firstFps, 1), 60)
         let p3 = CanvasSpace.shared.p3
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let read = Self.videoFrames(url, fps: fps, p3: p3) { session.insertImage(image: $0, private: isPrivate) != nil }
+            let read = Self.videoFrames(url, fps: fps, p3: p3) { session.insertFrame(image: $0, private: isPrivate) != nil }
             DispatchQueue.main.async {
                 guard let self else {
                     done(false)
                     return
                 }
                 guard read.added > 0 else {
-                    self.showNotice(read.full ? self.noRoomSaid() : "This video can't be opened.", warning: true)
+                    self.showNotice(read.full ? self.noRoomSaid() : tr("This video can't be opened."), warning: true)
                     done(false)
                     return
                 }
@@ -398,7 +449,7 @@ extension CanvasModel {
                 } else {
                     self.refresh()
                 }
-                self.showDone("Frames saved to timeline")
+                self.showDone(tr("Frames saved to timeline"))
                 if read.full {
                     self.showNotice(self.noRoomSaid(), warning: true)
                 }
@@ -469,10 +520,20 @@ extension CanvasModel {
         return ThumbnailImage(width: UInt32(width), height: UInt32(height), rgba: Data(pixels))
     }
 
-    /// A file from the picker, read with the access it gave: a video's frames, or a picture.
+    /// A file from the picker, read with the access it gave: a video's frames, or a picture. The
+    /// picker's copy goes once it is read; one that can't be read says why.
     func insertFile(_ url: URL, isPrivate: Bool) {
         guard url.isMovie else {
-            insertPicture(url.readPicked(), name: url.lastPathComponent, isPrivate: isPrivate)
+            let bytes: Data
+            do {
+                bytes = try url.readPickedOrWhy()
+            } catch {
+                url.dropPickedCopy()
+                ImportProblem.tell(tr("{0}: this file couldn't be read.", url.lastPathComponent), reason: ImportProblem.reason(error))
+                return
+            }
+            url.dropPickedCopy()
+            insertPicture(bytes, name: url.lastPathComponent, isPrivate: isPrivate)
             return
         }
         let scoped = url.startAccessingSecurityScopedResource()
@@ -480,6 +541,7 @@ extension CanvasModel {
             if scoped {
                 url.stopAccessingSecurityScopedResource()
             }
+            url.dropPickedCopy()
         }
     }
 

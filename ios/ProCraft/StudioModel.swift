@@ -23,10 +23,9 @@ struct BrushAbout {
     let resetMade: Int64?
 }
 
-/// A shipped shape or grain image, as the source library shows it.
+/// A procedural grain shown in the plugin texture sheet.
 struct LibrarySource: Sendable {
     let name: String
-    let pixels: Data
     let image: UIImage?
 }
 
@@ -76,6 +75,8 @@ final class StudioModel {
 
     /// The drawing pad's canvas, while the studio is open and the pad has been laid out.
     @ObservationIgnored private(set) var pad: CanvasSession?
+    /// The pad view whose layer the pad draws into: only it lets the pad's window go.
+    @ObservationIgnored weak var padHolder: AnyObject?
     /// The pad is shown as a sphere with the brush's materials.
     @ObservationIgnored private var padSphere = false
     /// The studio is open on a brush just made: cancelling throws it away.
@@ -164,6 +165,7 @@ final class StudioModel {
         // the pad's canvas goes with the studio
         pad?.detachWindow()
         pad = nil
+        padHolder = nil
         preview = nil
         model.libraryChanged()
         // brushes read while the studio was open join the library now
@@ -289,7 +291,8 @@ final class StudioModel {
                 }
                 DispatchQueue.main.async {
                     guard let self, self.isOpen, self.dual else { return }
-                    self.parts = made
+                    // (a part whose ask gave way to a newer one keeps the stroke it shows)
+                    self.parts = zip(made, self.parts).map { $0 ?? $1 }
                 }
             }
         }
@@ -362,7 +365,7 @@ final class StudioModel {
     func keepSource(_ kind: SourceKind, pixels: Data, shipped: Int?) {
         var changed = false
         if let shipped {
-            changed = session.setStudioShippedSource(kind: kind, index: UInt32(shipped))
+            changed = session.setStudioLibrarySource(kind: kind, index: UInt32(shipped))
         } else if !pixels.isEmpty {
             changed = session.setStudioSource(kind: kind, pixels: pixels)
         }
@@ -377,7 +380,7 @@ final class StudioModel {
     /// A picture from elsewhere as a source image; none if it can't be read.
     func source(fromPicture data: Data?) -> Data? {
         guard let data, let picture = UIImage(data: data), let made = SourceImages.source(from: picture) else {
-            model.showNotice("This picture can't be opened.", warning: true)
+            model.showNotice(tr("This picture can't be opened."), warning: true)
             return nil
         }
         return made
@@ -390,11 +393,11 @@ final class StudioModel {
             return own
         }
         guard let picture = UIPasteboard.general.image else {
-            model.showNotice("There's no picture to paste.", warning: true)
+            model.showNotice(tr("There's no picture to paste."), warning: true)
             return nil
         }
         guard let made = SourceImages.source(from: picture) else {
-            model.showNotice("This picture can't be opened.", warning: true)
+            model.showNotice(tr("This picture can't be opened."), warning: true)
             return nil
         }
         return made
@@ -538,13 +541,6 @@ enum SourceImages {
         return sourceFromPicture(rgba: Data(rgba), width: UInt32(w), height: UInt32(h))
     }
 
-    /// Library image `index`'s place among the shipped images: none for the grains' Blank, which
-    /// isn't one.
-    static func shipped(grain: Bool, index: Int) -> Int? {
-        guard grain else { return index }
-        return index >= 1 ? index - 1 : nil
-    }
-
     /// The shipped images, read once each: `grain`'s start with a blank one.
     static func library(grain: Bool) -> [LibrarySource] {
         libraryLock.lock()
@@ -553,7 +549,7 @@ enum SourceImages {
             return kept
         }
         let made = sourceLibrary(grain: grain).map {
-            LibrarySource(name: $0.name, pixels: $0.pixels, image: image($0.pixels, shape: false))
+            LibrarySource(name: $0.name, image: image($0.pixels, shape: false))
         }
         libraries[grain] = made
         return made

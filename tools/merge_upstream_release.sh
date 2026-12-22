@@ -7,7 +7,7 @@ UPSTREAM_URL="https://github.com/bearcraft-studios/procraft.git"
 
 usage() {
   echo "Usage: $0 main|russian <upstream-release-tag>" >&2
-  echo "Example: $0 main v0.0.8-beta" >&2
+  echo "Example: $0 main v0.0.9-beta" >&2
   echo "Run from a clean checkout of the selected branch." >&2
 }
 

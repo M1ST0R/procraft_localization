@@ -4,8 +4,9 @@
 //! palette under the pickers, the modes as icons under them. Plugins may show it smaller than the
 //! rest of the interface, or as Classic's picker alone.
 
+use crate::scroll::ScrollArea;
 use egui::emath::TSTransform;
-use egui::{Align2, Color32, LayerId, Order, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
+use egui::{Align2, Color32, LayerId, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
 use procraft_core::{CanvasSession, LayoutPiece};
 
 use super::{
@@ -447,8 +448,13 @@ fn floating_tiles(ui: &Ui, n: usize, filled: &[(usize, u32)], at: Rect) -> Optio
             },
         );
         job.wrap.max_width = PALETTE_TILE - 16.0;
-        let galley = ui.painter().layout_job(job);
-        ui.painter().galley(pos2(tile.left() + 8.0, tile.bottom() - 10.0 - galley.size().y), galley, lettering);
+        let galley = crate::look::layout_job(ui.painter(), job);
+        crate::look::draw_layout(
+            ui.painter(),
+            pos2(tile.left() + 8.0, tile.bottom() - 10.0 - galley.size().y),
+            galley,
+            lettering,
+        );
         if ui.interact(tile, ui.scope_id().with(("floating tile", n, slot)), Sense::click()).clicked() {
             taken = Some(rgb);
         }

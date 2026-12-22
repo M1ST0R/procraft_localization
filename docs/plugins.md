@@ -1,5 +1,16 @@
 # Writing a plugin
 
+> **New plugins: use version 2.** [`plugins/v2.md`](plugins/v2.md) describes the second plugin
+> system: full access to the app, one WebAssembly file for every platform, written in Rust with the
+> SDK in [`sdk/`](../sdk). Everything below is version 1, which goes on working unchanged.
+>
+> A version 2 plugin reaches what this page's hooks reach in two ways: the hooks that ask the plugin
+> for data or computation are its **doors** (`doors.open`, the same exports as the hook of the same
+> name, called on a copy of its code of its own), and the app's own features' values it **holds**
+> (`app.hold`: radial symmetry's segments, Reference windows, gesture locks, …). See
+> [Values of the app's own features](plugins/v2.md#values-of-the-apps-own-features) and
+> [Doors](plugins/v2.md#doors-the-app-asking-a-plugin-on-its-own-paths).
+
 A plugin is a `.procraft-plugin` file. Someone imports it on the Plugins page, and it has a card there
 with Turn on, Turn off and Remove. With none on, the app is as it always was.
 
@@ -37,7 +48,8 @@ once was: `colour-tools`, `interface-look`, `view-tools`, `brush-extras`, `layer
   hook; and Coloured brush previews tints the brush library's strokes on the `brush_preview_colour`
   hook.
 - `view-tools`: Rotation reset has an action and two switches in the Canvas tab, Value check a switch
-  there with a key of its own, and Reference windows a single slider.
+  there with a key of its own, Reference windows a single slider, and Smooth when zoomed is its
+  switch alone, on the `view_smooth` hook.
 - `brush-extras`: Finger pressure gives a finger a pressure on the `pressure` hook, Touch position
   offset moves samples on the `position` hook, Brush sounds plays sounds with files picked for it and
   a row in the brush studio, and Randomise and QuickShape curves answer a hook each.
@@ -61,8 +73,72 @@ once was: `colour-tools`, `interface-look`, `view-tools`, `brush-extras`, `layer
 `keyboard-shortcuts` rebinds keys from a panel of its own and keeps what it binds, and
 `pop-up-palette` has an action a pen's button runs, which shows a ring of the recent colours and
 brushes where the pen is. `storage-folder` has a [folder](#folders) at the top of its card and three
-features, each naming it on a hook of its own (interface 22): its artworks kept there, the time-lapse
-videos exported put there too, and what changed there brought into the gallery.
+features: its artworks kept there, the time-lapse videos exported put there too, and what changed
+there brought into the gallery. Its version 1 named the folder on a hook for each (interface 22); it
+is version 2 now and does that work itself through the app's generic methods (see
+[`plugins/v2.md`](plugins/v2.md)), going on from what version 1 noted of the folder.
+
+## Full and Pocket
+
+The app has two interfaces, switched in Prefs › Interface: **Full** (tablets; the desktop and iPad
+apps are Full too) and **Pocket** (phones). Both use the one plugin store, so a plugin turned on in
+one is on in the other, with its settings. What reaches each:
+
+| Door | Full | Pocket |
+|---|---|---|
+| Hooks on strokes and touches (`position`, `pressure`, `quickshape_curve`, `stroke_fill`, `stroke_kept`, `gesture_lock`) | yes | yes |
+| Hooks on fills, picks, pastes and layers (`fill_mask`, `fill_all_layers`, `pick_layer`, `paste_mask`, `opacity_together`, `layer_added`) | yes | yes |
+| Hooks on the guide and the view (`radial_segments`, `view_look`, `view_dim_others`, `view_smooth`, `paper`, `surround_picture`) | yes | yes |
+| `interface_colour` | yes | partly: the canvas surround, not the accent |
+| Folders (`artwork_saved`, `gallery_opened`, `video_exported`, `folder` controls) | yes | yes |
+| `reference_windows` | yes | no: one Reference window |
+| Colour panel (`picker`, `colour_triangle`, `colour_panel`, `floating_picker_only`, the Classic picker's menu) | yes | partly: Classic's square as a picker plugin draws it, or the triangle; no slider steps, floating window or Classic's menu |
+| Brush studio (`randomise_brush`, rows in the brush studio) and `stroke_sound` | yes | partly: Randomise beside Cancel and plugin rows at the foot of Properties; no stroke sounds |
+| `brush_preview_colour`, `layer_label`, `inbetween` | yes | partly: layer labels and In-between; no brush preview colours |
+| `hide_notices`, `hide_undo_notice` | yes | yes: the message bar's |
+| The tablet's layout and size (`floating_panels`, `pin_panels`, `panel_layout`, `interface_scale`, `interface_part_scale`, `keep_clear`, `slider_look`) | yes | no: Pocket has no such parts |
+| Keys (`key_shortcut`, `press` on controls and actions, `AppCommand.Key`) | yes | no: no hardware keys |
+| Brush engines | yes | yes: brushes draw, come in by the library's + › Import from Files, Share or Open with, and open their plugin's own studio |
+| Kinds of layer and filter layers | yes | yes: Layers' + turns into a menu of them, each beside its badge, as their layers' thumbnails show it |
+| Kinds of artwork | yes | no |
+| Filters | yes | yes: in Adjustments, a group under the app's own |
+| Actions: on the card and in the Canvas tab | yes | yes |
+| Actions: Adjustments | yes | yes: in the filters' group |
+| Actions: layer options, the Layers panel | yes | yes: under a layer's options and in Layer Actions |
+| Actions: frame options | yes | yes |
+| Actions at the pen (`pen`) | yes | no: no pen buttons |
+| The card: switches, sliders, choices, features | yes | yes |
+| The card: `file` and `texture` controls | yes | no |
+| Panels of rows | yes | partly: text, sliders, switches, choices and buttons; rows of colours, brushes and keys show only their label; `control` rows don't show |
+| Rings, drawn panels and web panels | yes | no |
+| Version 2: doors, values held, events, commands | yes | yes, but of the app's commands Pocket runs only QuickMenu's |
+| Version 2: `files.pick_folder`, `files.pick`, timers, storage, network | yes | yes |
+| Exports of its own (`session.pluginExports`) | yes | no |
+| `app.interface` (see [`plugins/v2.md`](plugins/v2.md#interface)) | `"full"` | `"pocket"` |
+
+### Will my plugin work in Pocket?
+
+Its card on Pocket's Plugins page says. "Works in Pocket." means every hook, place and part it uses
+reaches Pocket. Otherwise it names what doesn't: "Some of it needs the Full interface: brush
+sounds." when the rest works, "Needs the Full interface: keyboard shortcuts." when nothing does.
+The card goes by the plugin's manifest: its `hooks`, the places of its `actions` (its card always
+counts as there), and its filters, kinds of layer and artwork, rows in the brush studio, menu and
+keys. A version 2 plugin adds most of that as it runs, so its card goes by `interfaces` alone (below)
+and the parts its manifest's card lists. A version 2 plugin can ask `app.interface` and change what it
+shows.
+
+A manifest (version 1's `craft-extension.json` or version 2's `manifest.json`) may say which
+interfaces the plugin is made for:
+
+```json
+"interfaces": ["full", "pocket"]
+```
+
+Left out, the card goes by what the plugin uses. An interface left out of the list makes its card
+say "Made for the Full interface." (or Pocket), whatever the plugin uses; the plugin still runs
+there if someone turns it on. A listed interface is judged by what the plugin uses, as without the
+list. Names the app doesn't know are passed over, so a later interface's name doesn't stop older
+apps reading the manifest.
 
 ## What you write
 
@@ -116,7 +192,8 @@ picture, actions in the Layers panel, `set_control` and the `colour_panel` hook 
 the `paper` hook's grain 15, [features](#features), a row in the brush studio kept as a plugin it
 takes the place of kept it, and the marks of one it takes the place of 16, a feature taken from a
 plugin that stays and a set of brushes under a switch 19, the `panel_layout` hook 20, and
-[`folder` controls](#folders) and the `artwork_saved`, `video_exported` and `gallery_opened` hooks 22.
+[`folder` controls](#folders) and the `artwork_saved`, `video_exported` and `gallery_opened` hooks 22,
+and the `view_smooth` hook 23.
 
 ### Brushes it comes with
 
@@ -690,6 +767,25 @@ Infinite Plugins' Trace view, which the app comes with, has a Layer view of Norm
 and Trace (as far as its slider says, 70% as it starts), chosen in the Canvas tab or from its row in
 the Layers panel, whose panel holds both; Alt+S and Alt+T toggle Solo and Trace.
 
+### `view_smooth`
+
+Whether the canvas shows smoothed between its pixels however far it is zoomed in, on the screen
+alone (interface 23):
+
+```
+procraft_view_smooth() -> i32
+```
+
+The app shows each canvas pixel as a square of its own colour once it covers a point or more (from
+100%), and smoothed between them short of that. While a plugin answers not 0, every zoom shows it
+smoothed: the window, a second display showing the canvas, the eyedropper's loupe (which shows the
+window as it is shown), a layer's view dimmed by `view_dim_others`, and other layers' pixels round
+plugins' layers drawn sharp. Nothing read, saved, exported, recorded or picked from the canvas
+changes: the eyedropper still picks the canvas pixel under it. The app asks as the plugins change,
+not as it draws. With several plugins on this hook, one that says so is enough.
+
+View tools' Smooth when zoomed, which the app comes with, answers 1 while its switch is on.
+
 ### `paper`
 
 A paper every stroke takes and the art shows on (interface 8). The module must export its
@@ -876,8 +972,14 @@ asks:
   selection and keeping the layer's alpha lock, its blend mode as the brush's. A fill with the
   eraser takes away what it encloses. Each copy a symmetry makes fills too. Undo takes it back as
   one step, Lasso fill.
-- It isn't asked on the brush studio's pad, on a layer of a plugin's own, on a model or for
-  painting an adjustment on; nor does a fill snap with QuickShape.
+- On a layer of a plugin's own (a vector layer) it is asked for paint alone: the fill is handed to
+  that layer's plugin as an item that fills a region (`layer_add`, its outlines filled by the
+  even-odd rule, as a colour dropped there makes one; a region wound round more than once traced as
+  its edges), plain in its colour at the brush's opacity times the slider's, within the selection,
+  and the layer is drawn again from its items, as one step, Lasso fill. An eraser's stroke there
+  erases as usual.
+- It isn't asked on the brush studio's pad, on a model or for painting an adjustment on; nor does a
+  fill snap with QuickShape.
 
 An answer past 0 to 2 stops the plugin. With several plugins on this hook, the first by id that says
 a stroke fills says how it shows.
@@ -1384,10 +1486,15 @@ All the rest is the app's, the same on every platform:
   thread of its own: from the artwork while it is open and nothing is under way on it (a stroke, a
   transform; never cutting one short), else from its folder. It is written beside its name and put
   in its place only once whole, so a write cut short leaves the last one. It is named after the
-  artwork as Share names it (`Dragon.procraft`, then `Dragon_2.procraft` for another of that name),
-  under its new name once renamed. A file there that changed since the app wrote it (another device
-  wrote it), or that the app never wrote, is never written over: the artwork goes under a name of its
-  own beside it. Its time-lapse goes in as far as it is made into videos.
+  artwork as Share names it (`Dragon.procraft`, then `Dragon_2.procraft` for another of that name);
+  renamed, its file there is renamed with it (a folder that can't rename it keeps it under the name it
+  has: never a second file). Whether it changed goes by what it holds (its layers, their settings, its
+  name), not by its being saved: one opened and left as it was isn't written there again. A file
+  there that changed since the app wrote it (another device wrote it) is never written over: while
+  nothing changed here, the artwork waits for it to come in; changed here too, it goes under a name
+  of its own beside it. Nor is a file the app never wrote ever written over, or one taken out of the
+  folder (or renamed on another device) put back unless the artwork changed here since. Its
+  time-lapse goes in as far as it is made into videos.
 - **`video_exported`**, asked after a time-lapse video is exported: the folder a copy goes into too,
   as `Dragon time-lapse.mp4`, over the one the app put there before if that is as it was, else beside
   it (`Dragon time-lapse 2.mp4`).
@@ -1396,7 +1503,9 @@ All the rest is the app's, the same on every platform:
   wrote or read it comes in over the gallery's copy, in its place, if that copy didn't change here
   meanwhile and isn't open; if both changed, the gallery's stays as it is and what came is added
   beside it as a copy, `Dragon (from folder)`. One the app never had comes in as a new artwork, and
-  one deleted from the gallery comes back only once it changes there.
+  one deleted from the gallery comes back only once it changes there. A file renamed there as it was
+  (another device's artwork renamed, the rename carried across by a sync app) is followed rather than
+  brought in again.
 
 Nothing in a folder is ever taken away by the app. What it wrote there and read from there is noted
 with the plugin (beside the folder picked, and forgotten with it). A folder that can't be reached, as
@@ -1404,8 +1513,11 @@ when it is gone or the app's permission to it was taken back, is told once, on t
 gallery opens, until it can be again; meanwhile the app goes on as usual. With no plugin on these
 hooks the app asks nothing and writes nothing.
 
-Storage folder, which the app comes with, names its folder on each hook while that feature is on:
-Keep artworks in a folder, Save time-lapse videos there and Bring in changes from the folder.
+Storage folder, which the app comes with, named its folder on each hook while that feature was on
+(Keep artworks in a folder, Save time-lapse videos there and Bring in changes from the folder) until
+it moved to version 2, where it does the same work itself: `document.save`, `export.done` and
+`gallery.open` tell it, and `gallery.list`, `document.export`, `gallery.import` and its folder's
+`files.*` do it. The notes the app kept of its folder are the ones it reads (`files.note`).
 
 ### Limits
 
@@ -1732,6 +1844,10 @@ beside the app's own formats. `extension` is the file's, a few lower-case letter
 - A stroke held still on it snaps with QuickShape as on any layer. It is kept as the shape: its
   samples along the shape's outline, its kind and nodes in field 26, laid along them exactly again.
   QuickShape on the last stroke, after it was kept, doesn't snap one on it.
+- A paint stroke a plugin on [`stroke_fill`](#stroke_fill) says fills comes to it as an item that
+  fills a region (field 25, no samples and no brush), its outlines filled by the even-odd rule
+  covering what the stroke enclosed; the app then asks `procraft_layer_draw` and lays the layer
+  again from its items, as one step.
 
 Its module exports:
 
@@ -1894,7 +2010,7 @@ manifest lists its engines:
 ```
 
 A plugin can list up to four engines. `accepts` names the endings of the files each reads, one to
-eight, each a few lower-case letters or digits. `studio` is optional: the key of one of its actions,
+eight, each one to sixteen lower-case letters or digits. `studio` is optional: the key of one of its actions,
 which needs the `panel` permission. The import screen says the plugin can read brush files and draw
 their brushes its own way.
 
@@ -1946,7 +2062,9 @@ procraft_brush_under(stroke: i32, len: i32) -> i32   // optional: the colours un
     lays dabs by time: until the pen lifts, the app hands it the pen as it last was, at the time
     then, every half of that.
   - field 2, how its dabs build up (u8): 0 each laid over the last, 1 each towards its opacity by its
-    flow, never past it and never back.
+    flow, never past it and never back, 2 none over another (each pixel keeps the strongest dab laid
+    on it), 3 each adding its opacity of what is left, squared (an app that knows only 0 and 1 lays
+    the others as 0).
   - field 3, the blend mode it lays its stroke with (u32, the layers' modes in the order the Layers
     panel lists them from Normal 0, Multiply 1, Darken 2 ...; 29 behind).
   - field 4, 1 if it erases whatever the tool.
@@ -1957,10 +2075,19 @@ procraft_brush_under(stroke: i32, len: i32) -> i32   // optional: the colours un
     the heights weighed as image editors weigh them, each at the dab's strength; 48 on the same,
     softly (the strength taking the texture away, not the paint); 46 its grey the dab's colour's
     lightness (as a lightness tip's), 47 its grey a colour between the colour and the secondary
-    colour, mixed in at the dab's strength.
+    colour, mixed in at the dab's strength; below 32, a blend mode's number, combining as a brush's
+    grain combines with its shape: the coverage mixed towards the texture blended over it by that
+    mode (0 Normal: the texture's grey plus the coverage over what it leaves) as far as the
+    strength, or (27, 28) the coverage raised twelvefold by the strength as a height the texture
+    cuts into, plainly or also thinned over the texture's light. With field 6 (f32, 0..1) it is fixed
+    to the canvas over the whole stroke as its dabs build it, at that strength (the dabs' own
+    strengths aside), rather than read by each dab; field 7 (f32 radians) turns it.
   - field 6, a second stroke along the same path whose coverage combines with the first's, as a
     dual brush's does: its tips (field 1 each), how they build up (field 2) and how it combines
     (field 3, u32, a blend mode's number, or 27 and 28 for heights).
+  - field 13, how the opacity slider sets its strokes' opacity: from the least to the most (two f32,
+    0..1); from 0 to 1 if it doesn't say. A brush whose engine takes the slider into its dabs itself
+    says 1 and 1.
 - `procraft_brush_begin` is handed the brush's id (field 1), the colour and the secondary colour
   (fields 2 and 3, three f32, sRGB 0..1), the size the slider asks for (field 4, canvas pixels) and
   where it starts for the brush (field 10), the opacity slider (field 5), the tool (field 6, u8: 0
@@ -1989,7 +2116,12 @@ procraft_brush_under(stroke: i32, len: i32) -> i32   // optional: the colours un
   is blurred and sharpened; 8192 it picks up from the layer as it was before the stroke; 32768 with
   flags 4 and 16, its colour is as opaque as word 22 says (f32, 0..1, not with 2048 or 4096), so
   that laid in place it thins what is there towards that; 16384 it lays nothing, but asks for the
-  colours under it, see below), its
+  colours under it, see below; 131072, not with 16, it is laid behind the layer as it was before
+  the stroke began: it lays as any dab does, over what the stroke has laid so far, but its colour
+  at each pixel is that earlier picture laid over its own, premultiplied: the earlier paint, plus
+  its colour times how clear that paint was; so where the stroke had laid nothing yet it ends as if
+  it went under the earlier paint, showing only as far as that was clear, and where it lands on the
+  stroke's own paint, that earlier picture comes back over it as far as the dab covers), its
   colour (three f32, sRGB 0..1, with flag 4), the texture's
   strength in it (0..1), how far the texture is moved where it reads it (x, y), how strongly a
   lightness tip shows (0..1), a threshold that makes its tip hard (0 none; 0..1: what is over it
@@ -2282,7 +2414,7 @@ sense. Whatever it was handed goes on as it came. A brush engine's import is the
 
 ## Building it
 
-1. Get a copy of this repository: `git clone https://github.com/artcraft-android/procraft`, or
+1. Get a copy of this repository: `git clone https://github.com/bearcraft-studios/procraft`, or
    Code > Download ZIP on its GitHub page. It stays on your computer; nothing you do in it comes
    back here.
 2. For code, install Rust (from rustup.rs). Python 3 runs the packer.
@@ -2420,7 +2552,7 @@ layers' editors, interface 19 a feature taken from a plugin that stays (`takes`)
 brushes under a switch and given as a plugin's it takes the place of (`brushes`), and an artwork's
 values kept for one it takes the place of, interface 20 the `panel_layout` hook, and interface 22
 `folder` controls (one the whole plugin's, in a plugin of features) and the `artwork_saved`,
-`video_exported` and `gallery_opened` hooks. What comes under a switch at the top of the list (a menu and
+`video_exported` and `gallery_opened` hooks, and interface 23 the `view_smooth` hook. What comes under a switch at the top of the list (a menu and
 a row in the brush studio too), taking the place of other plugins, a menu of its own, and controls in
 the Canvas tab, on a key or kept with each artwork need no newer interface: an older app shows every
 control, leaves the others where they are, shows no menu and keeps every control with the plugin. What a

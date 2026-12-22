@@ -17,9 +17,9 @@ struct PluginsPage: View {
         let shown = plugins.plugins
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
-                PageHeader(title: "Plugins", onBack: onBack)
+                PageHeader(title: tr("Plugins"), onBack: onBack)
                 Spacer(minLength: 0)
-                Text(verbatim: "Import")
+                Text(verbatim: tr("Import"))
                     .font(.system(size: 17))
                     .foregroundStyle(Pc.accent)
                     .lineLimit(1)
@@ -31,8 +31,9 @@ struct PluginsPage: View {
             }
             ScrollView {
                 VStack(spacing: 20) {
+                    RestrictedModeCard(plugins: plugins)
                     if shown.isEmpty {
-                        Text(verbatim: "Nothing imported yet. Import a .procraft-plugin file to add one.")
+                        Text(verbatim: tr("Nothing imported yet. Import a .procraft-plugin file to add one."))
                             .font(.system(size: 15))
                             .foregroundStyle(Pc.actionsRow)
                             .padding(16)
@@ -57,12 +58,42 @@ struct PluginsPage: View {
             .frame(maxHeight: max(most, 88))
             .fixedSize(horizontal: false, vertical: true)
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
-            if case let .success(url) = result {
+        .filePicker(isPresented: $importing, types: [.item]) { urls in
+            if let url = urls.first {
                 plugins.offer(url) { model.showNotice($0, warning: true) }
             }
         }
         .onAppear { plugins.read() }
+    }
+}
+
+/// Restricted mode at the top of the Plugins page: while it's on, plugins from outside the app
+/// don't run. Turning it off asks first (`PluginAlerts`).
+private struct RestrictedModeCard: View {
+    let plugins: PluginsModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 0) {
+                Text(verbatim: tr("Restricted mode"))
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(Pc.panelTitle)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(get: { plugins.restricted }, set: { plugins.setRestricted($0) }))
+                    .labelsHidden()
+                    .tint(Pc.accent)
+            }
+            Text(verbatim: plugins.restricted
+                ? tr("Only the plugins that come with ProCraft run. Turn it off to use plugins from anywhere else.")
+                : tr("Plugins from anywhere else can run. They can do anything ProCraft can do."))
+                .font(.system(size: 14))
+                .foregroundStyle(Pc.actionsRow)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Pc.actionsGroup, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 }
 
@@ -175,11 +206,11 @@ private struct PluginCard: View {
                 }
             }
             line
-            RowView(row: .act(plugin.on ? "Turn off" : "Turn on", action: { plugins.setOn(plugin, !plugin.on) }))
+            RowView(row: .act(plugin.on ? tr("Turn off") : tr("Turn on"), action: { plugins.setOn(plugin, !plugin.on) }))
             if plugin.source == .file {
                 line
                 // asked first, as on the other apps: the plugin and its settings go
-                RowView(row: .act("Remove", action: { plugins.removing = plugin }))
+                RowView(row: .act(tr("Remove"), action: { plugins.removing = plugin }))
             }
         }
         .background(shape.fill(Pc.actionsGroup))
@@ -213,7 +244,7 @@ struct PluginFileRow: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .padding(.leading, 12)
-                Text(verbatim: "Clear")
+                Text(verbatim: tr("Clear"))
                     .font(.system(size: 17))
                     .foregroundStyle(Pc.accent)
                     .lineLimit(1)
@@ -221,7 +252,7 @@ struct PluginFileRow: View {
                     .contentShape(Rectangle())
                     .onTapGesture { PluginsModel.shared.clearFile(file.key) }
             } else {
-                Text(verbatim: "Import")
+                Text(verbatim: tr("Import"))
                     .font(.system(size: 17))
                     .foregroundStyle(Pc.accent)
                     .lineLimit(1)
@@ -231,8 +262,8 @@ struct PluginFileRow: View {
         .frame(height: 44)
         .contentShape(Rectangle())
         .onTapGesture { picking = true }
-        .fileImporter(isPresented: $picking, allowedContentTypes: [picture ? UTType.image : UTType.audio]) { result in
-            guard case let .success(url) = result else { return }
+        .filePicker(isPresented: $picking, types: [picture ? UTType.image : UTType.audio]) { urls in
+            guard let url = urls.first else { return }
             if picture {
                 PluginsModel.shared.pickPicture(file.key, from: url, told: told)
             } else {
@@ -264,7 +295,7 @@ struct PluginFolderRow: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .padding(.leading, 12)
-                Text(verbatim: "Clear")
+                Text(verbatim: tr("Clear"))
                     .font(.system(size: 17))
                     .foregroundStyle(Pc.accent)
                     .lineLimit(1)
@@ -272,7 +303,7 @@ struct PluginFolderRow: View {
                     .contentShape(Rectangle())
                     .onTapGesture { PluginsModel.shared.clearFile(folder.key) }
             } else {
-                Text(verbatim: "Choose")
+                Text(verbatim: tr("Choose"))
                     .font(.system(size: 17))
                     .foregroundStyle(Pc.accent)
                     .lineLimit(1)
@@ -282,8 +313,9 @@ struct PluginFolderRow: View {
         .frame(height: 44)
         .contentShape(Rectangle())
         .onTapGesture { picking = true }
-        .fileImporter(isPresented: $picking, allowedContentTypes: [UTType.folder]) { result in
-            guard case let .success(url) = result else { return }
+        // the folder itself, kept to be reached later: not a copy
+        .filePicker(isPresented: $picking, types: [UTType.folder], copies: false) { urls in
+            guard let url = urls.first else { return }
             PluginsModel.shared.pickFolder(folder.key, from: url, told: told)
         }
     }
@@ -343,21 +375,41 @@ struct PluginAlerts: View {
             }
             AlertView(
                 content: plugins.movedNotice.map {
-                    AlertContent(title: "Now a plugin", message: $0, action: "OK", destructive: false, alone: true)
+                    AlertContent(title: tr("Now a plugin"), message: $0, action: tr("OK"), destructive: false, alone: true)
                 },
                 onCancel: { plugins.movedNoticeRead() },
                 onAction: { plugins.movedNoticeRead() }
             )
             AlertView(
+                content: plugins.safeModeOffer.map {
+                    AlertContent(
+                        title: tr("Start with plugins off?"),
+                        message: $0.message,
+                        action: tr("Turn Them Off"),
+                        destructive: false,
+                        cancel: tr("Keep Them On")
+                    )
+                },
+                onCancel: { plugins.answerSafeMode(false) },
+                onAction: { plugins.answerSafeMode(true) }
+            )
+            AlertView(
+                content: plugins.askingRestrictedOff
+                    ? AlertContent(title: tr("Turn off Restricted mode?"), message: plugins.store.fullAccessWarning(), action: tr("Turn Off"))
+                    : nil,
+                onCancel: { plugins.askingRestrictedOff = false },
+                onAction: { plugins.setRestricted(false, sure: true) }
+            )
+            AlertView(
                 content: plugins.offer.map {
-                    AlertContent(title: $0.name, message: $0.message, action: "Import", destructive: false)
+                    AlertContent(title: $0.name, message: $0.message, action: tr("Import"), destructive: false)
                 },
                 onCancel: { plugins.declineOffer() },
                 onAction: { failed = plugins.acceptOffer() }
             )
             AlertView(
                 content: failed.map {
-                    AlertContent(title: "Can't import this file", message: $0, action: "OK", destructive: false, alone: true)
+                    AlertContent(title: tr("Can't import this file"), message: $0, action: tr("OK"), destructive: false, alone: true)
                 },
                 onCancel: { failed = nil },
                 onAction: { failed = nil }
@@ -365,9 +417,9 @@ struct PluginAlerts: View {
             AlertView(
                 content: plugins.removing.map {
                     AlertContent(
-                        title: "Remove this plugin?",
-                        message: "“\($0.name)” goes, and its settings with it.",
-                        action: "Remove",
+                        title: tr("Remove this plugin?"),
+                        message: tr("“{0}” goes, and its settings with it.", $0.name),
+                        action: tr("Remove"),
                         icon: PcIcons.trash
                     )
                 },
@@ -381,7 +433,7 @@ struct PluginAlerts: View {
             )
             AlertView(
                 content: notRemoved
-                    ? AlertContent(title: "This plugin couldn't be removed.", action: "OK", destructive: false, alone: true)
+                    ? AlertContent(title: tr("This plugin couldn't be removed."), action: tr("OK"), destructive: false, alone: true)
                     : nil,
                 onCancel: { notRemoved = false },
                 onAction: { notRemoved = false }
@@ -439,6 +491,20 @@ extension CanvasModel {
                 self?.afterPlugin(session)
                 // an action may turn the view, settling into place
                 self?.followView()
+            }
+        }
+    }
+
+    /// What version 2 plugins changed off the main thread, read again, and the app's commands they
+    /// ran done as the QuickMenu's buttons and the keyboard's shortcuts do them.
+    func pluginsWoke() {
+        afterPlugin(session)
+        for command in PluginsModel.shared.store.takeCommands() {
+            switch command {
+            case let .quick(action, x, y):
+                runQuickAction(action, at: CGPoint(x: CGFloat(x), y: CGFloat(y)))
+            case let .key(shortcut):
+                runKeyShortcut(shortcut)
             }
         }
     }

@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.draganddrop.dragAndDropTarget
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -45,6 +46,7 @@ import io.github.artcraftandroid.procraft.canvas.Panel
 import io.github.artcraftandroid.procraft.canvas.Screen
 import io.github.artcraftandroid.procraft.canvas.SelectionPopup
 import io.github.artcraftandroid.procraft.canvas.TransformPopup
+import io.github.artcraftandroid.procraft.canvas.joinsCanvasTouches
 import io.github.artcraftandroid.procraft.core.LayerInfo
 import io.github.artcraftandroid.procraft.core.ToolKind
 import kotlin.math.roundToInt
@@ -70,6 +72,7 @@ private fun Screens(vm: CanvasViewModel, keptClear: Clearance) {
     androidx.compose.runtime.CompositionLocalProvider(LocalSolidPanels provides vm.layoutLook.on) { ScreensShown(vm, keptClear) }
 }
 
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
     if (vm.screen == Screen.GALLERY) {
@@ -107,7 +110,9 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
         }
         onDispose { vm.backdrops.canvasOnScreen = { androidx.compose.ui.geometry.Offset.Zero } }
     }
-    CompositionLocalProvider(LocalBackdrops provides vm.backdrops) {
+    // the menus panels draw in this window, over everything (see MenuLayer)
+    val menuLayer = androidx.compose.runtime.remember { MenuLayer() }
+    CompositionLocalProvider(LocalBackdrops provides vm.backdrops, LocalMenuLayer provides menuLayer) {
         // files dragged in from another app: pictures as layers, brushes into the library
         val activity = androidx.compose.ui.platform.LocalContext.current.activity()
         val dropped = androidx.compose.runtime.remember(vm) {
@@ -139,12 +144,41 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                                 c.changedToDownIgnoreConsumed() &&
                                     !vm.keepsSliderPanel(androidx.compose.ui.geometry.Offset(boxAt[0] + c.position.x, boxAt[1] + c.position.y))
                             }
-                            if (off) vm.sliderPanel = null
+                            if (off) {
+                                vm.sliderPanel = null
+                                vm.sliderPanelFading = false
+                            }
                         }
                     }
                 },
         ) {
-            AndroidView(factory = { CanvasSurfaceView(it, vm) }, modifier = Modifier.fillMaxSize())
+            // the screen's cutouts (a camera's): the canvas runs under them, edge to edge, and the bars
+            // keep their buttons out of them, the top bar's under them and the side bar beside them
+            // (while a plugin keeps the whole interface clear of them, there are none to keep out of)
+            val cutouts = rememberCutouts(keptClear)
+            val clearOfCutouts = cutoutsClear(
+                cutouts,
+                maxWidth.value,
+                maxHeight.value,
+                barScale = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.TOP_BAR),
+                sideScale = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.SIDE_BAR),
+                barInPlace = vm.barMoved(io.github.artcraftandroid.procraft.core.LayoutBar.TOP_LEFT) == null &&
+                    vm.barMoved(io.github.artcraftandroid.procraft.core.LayoutBar.TOP_RIGHT) == null,
+                sideInPlace = vm.barMoved(io.github.artcraftandroid.procraft.core.LayoutBar.SIDE_BAR) == null,
+                sideOnLeft = !vm.rightHanded,
+            )
+            // (set before anything here reads how far down the top bar reaches, or how far in the side bar does)
+            if (Pc.barDrop.value != clearOfCutouts.barDrop) Pc.barDrop = clearOfCutouts.barDrop.dp
+            if (Pc.sideBarShift.value != clearOfCutouts.sideShift) Pc.sideBarShift = clearOfCutouts.sideShift.dp
+            // fitting the canvas inside the interface keeps clear of the bars where they now are
+            androidx.compose.runtime.LaunchedEffect(clearOfCutouts) { vm.applyFitInsets() }
+            // a touch the canvas joins late (the modify button held, then the canvas touched) never
+            // comes through the view holding it: the canvas takes its part from here (a touch that
+            // begins on the canvas goes on coming through that view)
+            AndroidView(
+                factory = { CanvasSurfaceView(it, vm) },
+                modifier = Modifier.fillMaxSize().joinsCanvasTouches { e -> vm.canvasJoined?.invoke(e) },
+            )
             // the drawing guide is the canvas's: under every bar and panel
             GuideOverlay(vm)
             if (vm.transforming) TransformOverlay(vm)
@@ -159,14 +193,14 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
             // with the interface hidden, a button in the top left brings it back
             if (barsShown < 1f) {
                 Box(
-                    Modifier.offset(x = 20.dp).size(44.dp).graphicsLayer { alpha = 1f - barsShown }
+                    Modifier.offset(x = 20.dp, y = clearOfCutouts.showButtonDrop.dp).size(44.dp).graphicsLayer { alpha = 1f - barsShown }
                         .pointerInput(Unit) { detectTapGestures { if (vm.barsHidden) vm.toggleBars() } },
                     contentAlignment = Alignment.Center,
                 ) {
                     // its glyph is drawn wider than it is tall: 50 units shown 36.7 by 32
                     androidx.compose.foundation.Image(
                         androidx.compose.ui.graphics.vector.rememberVectorPainter(PcIcons.FullScreen),
-                        contentDescription = "Show the interface",
+                        contentDescription = tr("Show the interface"),
                         contentScale = androidx.compose.ui.layout.ContentScale.FillBounds,
                         colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(Pc.SideGlyph),
                         modifier = Modifier.offset(y = 0.3.dp).requiredSize(36.7.dp, 32.dp),
@@ -186,9 +220,11 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                 val leftLength = topBarHalfLength(true, barWidth) * barK
                 val rightLength = topBarHalfLength(false, barWidth) * barK
                 val thick = Pc.BarHeight * barK
+                // (its buttons below a cutout over them, its glass up over the cutout)
+                val drop = Pc.barDrop
                 androidx.compose.runtime.SideEffect {
-                    vm.tellBar(maxWidth.value, maxHeight.value, io.github.artcraftandroid.procraft.core.LayoutBar.TOP_LEFT, io.github.artcraftandroid.procraft.core.BarPlace(halfEnd.value, 0f, false), leftLength.value, thick.value)
-                    vm.tellBar(maxWidth.value, maxHeight.value, io.github.artcraftandroid.procraft.core.LayoutBar.TOP_RIGHT, io.github.artcraftandroid.procraft.core.BarPlace((maxWidth - halfEnd - rightLength).value, 0f, false), rightLength.value, thick.value)
+                    vm.tellBar(maxWidth.value, maxHeight.value, io.github.artcraftandroid.procraft.core.LayoutBar.TOP_LEFT, io.github.artcraftandroid.procraft.core.BarPlace(halfEnd.value, drop.value, false), leftLength.value, thick.value)
+                    vm.tellBar(maxWidth.value, maxHeight.value, io.github.artcraftandroid.procraft.core.LayoutBar.TOP_RIGHT, io.github.artcraftandroid.procraft.core.BarPlace((maxWidth - halfEnd - rightLength).value, drop.value, false), rightLength.value, thick.value)
                 }
                 // (each half on glass of its own while moved, or sliding into its side or out: Collapse to edge)
                 val halfSlides = listOf(io.github.artcraftandroid.procraft.core.LayoutBar.TOP_LEFT, io.github.artcraftandroid.procraft.core.LayoutBar.TOP_RIGHT).map { collapseSlide(vm.barCollapsed(it) != null) }
@@ -197,9 +233,11 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                 val rootDensity = androidx.compose.ui.platform.LocalDensity.current.density
                 PartScaled(io.github.artcraftandroid.procraft.core.InterfacePart.TOP_BAR) {
                     if (!halvesMoved) {
-                        val height = with(androidx.compose.ui.platform.LocalDensity.current) { Pc.BarHeight.toPx() }
+                        // (at the bar's size: the drop is the interface's)
+                        val barDrop = drop / barK
+                        val height = with(androidx.compose.ui.platform.LocalDensity.current) { (Pc.BarHeight + barDrop).toPx() }
                         val topGlass = BarGlass(barsShown, androidx.compose.ui.geometry.Offset(0f, -height * (1f - barsShown)))
-                        TopBar(vm, Modifier.align(Alignment.TopCenter).then(rememberFrost(0.dp, topGlass)).then(up).then(fade))
+                        TopBar(vm, Modifier.align(Alignment.TopCenter).then(rememberFrost(0.dp, topGlass)).then(up).then(fade), drop = barDrop)
                     } else {
                         // moved by Edit layout: each half on glass of its own where it was left
                         for ((bar, left) in listOf(io.github.artcraftandroid.procraft.core.LayoutBar.TOP_LEFT to true, io.github.artcraftandroid.procraft.core.LayoutBar.TOP_RIGHT to false)) {
@@ -278,8 +316,10 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                         Modifier.align(if (vm.rightHanded) Alignment.TopEnd else Alignment.TopStart).offset {
                             val k = side * density
                             val outward = if (vm.rightHanded) -1f else 1f
-                            // (stretched, what is on it moves out with its far side; its glass reaches back to the edge)
-                            androidx.compose.ui.unit.IntOffset((sideStretch.value * k * outward).roundToInt(), (sideTop.value * k).roundToInt())
+                            // (stretched, what is on it moves out with its far side; its glass reaches back to the edge;
+                            // beside a cutout, it stands in from the edge clear of it)
+                            val shift = Pc.sideBarShift.toPx()
+                            androidx.compose.ui.unit.IntOffset(((sideStretch.value * k + shift) * outward).roundToInt(), (sideTop.value * k).roundToInt())
                         }
                     },
                     enter = Motion.sideBarIn(vm.rightHanded),
@@ -374,11 +414,17 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                 // its button where the top bar shows it, at the bar's size
                 val bar = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.TOP_BAR)
                 val buttonX = if (fromLeft) Pc.actionCentre(button, maxWidth / bar) * bar else maxWidth - Pc.toolCentreFromRight(button, maxWidth / bar) * bar
-                // panels keep clear of the side bar, on whichever side it is
+                // panels keep clear of the side bar, on whichever side it is, and of a cutout by either side
                 val clear = if (vm.showSideBar) Pc.sideBarShown + Pc.PopoverGap else Pc.PopoverGap
+                val cutLeft = cutouts.left.dp + Pc.PopoverGap
+                val cutRight = cutouts.right.dp + Pc.PopoverGap
                 // placed at the size it shows (the panels' size), and laid out at its own
                 val k = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.PANELS)
-                val place = if (vm.rightHanded) popoverPlace(width * k, buttonX, maxWidth, minRight = clear) else popoverPlace(width * k, buttonX, maxWidth, clear)
+                val place = if (vm.rightHanded) {
+                    popoverPlace(width * k, buttonX, maxWidth, minLeft = cutLeft, minRight = maxOf(clear, cutRight))
+                } else {
+                    popoverPlace(width * k, buttonX, maxWidth, maxOf(clear, cutLeft), cutRight)
+                }
                 // from where Edit layout moved its half of the top bar, if it did: under the button,
                 // over it, or beside it (the core works out where)
                 val half = if (fromLeft) io.github.artcraftandroid.procraft.core.LayoutBar.TOP_LEFT else io.github.artcraftandroid.procraft.core.LayoutBar.TOP_RIGHT
@@ -526,6 +572,26 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                         with(box) { PluginPanelView(vm, Modifier.align(Alignment.TopEnd).padding(top = (Pc.barShown + 12.dp) / k, end = 12.dp / k).then(swallows)) }
                     }
                 }
+            } else if (vm.drawnPanel != null) {
+                // a panel a plugin draws itself, where its panels of rows float
+                Box(Modifier.fillMaxSize()) {
+                    val swallows = Modifier.pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } }
+                    val box = this
+                    val k = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING)
+                    PartScaled(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING) {
+                        with(box) { DrawnPanelView(vm, Modifier.align(Alignment.TopEnd).padding(top = (Pc.barShown + 12.dp) / k, end = 12.dp / k).then(swallows)) }
+                    }
+                }
+            } else if (vm.webPanel != null) {
+                // a panel of a plugin's own page, where its panels of rows float (it keeps touches on it
+                // from the canvas itself: the WebView must have the page's)
+                Box(Modifier.fillMaxSize()) {
+                    val box = this
+                    val k = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING)
+                    PartScaled(io.github.artcraftandroid.procraft.core.InterfacePart.FLOATING) {
+                        with(box) { WebPanelView(vm, Modifier.align(Alignment.TopEnd).padding(top = (Pc.barShown + 12.dp) / k, end = 12.dp / k)) }
+                    }
+                }
             }
             ModelPicture(vm)
             BlockedDialog(vm)
@@ -612,6 +678,8 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
             PadMenu(vm, maxWidth)
             // a colour dragged out goes over everything
             DropDot(vm)
+            // and the panels' menus drawn in the window, as popups would be
+            MenuLayerHost(menuLayer)
         }
     }
 }
@@ -629,30 +697,30 @@ private fun BlockedDialog(vm: CanvasViewModel) {
         vm.blocked,
         title = { (w, _) ->
             when (w) {
-                CanvasViewModel.Blocked.LOCKED -> "Layer is locked"
-                CanvasViewModel.Blocked.HIDDEN -> "Layer is hidden"
-                CanvasViewModel.Blocked.EMPTY_GROUP -> "Group is empty"
-                CanvasViewModel.Blocked.MESH_HIDDEN -> "Mesh is hidden"
-                CanvasViewModel.Blocked.MESH_LOCKED -> "Mesh is locked"
-                CanvasViewModel.Blocked.GROUP_HIDDEN -> "Group is hidden"
-                CanvasViewModel.Blocked.GROUP -> "Group is selected"
-                CanvasViewModel.Blocked.SEVERAL -> "Several layers are chosen"
-                CanvasViewModel.Blocked.ALPHA_LOCKED -> "Alpha Lock is on"
+                CanvasViewModel.Blocked.LOCKED -> tr("Layer is locked")
+                CanvasViewModel.Blocked.HIDDEN -> tr("Layer is hidden")
+                CanvasViewModel.Blocked.EMPTY_GROUP -> tr("Group is empty")
+                CanvasViewModel.Blocked.MESH_HIDDEN -> tr("Mesh is hidden")
+                CanvasViewModel.Blocked.MESH_LOCKED -> tr("Mesh is locked")
+                CanvasViewModel.Blocked.GROUP_HIDDEN -> tr("Group is hidden")
+                CanvasViewModel.Blocked.GROUP -> tr("Group is selected")
+                CanvasViewModel.Blocked.SEVERAL -> tr("Several layers are chosen")
+                CanvasViewModel.Blocked.ALPHA_LOCKED -> tr("Alpha Lock is on")
             }
         },
         message = { (w, l) ->
             when (w) {
-                CanvasViewModel.Blocked.LOCKED -> "“${l.name}” can't be changed while it is locked."
+                CanvasViewModel.Blocked.LOCKED -> tr("“{0}” can't be changed while it is locked.", l.name)
                 CanvasViewModel.Blocked.HIDDEN, CanvasViewModel.Blocked.GROUP_HIDDEN -> hiddenMessage(l.name, vm.blockedBy)
-                CanvasViewModel.Blocked.EMPTY_GROUP -> "“${l.name}” holds no layers to change."
-                CanvasViewModel.Blocked.GROUP -> "“${l.name}” is a group: choose one of the layers in it."
-                CanvasViewModel.Blocked.SEVERAL -> "This works on one layer at a time: choose just one."
-                CanvasViewModel.Blocked.MESH_HIDDEN -> "“${vm.meantMeshName()}” can't be painted while it is hidden."
-                CanvasViewModel.Blocked.MESH_LOCKED -> "“${vm.meantMeshName()}” can't be painted while it is locked."
-                CanvasViewModel.Blocked.ALPHA_LOCKED -> "“${l.name}” can't be liquified while its alpha is locked."
+                CanvasViewModel.Blocked.EMPTY_GROUP -> tr("“{0}” holds no layers to change.", l.name)
+                CanvasViewModel.Blocked.GROUP -> tr("“{0}” is a group: choose one of the layers in it.", l.name)
+                CanvasViewModel.Blocked.SEVERAL -> tr("This works on one layer at a time: choose just one.")
+                CanvasViewModel.Blocked.MESH_HIDDEN -> tr("“{0}” can't be painted while it is hidden.", vm.meantMeshName())
+                CanvasViewModel.Blocked.MESH_LOCKED -> tr("“{0}” can't be painted while it is locked.", vm.meantMeshName())
+                CanvasViewModel.Blocked.ALPHA_LOCKED -> tr("“{0}” can't be liquified while its alpha is locked.", l.name)
             }
         },
-        action = "Open Layers",
+        action = tr("Open Layers"),
         onCancel = { vm.answerBlocked(fix = false, openLayers = false) },
         onAction = { vm.answerBlocked(fix = false, openLayers = true) },
         icon = when (why) {
@@ -662,9 +730,9 @@ private fun BlockedDialog(vm: CanvasViewModel) {
         },
         destructive = false,
         extra = when (why) {
-            CanvasViewModel.Blocked.LOCKED, CanvasViewModel.Blocked.MESH_LOCKED -> "Unlock"
-            CanvasViewModel.Blocked.ALPHA_LOCKED -> "Turn Off"
-            CanvasViewModel.Blocked.HIDDEN, CanvasViewModel.Blocked.MESH_HIDDEN, CanvasViewModel.Blocked.GROUP_HIDDEN -> "Show"
+            CanvasViewModel.Blocked.LOCKED, CanvasViewModel.Blocked.MESH_LOCKED -> tr("Unlock")
+            CanvasViewModel.Blocked.ALPHA_LOCKED -> tr("Turn Off")
+            CanvasViewModel.Blocked.HIDDEN, CanvasViewModel.Blocked.MESH_HIDDEN, CanvasViewModel.Blocked.GROUP_HIDDEN -> tr("Show")
             else -> null
         },
         onExtra = { vm.answerBlocked(fix = true, openLayers = false) },
@@ -673,12 +741,12 @@ private fun BlockedDialog(vm: CanvasViewModel) {
 
 /** Why layer or group [name], which would hide a change, takes none, by what hides it ([by]). */
 private fun hiddenMessage(name: String, by: io.github.artcraftandroid.procraft.core.HiddenBy?): String =
-    "“$name” can't be changed while " + when (by) {
-        io.github.artcraftandroid.procraft.core.HiddenBy.MASK_LAYER -> "its layer is hidden."
-        io.github.artcraftandroid.procraft.core.HiddenBy.GROUP -> "its group is hidden."
-        io.github.artcraftandroid.procraft.core.HiddenBy.INSIDE -> "a layer in it is hidden."
-        io.github.artcraftandroid.procraft.core.HiddenBy.SOLO -> "another layer is shown alone."
-        io.github.artcraftandroid.procraft.core.HiddenBy.ITSELF, null -> "it is hidden."
+    when (by) {
+        io.github.artcraftandroid.procraft.core.HiddenBy.MASK_LAYER -> tr("\u201C{0}\u201D can't be changed while its layer is hidden.", name)
+        io.github.artcraftandroid.procraft.core.HiddenBy.GROUP -> tr("\u201C{0}\u201D can't be changed while its group is hidden.", name)
+        io.github.artcraftandroid.procraft.core.HiddenBy.INSIDE -> tr("\u201C{0}\u201D can't be changed while a layer in it is hidden.", name)
+        io.github.artcraftandroid.procraft.core.HiddenBy.SOLO -> tr("\u201C{0}\u201D can't be changed while another layer is shown alone.", name)
+        io.github.artcraftandroid.procraft.core.HiddenBy.ITSELF, null -> tr("\u201C{0}\u201D can't be changed while it is hidden.", name)
     }
 
 /**
@@ -691,8 +759,8 @@ internal fun LeaveUnsavedAlert(vm: CanvasViewModel) {
         vm.leaveUnsaved,
         title = { it.title },
         message = { it.message },
-        action = "Leave Without Saving",
-        cancel = "Stay",
+        action = tr("Leave Without Saving"),
+        cancel = tr("Stay"),
         onCancel = { vm.stayUnsaved() },
         onAction = { vm.leaveWithoutSaving() },
     )
@@ -703,9 +771,9 @@ internal fun LeaveUnsavedAlert(vm: CanvasViewModel) {
 internal fun SharedLayerAlert(vm: CanvasViewModel) {
     Alert(
         vm.deletingShared,
-        title = { "Delete shared layer?" },
-        message = { "“${it.name}” is on every mesh of this texture set." },
-        action = "Delete",
+        title = { tr("Delete shared layer?") },
+        message = { tr("“{0}” is on every mesh of this texture set.", it.name) },
+        action = tr("Delete"),
         onCancel = { vm.deletingShared = null },
         onAction = {
             vm.deletingShared = null
@@ -719,9 +787,9 @@ internal fun SharedLayerAlert(vm: CanvasViewModel) {
 internal fun ModelWarningsAlert(vm: CanvasViewModel) {
     Alert(
         vm.modelWarnings.takeIf { it.isNotEmpty() },
-        title = { "Unsupported model features" },
-        message = { w -> "Painting on this model may not go as expected because of:\n" + w.joinToString("\n") },
-        action = "OK",
+        title = { tr("Unsupported model features") },
+        message = { w -> tr("Painting on this model may not go as expected because of:\n") + w.joinToString("\n") },
+        action = tr("OK"),
         onCancel = { vm.modelWarnings = emptyList() },
         onAction = { vm.modelWarnings = emptyList() },
         destructive = false,
@@ -739,7 +807,7 @@ internal fun ImportTroubleAlert(vm: CanvasViewModel) {
         vm.importTrouble,
         title = { it.first },
         message = { it.second },
-        action = "OK",
+        action = tr("OK"),
         onCancel = { vm.importTrouble = null },
         onAction = { vm.importTrouble = null },
         destructive = false,

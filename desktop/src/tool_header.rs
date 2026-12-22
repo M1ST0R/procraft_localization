@@ -93,7 +93,12 @@ pub fn show_in(
             if *chosen {
                 ui.painter().rect_filled(button, 21.5, argb(CHOSEN_FILL));
             }
-            ui.painter().galley(button.center() - galley.size() / 2.0, galley.clone(), Color32::WHITE);
+            crate::look::draw_layout(
+                ui.painter(),
+                button.center() - galley.size() / 2.0,
+                galley.clone(),
+                Color32::WHITE,
+            );
             if ui.interact(button, ui.scope_id().with(("tool button", i)), Sense::click()).clicked() {
                 tapped = Some(Tapped::Button(i));
             }

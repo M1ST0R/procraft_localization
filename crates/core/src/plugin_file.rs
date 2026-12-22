@@ -9,9 +9,15 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use procraft_engine::zip::ZipReader;
 use serde::Deserialize;
 use serde_json::Value;
+
+// the format's text, digests and files, shared with the other Craft apps
+pub(crate) use craft_plugin_host::digest::{Listed, content_digest, sha256};
+pub(crate) use craft_plugin_host::package::read_capped;
+pub(crate) use craft_plugin_host::text::{
+    safe_path, sha_digits, shows_plainly, valid_id, valid_version, version_is_older, version_parts,
+};
 
 use crate::plugin_run::{self, Hook, MODULE, MOST_MODULE};
 use crate::plugins::{
@@ -20,11 +26,11 @@ use crate::plugins::{
 };
 
 /// The manifest's name in a plugin file, and in its folder.
-const MANIFEST: &str = "craft-extension.json";
+pub(crate) const MANIFEST: &str = "craft-extension.json";
 /// The manifest format read here: a newer one may mean anything, so it is refused.
 const SCHEMA: u64 = 1;
 /// What a plugin's code is written to, see [`crate::plugin_run`]: a newer one is refused too.
-const INTERFACE: u32 = 22;
+pub(crate) const INTERFACE: u32 = 24;
 /// The first interface with features (several plugins' worth in one, each a switch of its own).
 const FEATURES_FROM: u32 = 16;
 /// The interface filter layers came in.
@@ -45,13 +51,19 @@ const MOST_FEATURED_ACTIONS: usize = 32;
 /// The most values a picker's picture is given (its controls' all).
 const MOST_PICTURE_VALUES: usize = 16;
 /// What ids of our own start with: no file may claim one.
-const OWN_PREFIX: &str = "procraft.";
+pub(crate) const OWN_PREFIX: &str = "procraft.";
 /// The file, its entries, one entry, all of them unpacked, and the manifest, in bytes.
-pub(crate) const MOST_FILE: usize = 32 << 20;
-const MOST_ENTRIES: usize = 64;
-const MOST_ENTRY: usize = 16 << 20;
-const MOST_UNPACKED: usize = 64 << 20;
-const MOST_MANIFEST: usize = 64 << 10;
+pub(crate) use craft_plugin_host::package::{MOST_ENTRIES, MOST_ENTRY, MOST_FILE, MOST_MANIFEST};
+pub(crate) const LOCALES_FILE: &str = "assets/procraft-locales.json";
+pub(crate) const MOST_LOCALES: usize = 512 << 10;
+
+pub(crate) fn read_locales(data: &[u8]) -> Result<crate::i18n::PluginMessages, Refusal> {
+    if data.len() > MOST_LOCALES {
+        return Err(Refusal::TooBig);
+    }
+    let locales = serde_json::from_slice(data).map_err(|_| Refusal::Described)?;
+    crate::i18n::PluginMessages::new(locales).ok_or(Refusal::Described)
+}
 const MOST_SHADER: usize = 64 << 10;
 /// A filter's code in its folder.
 pub(crate) const FILTER_CODE: &str = "filter.wgsl";
@@ -73,12 +85,8 @@ const MOST_GROUP: usize = 24;
 const MOST_REPLACES: usize = 16;
 /// The most features a plugin takes from others that stay.
 const MOST_TAKES: usize = 8;
-/// How far an entry may shrink in the archive, from this size on: text never gets near it.
-const MOST_RATIO: usize = 100;
-const RATIO_FROM: usize = 64 << 10;
 /// How deep a listed path goes, how long it is, and how many controls and hooks a plugin has.
 const MOST_DEPTH: usize = 8;
-const MOST_PATH: usize = 200;
 const MOST_CONTROLS: usize = 8;
 /// Controls, for code written to interface 6 or later that holds no filter (a filter has room for
 /// eight values).
@@ -88,7 +96,7 @@ const MOST_FILES: usize = 8;
 /// The folder in a plugin's home where the files picked for its file controls are kept.
 const CHOSEN: &str = "chosen";
 /// What a plugin's code keeps of its own (`procraft_keep`), a file in its home.
-const KEPT: &str = "kept";
+pub(crate) const KEPT: &str = "kept";
 /// The folder in a plugin's home where the looks its brush engines gave are kept, each by its
 /// engine and the brush's data. It goes whenever a version of the plugin is kept (a new one may draw
 /// them otherwise), and with the plugin.
@@ -130,32 +138,24 @@ pub(crate) enum Refusal {
 impl Refusal {
     pub(crate) fn text(self) -> &'static str {
         match self {
-            Refusal::NotAPlugin => "This isn't a ProCraft plugin.",
-            Refusal::TooBig => "This plugin is too big to import.",
-            Refusal::Unsafe => "This plugin file isn't safe to open.",
-            Refusal::Mismatch => "This plugin's files don't match its list.",
-            Refusal::Damaged => "This plugin file is damaged.",
-            Refusal::Described => "This plugin describes itself wrongly.",
-            Refusal::Permissions => "This plugin asks for permissions ProCraft doesn't give.",
-            Refusal::Code => "This plugin's code can't run in ProCraft.",
-            Refusal::FilterCode => "This filter's code can't run in ProCraft.",
-            Refusal::Newer => "This plugin needs a newer ProCraft.",
-            Refusal::OtherApp => "This plugin isn't for ProCraft.",
-            Refusal::NewerInstalled => "A newer version of this plugin is already imported.",
-            Refusal::Clash => "Another plugin already holds a setting this one needs.",
-            Refusal::Replaced => "A plugin already here takes this one's place.",
-            Refusal::NotKept => "This plugin couldn't be saved.",
-            Refusal::Brushes => "This plugin's brushes can't be read.",
+            Refusal::NotAPlugin => crate::tr("This isn't a ProCraft plugin."),
+            Refusal::TooBig => crate::tr("This plugin is too big to import."),
+            Refusal::Unsafe => crate::tr("This plugin file isn't safe to open."),
+            Refusal::Mismatch => crate::tr("This plugin's files don't match its list."),
+            Refusal::Damaged => crate::tr("This plugin file is damaged."),
+            Refusal::Described => crate::tr("This plugin describes itself wrongly."),
+            Refusal::Permissions => crate::tr("This plugin asks for permissions ProCraft doesn't give."),
+            Refusal::Code => crate::tr("This plugin's code can't run in ProCraft."),
+            Refusal::FilterCode => crate::tr("This filter's code can't run in ProCraft."),
+            Refusal::Newer => crate::tr("This plugin needs a newer ProCraft."),
+            Refusal::OtherApp => crate::tr("This plugin isn't for ProCraft."),
+            Refusal::NewerInstalled => crate::tr("A newer version of this plugin is already imported."),
+            Refusal::Clash => crate::tr("Another plugin already holds a setting this one needs."),
+            Refusal::Replaced => crate::tr("A plugin already here takes this one's place."),
+            Refusal::NotKept => crate::tr("This plugin couldn't be saved."),
+            Refusal::Brushes => crate::tr("This plugin's brushes can't be read."),
         }
     }
-}
-
-/// A file a manifest lists.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Listed {
-    path: String,
-    sha256: String,
-    size: usize,
 }
 
 /// A manifest that has held up, its controls' keys carrying the plugin's id.
@@ -186,7 +186,76 @@ pub(crate) struct Manifest {
     pub permissions: Vec<crate::plugin_commands::PluginPermission>,
     /// Which switch each control and action comes under, its filters and what it takes the place of.
     pub shape: Shape,
-    files: Vec<Listed>,
+    pub(crate) files: Vec<Listed>,
+    /// The plugin interface its code is built against, version 2's (`procraft@1` is 1); 0 for a
+    /// version 1 plugin (see [`crate::plugin_v2`]).
+    pub api: u32,
+    /// Version 2's: the oldest app it runs on, its author's page, its GitHub repository
+    /// (`owner/name`) and where to support its author.
+    pub min_app: Option<String>,
+    pub author_url: Option<String>,
+    pub repo: Option<String>,
+    pub funding_url: Option<String>,
+    /// The interfaces its manifest's `interfaces` says it is made for (names this app doesn't
+    /// know passed over); empty when it says none, judged by what it uses then.
+    pub interfaces: Vec<crate::plugins::PluginInterface>,
+}
+
+/// The interfaces a manifest's `interfaces` names (`["full", "pocket"]`), each once: anything else
+/// there passed over, as a field a later app adds is.
+pub(crate) fn interfaces_of(raw: Option<&Value>) -> Vec<crate::plugins::PluginInterface> {
+    let mut named = Vec::new();
+    for i in raw.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        if let Some(i) = crate::plugins::PluginInterface::named(i).filter(|i| !named.contains(i)) {
+            named.push(i);
+        }
+    }
+    named
+}
+
+impl Manifest {
+    pub(crate) fn localized(mut self) -> Self {
+        crate::i18n::with_languages(|languages| {
+            let messages = &self.shape.messages;
+            let translate = |text: &mut String| messages.apply(languages, text);
+            let control = |control: &mut PluginControl| control.localize(messages, languages);
+            translate(&mut self.name);
+            translate(&mut self.description);
+            self.controls.iter_mut().for_each(control);
+            for row in &mut self.brush_controls {
+                translate(&mut row.label);
+                row.choices.iter_mut().for_each(translate);
+            }
+            for action in &mut self.actions {
+                translate(&mut action.label);
+            }
+            for kind in self.kinds.iter_mut().chain(&mut self.layer_kinds) {
+                translate(&mut kind.label);
+                for export in &mut kind.exports {
+                    translate(&mut export.label);
+                }
+            }
+            for engine in &mut self.brush_engines {
+                translate(&mut engine.label);
+            }
+            for feature in &mut self.shape.features {
+                translate(&mut feature.description);
+            }
+            for filter in &mut self.shape.filters {
+                translate(&mut filter.label);
+                if let Some(layer) = &mut filter.layer {
+                    translate(&mut layer.group);
+                    layer.values.iter_mut().for_each(control);
+                }
+            }
+            if let Some(menu) = &mut self.shape.menu {
+                for choice in &mut menu.choices {
+                    translate(&mut choice.label);
+                }
+            }
+        });
+        self
+    }
 }
 
 /// What a manifest says beyond what its card lists: the switch each control and action comes
@@ -194,6 +263,7 @@ pub(crate) struct Manifest {
 /// filters it lists, the plugins it takes the place of, and its menu.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Shape {
+    pub(crate) messages: crate::i18n::PluginMessages,
     pub under: Vec<Option<usize>>,
     pub action_under: Vec<Option<usize>>,
     /// Where else each control shows, beside the card (interface 8).
@@ -220,6 +290,16 @@ pub(crate) struct Shape {
     /// The plugin it takes the place of whose set of brushes its own is (interface 19): one given
     /// before as that one's isn't given again.
     pub brushes_from: Option<String>,
+    /// What its file holds, as a SHA-256 of its manifest and every file the manifest stands for
+    /// ([`content_digest`]): the same for the file and for the plugin kept from it, and what the
+    /// app's own plugins are known by.
+    pub digest: String,
+    /// A version 2 plugin whose manifest carries a card (controls, actions, filters…, as version 1's
+    /// do): its settings are those controls, kept by the app as version 1's are.
+    pub card: bool,
+    /// The domains a version 2 plugin's requests may reach once the person lets it use the network
+    /// (its manifest's `network`; none: any).
+    pub network: Vec<String>,
 }
 
 /// One of the features of a plugin made of several (interface 16): a switch at the top of its list,
@@ -406,8 +486,8 @@ impl Shape {
 /// A plugin file read and checked, ready to keep.
 pub(crate) struct Package {
     pub manifest: Manifest,
-    text: Vec<u8>,
-    files: Vec<(String, Vec<u8>)>,
+    pub(crate) text: Vec<u8>,
+    pub(crate) files: Vec<(String, Vec<u8>)>,
 }
 
 #[cfg(test)]
@@ -419,6 +499,11 @@ impl Package {
 
     pub(crate) fn manifest_text(&self) -> &[u8] {
         &self.text
+    }
+
+    pub(crate) fn repack_v1(&self, manifest: &serde_json::Value) -> Vec<u8> {
+        let files: Vec<_> = self.files.iter().map(|(path, data)| (path.as_str(), data.as_slice())).collect();
+        tests::pack(manifest, &files)
     }
 }
 
@@ -449,6 +534,8 @@ struct RawManifest {
     #[serde(default)]
     experimental: Option<bool>,
     #[serde(default)]
+    interfaces: Option<Value>,
+    #[serde(default)]
     compat: RawCompat,
     #[serde(default)]
     files: Vec<RawFile>,
@@ -478,6 +565,8 @@ struct RawManifest {
     brushes: Option<RawBrushes>,
     #[serde(default)]
     menu: Option<RawMenu>,
+    #[serde(default)]
+    locales: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
 /// A menu of a plugin's own, from a button the app puts at `place`: its choices, each an icon and
@@ -938,48 +1027,6 @@ struct RawControl {
     own: Option<Vec<String>>,
 }
 
-/// Whether `text`, at most `most` characters, is fit to show: nothing that hides, reorders or
-/// imitates what is around it (controls, bidi marks, zero-width and other invisible characters).
-fn shows_plainly(text: &str, most: usize) -> bool {
-    text.chars().count() <= most && !text.chars().any(|c| c.is_control() || invisible(c))
-}
-
-/// Characters drawn as nothing, or that move the text around them.
-fn invisible(c: char) -> bool {
-    matches!(
-        u32::from(c),
-        0xAD | 0x34F | 0x61C | 0x115F..=0x1160 | 0x17B4..=0x17B5 | 0x180B..=0x180E
-            | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0x3164
-            | 0xE000..=0xF8FF | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB
-            | 0xE0000..=0xE0FFF | 0xF0000..=0x10FFFF
-    )
-}
-
-/// A name Windows keeps for itself, with or without an extension.
-fn windows_keeps(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
-    let numbered =
-        |prefix: &str| stem.strip_prefix(prefix).is_some_and(|n| n.len() == 1 && n.bytes().all(|b| b.is_ascii_digit()));
-    matches!(stem.as_str(), "con" | "prn" | "aux" | "nul") || numbered("com") || numbered("lpt")
-}
-
-/// An id: lowercase, dotted, each part plain, and at least two of them. A moved setting's key has
-/// no dot, so no key of an imported plugin can be one, but for a control that says it keeps it. It
-/// can't end as a stop's note does, or one plugin's folder would be where another's stop is noted.
-fn valid_id(id: &str) -> bool {
-    let plain = |part: &str| {
-        !part.is_empty()
-            && !part.starts_with('-')
-            && !part.ends_with('-')
-            && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    };
-    id.len() <= 100
-        && id.split('.').count() >= 2
-        && id.split('.').all(plain)
-        && !windows_keeps(id)
-        && !id.ends_with(STOPPED_NOTE)
-}
-
 /// A control's key: it goes in a settings line, after the plugin's id, so it is one plain word.
 pub(crate) fn valid_key(key: &str) -> bool {
     let mut bytes = key.bytes();
@@ -987,42 +1034,6 @@ pub(crate) fn valid_key(key: &str) -> bool {
         && key != "on"
         && bytes.next().is_some_and(|b| b.is_ascii_lowercase())
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-}
-
-/// `MAJOR.MINOR.PATCH` in numbers, also a folder's name.
-fn valid_version(version: &str) -> bool {
-    version_parts(version).is_some() && !version.contains('-') && version.len() <= 24
-}
-
-/// A version's numbers, what comes after a `-` left out.
-fn version_parts(version: &str) -> Option<[u32; 3]> {
-    let numbers = version.split('-').next()?;
-    let mut parts = numbers
-        .split('.')
-        .map(|p| (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).then(|| p.parse::<u32>().ok()).flatten());
-    let version = [parts.next()??, parts.next()??, parts.next()??];
-    parts.next().is_none().then_some(version)
-}
-
-/// Whether `version` comes before `other` (neither being a version says nothing either way).
-pub(crate) fn version_is_older(version: &str, other: &str) -> bool {
-    version_parts(version).zip(version_parts(other)).is_some_and(|(a, b)| a < b)
-}
-
-/// A path inside a plugin: relative, plain at every step, never out of its folder.
-fn safe_path(path: &str) -> bool {
-    let plain = |part: &str| {
-        !part.is_empty()
-            && !part.starts_with('.')
-            && !part.ends_with('.')
-            && !windows_keeps(part)
-            && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    };
-    path.len() <= MOST_PATH && path.split('/').count() <= MOST_DEPTH && path.split('/').all(plain)
-}
-
-fn sha_digits(sha: &str) -> bool {
-    sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Whether the texture controls among `controls` hold up: written to interface 15 or later, each
@@ -1169,7 +1180,7 @@ fn checked_control(id: &str, raw: RawControl) -> Result<PluginControl, Refusal> 
 }
 
 /// `text` as a manifest, if it holds up.
-fn read_manifest(text: &[u8]) -> Result<Manifest, Refusal> {
+pub(crate) fn read_manifest(text: &[u8]) -> Result<Manifest, Refusal> {
     if text.len() > MOST_MANIFEST {
         return Err(Refusal::TooBig);
     }
@@ -1261,6 +1272,7 @@ fn read_manifest(text: &[u8]) -> Result<Manifest, Refusal> {
     let controls = raw.controls.into_iter().map(|c| checked_control(&id, c)).collect::<Result<Vec<_>, _>>()?;
     // a menu of its own, setting its controls
     shape.menu = menu_of(&id, raw.menu, &keys, &controls, holds.contains(&PluginPart::Hooks), menu_under)?;
+    shape.digest = content_digest(text, None);
     if id.starts_with(OWN_PREFIX) {
         return Err(Refusal::Described);
     }
@@ -1426,8 +1438,8 @@ fn read_manifest(text: &[u8]) -> Result<Manifest, Refusal> {
     // brush engines, for code written to interface 4 or later: on the brushes hook while it has any
     let engined = has(PluginPart::Hooks) && compat.interface.is_some_and(|interface| interface >= 4);
     let mut engine_keys = HashSet::new();
-    let ending =
-        |e: &String| (1..=8).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    // (the endings as the shared host takes them, the same in every app)
+    let ending = |e: &String| craft_plugin_host::brushes::ending(e);
     let engines_fit = raw.brush_engines.len() <= MOST_ENGINES
         && raw.brush_engines.iter().all(|e| {
             let mut endings = HashSet::new();
@@ -1484,8 +1496,14 @@ fn read_manifest(text: &[u8]) -> Result<Manifest, Refusal> {
         layer_kinds,
         brush_engines,
         permissions,
-        shape,
+        shape: Shape { messages: crate::i18n::PluginMessages::new(raw.locales).ok_or(Refusal::Described)?, ..shape },
         files,
+        api: 0,
+        min_app: None,
+        author_url: None,
+        repo: None,
+        funding_url: None,
+        interfaces: interfaces_of(raw.interfaces.as_ref()),
     })
 }
 
@@ -1710,6 +1728,7 @@ fn shape_of(
         }
     };
     let mut shape = Shape {
+        messages: crate::i18n::PluginMessages::default(),
         under,
         action_under,
         places,
@@ -1724,6 +1743,9 @@ fn shape_of(
         features: Vec::new(),
         brushes_under,
         brushes_from,
+        digest: String::new(),
+        card: false,
+        network: Vec::new(),
     };
     shape.features = features_of(controls, &shape, actions.len())?;
     Ok((shape, menu_under))
@@ -1822,33 +1844,19 @@ fn code_refused(manifest: &Manifest, path: &str, data: &[u8]) -> Option<Refusal>
 /// `bytes` read as a plugin file. Every entry is checked by what it claims before any is read,
 /// and what is read can't pass what it claimed, so a bomb costs nothing and nothing is written.
 pub(crate) fn read_package(bytes: &[u8]) -> Result<Package, Refusal> {
-    if bytes.len() > MOST_FILE {
+    let zip = craft_plugin_host::package::open(bytes, &[MANIFEST])?;
+    if zip.size(LOCALES_FILE).is_some_and(|size| size > MOST_LOCALES) {
         return Err(Refusal::TooBig);
     }
-    let zip = ZipReader::new(bytes).ok_or(Refusal::NotAPlugin)?;
-    let mut seen = HashSet::new();
-    let (mut count, mut unpacked) = (0_usize, 0_usize);
-    for entry in zip.facts() {
-        count += 1;
-        unpacked = unpacked.saturating_add(entry.size);
-        let manifest_too_big = entry.name == MANIFEST && entry.size > MOST_MANIFEST;
-        if count > MOST_ENTRIES || entry.size > MOST_ENTRY || unpacked > MOST_UNPACKED || manifest_too_big {
-            return Err(Refusal::TooBig);
-        }
-        let shrunk = entry.size >= RATIO_FROM && entry.size / entry.compressed.max(1) > MOST_RATIO;
-        let path = entry.name == MANIFEST || safe_path(entry.name);
-        if !entry.plain || entry.encrypted || shrunk || !path || !seen.insert(entry.name.to_ascii_lowercase()) {
-            return Err(Refusal::Unsafe);
-        }
-    }
-    if !zip.names_agree() {
-        return Err(Refusal::Unsafe);
+    // a version 2 plugin: `manifest.json`, and no list of its files
+    if zip.size(MANIFEST).is_none() && zip.size(crate::plugin_v2::MANIFEST).is_some() {
+        return crate::plugin_v2::read_package(&zip);
     }
     zip.size(MANIFEST).ok_or(Refusal::NotAPlugin)?;
     let text = zip.read(MANIFEST).ok_or(Refusal::Damaged)?;
-    let manifest = read_manifest(&text)?;
+    let mut manifest = read_manifest(&text)?;
     // exactly what is listed: nothing more, nothing less
-    if seen.len() != manifest.files.len() + 1 {
+    if zip.names().count() != manifest.files.len() + 1 {
         return Err(Refusal::Mismatch);
     }
     let mut files = Vec::with_capacity(manifest.files.len());
@@ -1863,9 +1871,12 @@ pub(crate) fn read_package(bytes: &[u8]) -> Result<Package, Refusal> {
         if let Some(refusal) = code_refused(&manifest, &listed.path, &data) {
             return Err(refusal);
         }
+        if listed.path == LOCALES_FILE {
+            manifest.shape.messages = read_locales(&data)?;
+        }
         files.push((listed.path.clone(), data));
     }
-    Ok(Package { manifest, text, files })
+    Ok(Package { manifest: manifest.localized(), text, files })
 }
 
 /// What a plugin file at `path` holds, read if it is a plain file of a size worth reading: a pipe
@@ -1880,7 +1891,7 @@ pub fn read_plugin_file(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// Writes `data` as a new file, on the disk when this returns.
-fn write_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(data)?;
     file.sync_all()
@@ -1899,7 +1910,13 @@ pub(crate) fn keep(dir: &Path, package: &Package) -> Result<PathBuf, Refusal> {
     let stage = spare(dir, "staging");
     let staged = (|| -> std::io::Result<()> {
         std::fs::create_dir_all(&stage)?;
-        write_new(&stage.join(MANIFEST), &package.text)?;
+        if package.manifest.api > 0 {
+            // version 2's manifest, and the list of its files the app makes for it
+            write_new(&stage.join(crate::plugin_v2::MANIFEST), &package.text)?;
+            write_new(&stage.join(crate::plugin_v2::FILES), &crate::plugin_v2::files_list(&package.manifest.files))?;
+        } else {
+            write_new(&stage.join(MANIFEST), &package.text)?;
+        }
         for (path, data) in &package.files {
             let to = stage.join(path);
             if let Some(folder) = to.parent() {
@@ -1941,7 +1958,9 @@ pub(crate) fn keep(dir: &Path, package: &Package) -> Result<PathBuf, Refusal> {
     if let Ok(versions) = std::fs::read_dir(&home) {
         for version in versions.flatten() {
             let name = version.file_name();
-            let other = name.to_str().is_some_and(|v| v != package.manifest.version && v != CHOSEN && v != KEPT);
+            let other = name.to_str().is_some_and(|v| {
+                v != package.manifest.version && v != CHOSEN && v != KEPT && !crate::plugin_v2::KEPT_BESIDE.contains(&v)
+            });
             if other {
                 let _ = std::fs::remove_dir_all(version.path());
             }
@@ -2065,7 +2084,7 @@ pub(crate) fn forget(dir: &Path, id: &str) -> bool {
 
 /// The paths of the plain files under `folder`, `prefix` before each; none if it holds anything
 /// else, or more than a plugin may.
-fn files_under(folder: &Path, prefix: &str, depth: usize, found: &mut Vec<String>) -> Option<()> {
+pub(crate) fn files_under(folder: &Path, prefix: &str, depth: usize, found: &mut Vec<String>) -> Option<()> {
     if depth > MOST_DEPTH {
         return None;
     }
@@ -2098,10 +2117,18 @@ pub(crate) fn read_folder(folder: &Path, id: &str, version: &str) -> Option<Mani
     // (as the files are before they are read: one changed meanwhile is read again next time)
     let stamps = stamps_of(folder, &found);
     if let Some(manifest) = held_up(folder, stamps.as_deref()).filter(|m| m.id == id && m.version == version) {
-        return Some(manifest);
+        return Some(manifest.localized());
+    }
+    // a version 2 plugin's folder
+    if !found.iter().any(|f| f == MANIFEST) && found.iter().any(|f| f == crate::plugin_v2::MANIFEST) {
+        let manifest = crate::plugin_v2::read_folder(folder, id, version, &found)?;
+        if let Some(stamps) = stamps {
+            hold_up(folder, stamps, &manifest);
+        }
+        return Some(manifest.localized());
     }
     let text = read_capped(&folder.join(MANIFEST), MOST_MANIFEST)?;
-    let manifest = read_manifest(&text).ok()?;
+    let mut manifest = read_manifest(&text).ok()?;
     if manifest.id != id || manifest.version != version || found.len() != manifest.files.len() + 1 {
         return None;
     }
@@ -2116,11 +2143,14 @@ pub(crate) fn read_folder(folder: &Path, id: &str, version: &str) -> Option<Mani
         if code_refused(&manifest, &listed.path, &data).is_some() {
             return None;
         }
+        if listed.path == LOCALES_FILE {
+            manifest.shape.messages = read_locales(&data).ok()?;
+        }
     }
     if let Some(stamps) = stamps {
         hold_up(folder, stamps, &manifest);
     }
-    Some(manifest)
+    Some(manifest.localized())
 }
 
 /// A file of a plugin's folder as it is on the disk: its path in the folder, its size and when it
@@ -2178,10 +2208,14 @@ pub(crate) fn read_brush_set(dir: &Path, id: &str, version: &str) -> Option<Vec<
 
 /// The hooks and the module of the plugin `id` at `version` in `dir`, if all of it holds up as it
 /// did.
-pub(crate) fn read_code(dir: &Path, id: &str, version: &str) -> Option<(Vec<Hook>, Vec<u8>)> {
+pub(crate) fn read_code(
+    dir: &Path,
+    id: &str,
+    version: &str,
+) -> Option<(Vec<Hook>, Vec<u8>, crate::i18n::PluginMessages)> {
     let folder = dir.join(id).join(version);
     let manifest = read_folder(&folder, id, version)?;
-    Some((manifest.hooks, read_capped(&folder.join(MODULE), MOST_MODULE)?))
+    Some((manifest.hooks, read_capped(&folder.join(MODULE), MOST_MODULE)?, manifest.shape.messages))
 }
 
 /// The brush engines of plugin `id` at `version` in `dir`, if it holds up as it did.
@@ -2366,15 +2400,6 @@ pub(crate) fn note_order(dir: &Path, order: &[String]) -> bool {
     written.map_err(|e| log::warn!("couldn't note the plugins' order: {e}")).is_ok()
 }
 
-/// `path`, if it is a plain file of at most `most` bytes.
-fn read_capped(path: &Path, most: usize) -> Option<Vec<u8>> {
-    let facts = std::fs::symlink_metadata(path).ok()?;
-    if !facts.is_file() || facts.len() > most as u64 {
-        return None;
-    }
-    std::fs::read(path).ok()
-}
-
 /// Every plugin kept in `dir` that holds up, the newest of each. What was left half done goes; a
 /// folder that doesn't hold up is passed over and left, in case the fault is ours.
 pub(crate) fn read_all(dir: &Path) -> Vec<Manifest> {
@@ -2397,6 +2422,10 @@ pub(crate) fn read_all(dir: &Path) -> Vec<Manifest> {
             // left half written goes
             let name = version.file_name();
             if name == CHOSEN || name == KEPT || name == LOOKS {
+                continue;
+            }
+            // what a version 2 plugin keeps beside its versions
+            if name.to_str().is_some_and(|n| crate::plugin_v2::KEPT_BESIDE.contains(&n)) {
                 continue;
             }
             if name.to_str().is_some_and(|n| n.starts_with('.')) {
@@ -2422,117 +2451,18 @@ pub(crate) fn read_all(dir: &Path) -> Vec<Manifest> {
     kept
 }
 
-/// SHA-256 of `data`, in lowercase hex.
-pub(crate) fn sha256(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a_2f98,
-        0x7137_4491,
-        0xb5c0_fbcf,
-        0xe9b5_dba5,
-        0x3956_c25b,
-        0x59f1_11f1,
-        0x923f_82a4,
-        0xab1c_5ed5,
-        0xd807_aa98,
-        0x1283_5b01,
-        0x2431_85be,
-        0x550c_7dc3,
-        0x72be_5d74,
-        0x80de_b1fe,
-        0x9bdc_06a7,
-        0xc19b_f174,
-        0xe49b_69c1,
-        0xefbe_4786,
-        0x0fc1_9dc6,
-        0x240c_a1cc,
-        0x2de9_2c6f,
-        0x4a74_84aa,
-        0x5cb0_a9dc,
-        0x76f9_88da,
-        0x983e_5152,
-        0xa831_c66d,
-        0xb003_27c8,
-        0xbf59_7fc7,
-        0xc6e0_0bf3,
-        0xd5a7_9147,
-        0x06ca_6351,
-        0x1429_2967,
-        0x27b7_0a85,
-        0x2e1b_2138,
-        0x4d2c_6dfc,
-        0x5338_0d13,
-        0x650a_7354,
-        0x766a_0abb,
-        0x81c2_c92e,
-        0x9272_2c85,
-        0xa2bf_e8a1,
-        0xa81a_664b,
-        0xc24b_8b70,
-        0xc76c_51a3,
-        0xd192_e819,
-        0xd699_0624,
-        0xf40e_3585,
-        0x106a_a070,
-        0x19a4_c116,
-        0x1e37_6c08,
-        0x2748_774c,
-        0x34b0_bcb5,
-        0x391c_0cb3,
-        0x4ed8_aa4a,
-        0x5b9c_ca4f,
-        0x682e_6ff3,
-        0x748f_82ee,
-        0x78a5_636f,
-        0x84c8_7814,
-        0x8cc7_0208,
-        0x90be_fffa,
-        0xa450_6ceb,
-        0xbef9_a3f7,
-        0xc671_78f2,
-    ];
-    let mut h: [u32; 8] =
-        [0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19];
-    let mut message = data.to_vec();
-    message.push(0x80);
-    message.resize(message.len() + (64 + 56 - message.len() % 64) % 64, 0);
-    message.extend_from_slice(&(data.len() as u64 * 8).to_be_bytes());
-    for block in message.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
-            *word = u32::from_be_bytes(*bytes);
-        }
-        for i in 16..64 {
-            let at = |back: usize| w.get(i - back).copied().unwrap_or(0);
-            let (a, b) = (at(15), at(2));
-            let s0 = a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3);
-            let s1 = b.rotate_right(17) ^ b.rotate_right(19) ^ (b >> 10);
-            let word = at(16).wrapping_add(s0).wrapping_add(at(7)).wrapping_add(s1);
-            if let Some(slot) = w.get_mut(i) {
-                *slot = word;
-            }
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut last] = h;
-        for (k, word) in K.iter().zip(&w) {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let choice = (e & f) ^ (!e & g);
-            let t1 = last.wrapping_add(s1).wrapping_add(choice).wrapping_add(*k).wrapping_add(*word);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let majority = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(majority);
-            last = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (sum, add) in h.iter_mut().zip([a, b, c, d, e, f, g, last]) {
-            *sum = sum.wrapping_add(add);
-        }
-    }
-    h.iter().map(|word| format!("{word:08x}")).collect()
+/// Whether a version of plugin `id` is kept in `dir`, whether it holds up or not (one written by
+/// another build of the app may not, for this one). A plugin removed has none: its folder goes
+/// whole ([`forget`]).
+pub(crate) fn has_version(dir: &Path, id: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir.join(id)) else { return false };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        // what is kept beside its versions isn't one
+        let beside = |n: &str| n == CHOSEN || n == KEPT || n == LOOKS || crate::plugin_v2::KEPT_BESIDE.contains(&n);
+        name.to_str().is_some_and(|n| valid_version(n) && !beside(n))
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+    })
 }
 
 #[cfg(test)]
@@ -3069,8 +2999,14 @@ pub(crate) mod tests {
             let mut st = s.shared.lock();
             let origins = vec![None; count];
             let icon = crate::brush_library::IMPORTED_ICON;
-            let set =
-                crate::brush_library::LibrarySet { name: "Fills".to_owned(), brushes, origins, icon, plugin: None };
+            let set = crate::brush_library::LibrarySet {
+                name: "Fills".to_owned(),
+                stock_name: None,
+                brushes,
+                origins,
+                icon,
+                plugin: None,
+            };
             st.library.insert(0, set);
         }
         s.brushes_as_set_file(0, 0..count, "Fills", 1).unwrap()
@@ -3218,7 +3154,7 @@ pub(crate) mod tests {
             );
         }
         // a hook this app has, written to a later interface than it reads: for a newer app
-        assert_eq!(folders(23, folder, hooks).err(), Some(Refusal::Newer));
+        assert_eq!(folders(INTERFACE + 1, folder, hooks).err(), Some(Refusal::Newer));
     }
 
     #[test]
@@ -3249,6 +3185,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_manifest_may_say_which_interfaces_it_is_made_for() {
+        let module = a_module();
+        let read = |manifest: &Value| read_package(&a_coded_file(manifest, &module)).unwrap().manifest.interfaces;
+        assert!(read(&coded("org.example.plugin", &module)).is_empty());
+        let mut full = coded("org.example.plugin", &module);
+        full["interfaces"] = json!(["full"]);
+        assert_eq!(read(&full), [crate::plugins::PluginInterface::Full]);
+        let mut odd = coded("org.example.plugin", &module);
+        odd["interfaces"] = json!({ "full": true });
+        assert!(read(&odd).is_empty());
+    }
+
+    #[test]
     fn plugins_written_to_every_interface_so_far_still_load_and_a_new_hook_needs_its_function() {
         let module = a_module();
         for interface in 1..=18 {
@@ -3270,6 +3219,13 @@ pub(crate) mod tests {
         let dims = r#"(module (func (export "procraft_view_dim_others") (result f32) (f32.const 0.7)))"#;
         assert_eq!(dim(&wat::parse_str(dims).unwrap()).unwrap().manifest.hooks, [Hook::ViewDimOthers]);
         assert!(dim(&module).is_err(), "a module without the dimming hook's function");
+        let smooth = |module: &[u8]| {
+            let manifest = with(coded("org.example.smooth", module), "/hooks", json!(["view_smooth"]));
+            read_package(&a_coded_file(&with(manifest, "/compat/procraft/interface", json!(23)), module))
+        };
+        let smooths = r#"(module (func (export "procraft_view_smooth") (result i32) (i32.const 1)))"#;
+        assert_eq!(smooth(&wat::parse_str(smooths).unwrap()).unwrap().manifest.hooks, [Hook::ViewSmooth]);
+        assert!(smooth(&module).is_err(), "a module without the smoothing hook's function");
     }
 
     #[test]
@@ -3468,6 +3424,10 @@ pub(crate) mod tests {
         assert_eq!(of("/brush_engines", engine(json!(["a.b"]), json!(null))), Refusal::Described);
         assert_eq!(of("/brush_engines", engine(json!(["pens", "pens"]), json!(null))), Refusal::Described);
         assert_eq!(of("/brush_engines", engine(json!(["pens"]), json!("other"))), Refusal::Described);
+        // an ending up to sixteen characters long (a brush library's twelve), not seventeen
+        let long = |ending: &str| with(manifest.clone(), "/brush_engines", engine(json!([ending]), json!(null)));
+        assert!(read_package(&a_coded_file(&long("brushlibrary"), &module)).is_ok());
+        assert_eq!(of("/brush_engines", engine(json!(["abcdefghijklmnopq"]), json!(null))), Refusal::Described);
         assert!(
             read_package(&a_coded_file(
                 &with(manifest.clone(), "/brush_engines", engine(json!(["pens"]), json!(null))),
@@ -3541,9 +3501,8 @@ pub(crate) mod tests {
         };
         assert_eq!(package.manifest.layer_kinds, [kind]);
         assert_eq!(package.manifest.hooks, [Hook::Layers], "on the layers hook, not named");
-        let module = package.file(MODULE).unwrap().to_vec();
         let manifest: Value = serde_json::from_slice(package.manifest_text()).unwrap();
-        let of = |path: &str, value: Value| refusal(&a_coded_file(&with(manifest.clone(), path, value), &module));
+        let of = |path: &str, value: Value| refusal(&package.repack_v1(&with(manifest.clone(), path, value)));
         // an older interface has no kinds of layer; each key once, words to show, not too many
         assert_eq!(of("/compat/procraft/interface", json!(2)), Refusal::Described);
         let twice = json!([{ "key": "a", "label": "A" }, { "key": "a", "label": "B" }]);
@@ -3559,7 +3518,7 @@ pub(crate) mod tests {
         assert_eq!(of("/layer_kinds", badged(json!({ "dots": [0.5] }))), Refusal::Described);
         assert_eq!(of("/layer_kinds", badged(json!({}))), Refusal::Described);
         let plain = json!([{ "key": "a", "label": "A" }]);
-        let unbadged = read_package(&a_coded_file(&with(manifest.clone(), "/layer_kinds", plain), &module)).unwrap();
+        let unbadged = read_package(&package.repack_v1(&with(manifest.clone(), "/layer_kinds", plain))).unwrap();
         assert_eq!(unbadged.manifest.layer_kinds[0].badge, None);
         // the Layers panel's + shows a kind's badge beside it, or a plug when it draws none
         let listed = package.manifest.layer_kinds[0].clone();
@@ -3568,7 +3527,7 @@ pub(crate) mod tests {
         // exports with a key, words, a short plain extension and a media type
         let exported = |e: Value| json!([{ "key": "a", "label": "A", "exports": [e] }]);
         let good = json!({ "key": "svg", "label": "SVG", "extension": "svg", "mime": "image/svg+xml" });
-        assert!(read_package(&a_coded_file(&with(manifest.clone(), "/layer_kinds", exported(good)), &module)).is_ok());
+        assert!(read_package(&package.repack_v1(&with(manifest.clone(), "/layer_kinds", exported(good)))).is_ok());
         let dotted = json!({ "key": "svg", "label": "SVG", "extension": ".svg", "mime": "image/svg+xml" });
         assert_eq!(of("/layer_kinds", exported(dotted)), Refusal::Described);
         let bare = json!({ "key": "svg", "label": "SVG", "extension": "svg", "mime": "svg" });
@@ -3704,7 +3663,10 @@ pub(crate) mod tests {
         let package = read_package(&a_coded_file(&coded("org.example.plugin", &module), &module)).unwrap();
         keep(&dir, &package).unwrap();
         assert_eq!(read_all(&dir).len(), 1);
-        assert_eq!(read_code(&dir, "org.example.plugin", "1.0.0"), Some((vec![Hook::Position], module)));
+        assert_eq!(
+            read_code(&dir, "org.example.plugin", "1.0.0"),
+            Some((vec![Hook::Position], module, Default::default()))
+        );
         std::fs::write(dir.join("org.example.plugin/1.0.0").join(MODULE), b"something else").unwrap();
         assert!(read_all(&dir).is_empty());
         assert_eq!(read_code(&dir, "org.example.plugin", "1.0.0"), None);

@@ -8,6 +8,12 @@
 // the stroke is in 8 bits a channel, its half floats beside it (else it is in half floats itself)
 override EIGHT: bool = true;
 
+// The rule the pass lays by (see rule_laid: 0 over, 1 gradual, 2 towards the transfer, 3 the
+// strongest), set as its pipeline is made, a pipeline for each, as the compute passes take it: read
+// from the part's list, the Adreno 750's compiler laid every stroke here fainter (Vulkan and OpenGL
+// ES alike), a plain one by up to 50 steps of 8 bits and a faint build-up at little over half.
+override RULE: u32 = 0u;
+
 // the stamps, 7 vectors each (as RULE_STAMP_FLOATS floats)
 struct RuleStamps {
     v: array<vec4<f32>, 1008>,
@@ -21,6 +27,8 @@ struct RuleStamps {
 // and alpha, each pair packed)
 @group(0) @binding(3) var rule_before8: texture_2d<f32>;
 @group(0) @binding(4) var rule_before: texture_2d<u32>;
+// the layer as it was before the stroke (see `rule_layer_at`)
+@group(0) @binding(5) var rule_layer: texture_2d<f32>;
 
 fn rule_float(b: u32) -> f32 {
     return rule_stamps.v[b >> 2u][b & 3u];
@@ -28,6 +36,12 @@ fn rule_float(b: u32) -> f32 {
 
 fn rule_word(i: u32) -> u32 {
     return textureLoad(rule_tiles, vec2<i32>(i32(i % RULE_ROW), i32(i / RULE_ROW)), 0).r;
+}
+
+// the stroke's layer at canvas pixel `px` as it was before the stroke, premultiplied
+fn rule_layer_at(px: vec2<i32>) -> vec4<f32> {
+    let size = vec2<i32>(textureDimensions(rule_layer));
+    return textureLoad(rule_layer, clamp(px, vec2<i32>(0), size - 1), 0);
 }
 
 @vertex
@@ -61,7 +75,7 @@ fn fs_stamp_rule(@builtin(position) pos: vec4<f32>) -> RuleOut {
         start = select(shown, built, same);
     }
     // (rounded to half floats here, as they are kept)
-    let paint = halves(rule_laid(start, px, at));
+    let paint = halves(rule_laid(start, px, at, RULE));
     var out: RuleOut;
     out.halves = vec2<u32>(pack2x16float(paint.rg), pack2x16float(paint.ba));
     out.eight = paint;

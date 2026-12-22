@@ -3,6 +3,8 @@
 //! Cancel beside the action, red when it destroys (an extra choice, blue, can sit between them,
 //! the panel widening for it). A tap beside the panel cancels.
 
+use procraft_core::tr;
+
 use std::time::Instant;
 
 use egui::emath::TSTransform;
@@ -43,13 +45,13 @@ const PAGE: Icon = Icon {
 /// 85 or exactly); a tap beside the panel makes none.
 pub fn pdf_quality() -> Asking {
     Asking {
-        title: "PDF quality".into(),
+        title: tr("PDF quality").into(),
         message: String::new(),
-        action: "Best".into(),
+        action: tr("Best").into(),
         icon: Some(&PAGE),
         destructive: false,
-        extra: Some("Better".into()),
-        first: Some("Good".into()),
+        extra: Some(tr("Better").into()),
+        first: Some(tr("Good").into()),
         alone: false,
     }
 }
@@ -119,7 +121,7 @@ impl Alert {
         self.ask(Asking {
             title: title.into(),
             message: message.into(),
-            action: "OK".into(),
+            action: tr("OK").into(),
             icon,
             destructive: false,
             extra: None,
@@ -243,7 +245,12 @@ impl Alert {
                 ink,
             );
             if !asking.message.is_empty() {
-                ui.painter().galley(pos2(panel.center().x, panel.top() + 21.0 + 31.0 + 13.0), wrapped.clone(), ink);
+                crate::look::draw_layout(
+                    ui.painter(),
+                    pos2(panel.center().x, panel.top() + 21.0 + 31.0 + 13.0),
+                    wrapped.clone(),
+                    ink,
+                );
             }
             let top = panel.bottom() - 16.0 - BUTTON_HEIGHT;
             let action_fill = if asking.destructive { DESTROY_FILL } else { pc::ACCENT.into() };

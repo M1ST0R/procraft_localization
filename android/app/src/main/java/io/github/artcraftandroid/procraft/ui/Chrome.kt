@@ -1,16 +1,21 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.foundation.layout.wrapContentHeight
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -63,7 +68,9 @@ import io.github.artcraftandroid.procraft.core.SideSliderTap
 import io.github.artcraftandroid.procraft.core.ToolKind
 import io.github.artcraftandroid.procraft.core.sideSliderDragShare
 import io.github.artcraftandroid.procraft.core.sideSliderShownPercent
-import io.github.artcraftandroid.procraft.core.sideSliderTap
+import io.github.artcraftandroid.procraft.core.sideSliderDrags
+import io.github.artcraftandroid.procraft.core.sideSliderLand
+import io.github.artcraftandroid.procraft.core.sideSliderLift
 import io.github.artcraftandroid.procraft.core.sideThumbShadow
 
 private val SliderLeft = 5.dp
@@ -94,11 +101,51 @@ private fun Modifier.tap(enabled: Boolean = true, onClick: () -> Unit): Modifier
     clickable(remember { MutableInteractionSource() }, indication = null, enabled = enabled, onClick = onClick)
 }
 
-/** The bar across the top of the canvas: artwork actions on the left, painting tools on the right. */
+/**
+ * A press let go soon does [action] once, as it is let go; held, it does it again every twentieth
+ * of a second until let go (the shared core times it: [buttonRepeats], [buttonTapped]).
+ */
+private fun Modifier.repeating(enabled: Boolean, action: () -> Unit): Modifier = composed {
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val act by rememberUpdatedState(action)
+    pointerInput(enabled) {
+        if (!enabled) return@pointerInput
+        awaitEachGesture {
+            awaitFirstDown().consume()
+            val start = System.nanoTime()
+            val held = { (System.nanoTime() - start) / 1e9 }
+            var done = 0u
+            val repeating = scope.launch {
+                while (true) {
+                    val due = io.github.artcraftandroid.procraft.core.buttonRepeats(held())
+                    while (done < due) {
+                        act()
+                        done++
+                    }
+                    delay(REPEAT_LOOK_MS)
+                }
+            }
+            val up = waitForUpOrCancellation()
+            repeating.cancel()
+            if (up != null && io.github.artcraftandroid.procraft.core.buttonTapped(held())) {
+                up.consume()
+                act()
+            }
+        }
+    }
+}
+
+/** How often a held button looks whether its next repeat is due, ms (a frame). */
+private const val REPEAT_LOOK_MS = 16L
+
+/**
+ * The bar across the top of the canvas: artwork actions on the left, painting tools on the right; its
+ * buttons [drop] lower, below a cutout over them (a camera's: see [Cutouts]), its glass up over it.
+ */
 @Composable
-fun TopBar(vm: CanvasViewModel, modifier: Modifier = Modifier) {
+fun TopBar(vm: CanvasViewModel, modifier: Modifier = Modifier, drop: Dp = 0.dp) {
     // (a press on the bar between its buttons is the bar's: never a dot on the canvas, nor a colour picked)
-    BoxWithConstraints(modifier.fillMaxWidth().height(Pc.BarHeight).background(Pc.Bar).keepsItsTouches()) {
+    BoxWithConstraints(modifier.fillMaxWidth().height(Pc.BarHeight + drop).background(Pc.Bar).keepsItsTouches().padding(top = drop)) {
         val fit = Pc.barFit(maxWidth)
         Row(
             Modifier.align(Alignment.CenterStart).padding(start = fit.margin),
@@ -125,14 +172,23 @@ private fun ActionButtons(vm: CanvasViewModel, fit: Pc.BarFit, upright: Boolean)
         // upright, the word reads up the column
         val turned = if (upright) Modifier.requiredSize(Pc.GalleryWidth, Pc.BarButtonHeight).graphicsLayer { rotationZ = -90f } else Modifier.offset(y = (-1).dp)
         Box(turned, contentAlignment = Alignment.CenterStart) {
-            Text("Gallery", color = Pc.BarText, fontSize = 18.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
+            Text(tr("Gallery"), color = Pc.BarText, fontSize = 18.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
         }
     }
-    ActionButton(PcIcons.Actions, "Actions", fit.button, selected = vm.panel == Panel.ACTIONS, upright = upright) { vm.toggle(Panel.ACTIONS) }
-    ActionButton(PcIcons.Adjustments, "Adjustments", fit.button, selected = vm.panel == Panel.ADJUSTMENTS || vm.adjustment != null || vm.opacityLayer != null || vm.recoloring, upright = upright) { vm.adjustmentsPressed() }
-    // lit while the selection tool is open, or while something is selected
-    ActionButton(PcIcons.Selection, "Selection", fit.button, selected = vm.selecting || vm.hasSelection, glyph = 33.dp, upright = upright) { vm.toggleSelecting() }
-    ActionButton(PcIcons.Transform, "Transform", fit.button, selected = vm.transforming, glyph = 44.dp, upright = upright) { vm.toggleTransform() }
+    ActionButton(PcIcons.Actions, tr("Actions"), fit.button, selected = vm.panel == Panel.ACTIONS, upright = upright) { vm.toggle(Panel.ACTIONS) }
+    ActionButton(PcIcons.Adjustments, tr("Adjustments"), fit.button, selected = vm.panel == Panel.ADJUSTMENTS || vm.adjustment != null || vm.opacityLayer != null || vm.recoloring, upright = upright) { vm.adjustmentsPressed() }
+    // lit while the selection tool is open, or while something is selected; held, it selects
+    // again the selection last made
+    ActionButton(
+        PcIcons.Selection,
+        tr("Selection"),
+        fit.button,
+        selected = vm.selecting || vm.hasSelection,
+        glyph = 33.dp,
+        upright = upright,
+        onHold = { vm.reloadSelection() },
+    ) { vm.toggleSelecting() }
+    ActionButton(PcIcons.Transform, tr("Transform"), fit.button, selected = vm.transforming, glyph = 44.dp, upright = upright) { vm.toggleTransform() }
 }
 
 /** The tools, Layers and the colour: the top bar's right half, standing in a column while [upright]. */
@@ -143,7 +199,7 @@ private fun ToolButtons(vm: CanvasViewModel, fit: Pc.BarFit, upright: Boolean) {
     // painting an adjustment on (or cloning), the brush shows it
     ToolButton(
         if (vm.adjustPencil) PcIcons.BrushPaintedOn else PcIcons.Brush,
-        "Paint",
+        tr("Paint"),
         fit.button,
         selected = vm.adjustPencil || (!panelOpen && vm.tool == ToolKind.PAINT),
         onHold = { vm.toolHeld(ToolKind.PAINT) },
@@ -151,13 +207,13 @@ private fun ToolButtons(vm: CanvasViewModel, fit: Pc.BarFit, upright: Boolean) {
     ) {
         vm.toolPressed(ToolKind.PAINT)
     }
-    ToolButton(PcIcons.Smudge, "Smudge", fit.button, selected = !panelOpen && vm.tool == ToolKind.SMUDGE, onHold = { vm.toolHeld(ToolKind.SMUDGE) }, upright = upright) {
+    ToolButton(PcIcons.Smudge, tr("Smudge"), fit.button, selected = !panelOpen && vm.tool == ToolKind.SMUDGE, onHold = { vm.toolHeld(ToolKind.SMUDGE) }, upright = upright) {
         vm.toolPressed(ToolKind.SMUDGE)
     }
-    ToolButton(PcIcons.Erase, "Erase", fit.button, selected = !panelOpen && vm.tool == ToolKind.ERASE, onHold = { vm.toolHeld(ToolKind.ERASE) }, upright = upright) {
+    ToolButton(PcIcons.Erase, tr("Erase"), fit.button, selected = !panelOpen && vm.tool == ToolKind.ERASE, onHold = { vm.toolHeld(ToolKind.ERASE) }, upright = upright) {
         vm.toolPressed(ToolKind.ERASE)
     }
-    ToolButton(PcIcons.Layers, "Layers", fit.button, selected = vm.panel == Panel.LAYERS, upright = upright) { vm.toggle(Panel.LAYERS) }
+    ToolButton(PcIcons.Layers, tr("Layers"), fit.button, selected = vm.panel == Panel.LAYERS, upright = upright) { vm.toggle(Panel.LAYERS) }
     ColorButton(vm, fit.button, upright)
 }
 
@@ -189,7 +245,7 @@ internal fun barCorners(sides: io.github.artcraftandroid.procraft.core.BarSides,
         androidx.compose.animation.core.animateDpAsState(
             if (it) 0.dp else radius,
             androidx.compose.animation.core.tween(BarCornerMillis),
-            label = "bar corner",
+            label = tr("bar corner"),
         ).value
     }
 }
@@ -246,10 +302,20 @@ fun TopBarHalf(vm: CanvasViewModel, left: Boolean, upright: Boolean, barWidth: D
 
 /** An action button: its glyph on a dark disc, which turns blue while its panel is open. */
 @Composable
-private fun ActionButton(icon: ImageVector, label: String, width: Dp, selected: Boolean = false, glyph: Dp = 36.dp, upright: Boolean = false, onClick: () -> Unit = {}) {
+private fun ActionButton(
+    icon: ImageVector,
+    label: String,
+    width: Dp,
+    selected: Boolean = false,
+    glyph: Dp = 36.dp,
+    upright: Boolean = false,
+    onHold: (() -> Unit)? = null,
+    onClick: () -> Unit = {},
+) {
     val lit = animateHighlight(selected)
     val k = Pc.barGlyphScale(width)
-    Box(Modifier.buttonSize(width, upright).tap(onClick = onClick), contentAlignment = Alignment.Center) {
+    val touch = if (onHold != null) Modifier.tapOrHold(onClick, onHold) else Modifier.tap(onClick = onClick)
+    Box(Modifier.buttonSize(width, upright).then(touch), contentAlignment = Alignment.Center) {
         Box(Modifier.size(Pc.ActionDiscSize * k).clip(CircleShape).background(lerp(Pc.ActionDisc, Pc.BarGlyphSelected, lit)))
         // the glyphs are drawn in a 44 frame, shown [glyph] across (most 36)
         Icon(icon, contentDescription = label, tint = lerp(Pc.ActionGlyph, Color.White, lit), modifier = Modifier.requiredSize(glyph * k))
@@ -430,7 +496,7 @@ fun SideBar(
                 Modifier.size(Pc.ModifySize).drawBehind {
                     val w = Pc.ModifyStroke.toPx()
                     drawRoundRect(
-                        if (vm.pickNext) Pc.Accent else Pc.SideGlyph,
+                        if (vm.modifyLit) Pc.Accent else Pc.SideGlyph,
                         topLeft = Offset(w / 2f, w / 2f),
                         size = Size(size.width - w, size.height - w),
                         cornerRadius = CornerRadius(Pc.ModifyCorner.toPx() - w / 2f),
@@ -443,19 +509,32 @@ fun SideBar(
         // beside the slider it belongs to, a little above it, outside the bar
         vm.sliderPanel?.let { which ->
             val top = if (which == CanvasViewModel.SliderPanel.SIZE) SizeTrackTop else opacityTop
-            SliderPanel(vm, which, Modifier.offset(x(SliderLeft + Pc.SliderWidth + SliderPanelGap, SliderPanelSide), top - SliderPanelRise))
+            // let go after a drag, it shrinks and fades away, then goes (#546); shown again
+            // meanwhile, it is all there again
+            val gone = remember { androidx.compose.animation.core.Animatable(0f) }
+            androidx.compose.runtime.LaunchedEffect(vm.sliderPanelFading) {
+                if (vm.sliderPanelFading) {
+                    gone.animateTo(1f, Motion.sliderPanelOut())
+                    vm.sliderPanel = null
+                    vm.sliderPanelFading = false
+                } else {
+                    gone.snapTo(0f)
+                }
+            }
+            SliderPanel(vm, which, Modifier.offset(x(SliderLeft + Pc.SliderWidth + SliderPanelGap, SliderPanelSide), top - SliderPanelRise), gone = { gone.value }, right = right)
         }
-        SideButton(PcIcons.Undo, "Undo", vm.canUndo, Modifier.offset(x(5.dp, 40.dp), 430.5.dp - shorter * 2)) { vm.undo() }
-        SideButton(PcIcons.Redo, "Redo", vm.canRedo, Modifier.offset(x(5.dp, 40.dp), 472.5.dp - shorter * 2)) { vm.redo() }
+        // held, each goes on undoing or redoing until let go
+        SideButton(PcIcons.Undo, tr("Undo"), vm.canUndo, Modifier.offset(x(5.dp, 40.dp), 430.5.dp - shorter * 2), repeats = true) { vm.undoByPerson() }
+        SideButton(PcIcons.Redo, tr("Redo"), vm.canRedo, Modifier.offset(x(5.dp, 40.dp), 472.5.dp - shorter * 2), repeats = true) { vm.redoByPerson() }
     }
 }
 
 @Composable
-private fun SideButton(icon: ImageVector, label: String, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
+private fun SideButton(icon: ImageVector, label: String, enabled: Boolean, modifier: Modifier, repeats: Boolean = false, onClick: () -> Unit) {
     // turning on or off (a stroke kept, the last step undone) fades over 0.15 s either way, linear,
     // as measured: the lit glyph over the unlit one
     val lit = androidx.compose.animation.core.animateFloatAsState(if (enabled) 1f else 0f, Motion.highlightOff(), label = "enabled").value
-    Box(modifier.size(40.dp, 41.dp).tap(enabled, onClick), contentAlignment = Alignment.Center) {
+    Box(modifier.size(40.dp, 41.dp).then(if (repeats) Modifier.repeating(enabled, onClick) else Modifier.tap(enabled, onClick)), contentAlignment = Alignment.Center) {
         // a 50 frame shown 36 across
         if (lit < 1f) Icon(icon, contentDescription = label.takeIf { lit <= 0f }, tint = Pc.SideGlyphDisabled, modifier = Modifier.requiredSize(36.dp))
         if (lit > 0f) Icon(icon, contentDescription = label, tint = Pc.SideGlyph.copy(alpha = Pc.SideGlyph.alpha * lit), modifier = Modifier.requiredSize(36.dp))
@@ -463,15 +542,23 @@ private fun SideButton(icon: ImageVector, label: String, enabled: Boolean, modif
 }
 
 /**
- * What a slider does with its panel: [show] it (dragged or held, it comes up and stays up when the
- * slider is let go, for its + to be tapped), [hide] it, and whether a slider's panel is [up].
+ * What a slider does with its panel: [show] it (dragged or held, it comes up; held, it stays up when
+ * the slider is let go, for its + to be tapped), [hide] it at once, [fade] it away (let go after a
+ * drag), and whether a slider's panel is [up] (one fading away isn't).
  */
-class SliderPanelHooks(val show: () -> Unit, val hide: () -> Unit, val up: () -> Boolean)
+class SliderPanelHooks(val show: () -> Unit, val hide: () -> Unit, val up: () -> Boolean, val fade: () -> Unit = hide)
 
 private fun panel(vm: CanvasViewModel, which: CanvasViewModel.SliderPanel) = SliderPanelHooks(
-    show = { vm.sliderPanel = which },
-    hide = { vm.sliderPanel = null },
-    up = { vm.sliderPanel != null },
+    show = {
+        vm.sliderPanel = which
+        vm.sliderPanelFading = false
+    },
+    hide = {
+        vm.sliderPanel = null
+        vm.sliderPanelFading = false
+    },
+    up = { vm.sliderPanel != null && !vm.sliderPanelFading },
+    fade = { if (vm.sliderPanel != null) vm.sliderPanelFading = true },
 )
 
 private val SliderPanelSide = 190.dp
@@ -489,7 +576,7 @@ private val SliderPanelDot get() = if (Pc.light) Color.Black else Color.White
  * paint now (soft where it is soft), its size on the screen (and at its opacity).
  */
 @Composable
-private fun SliderPanel(vm: CanvasViewModel, which: CanvasViewModel.SliderPanel, modifier: Modifier) {
+private fun SliderPanel(vm: CanvasViewModel, which: CanvasViewModel.SliderPanel, modifier: Modifier, gone: () -> Float = { 0f }, right: Boolean = false) {
     val size = which == CanvasViewModel.SliderPanel.SIZE
     val value = if (size) vm.size else vm.opacity
     val diameter = androidx.compose.runtime.remember(vm.size) { vm.brushScreenDiameter() }
@@ -501,9 +588,18 @@ private fun SliderPanel(vm: CanvasViewModel, which: CanvasViewModel.SliderPanel,
     // its own size, past the bar's edge (the bar's width would otherwise squeeze it)
     Box(
         modifier.wrapContentSize(Alignment.TopStart, unbounded = true).size(SliderPanelSide)
+            // fading away: smaller toward the slider's side, and see-through
+            .graphicsLayer {
+                val g = gone().coerceIn(0f, 1f)
+                val scale = 1f - (1f - Motion.SLIDER_PANEL_GONE_SCALE) * g
+                scaleX = scale
+                scaleY = scale
+                alpha = 1f - g
+                transformOrigin = androidx.compose.ui.graphics.TransformOrigin(if (right) 1f else 0f, 0.5f)
+            }
             // a touch on it keeps it up
             .onGloballyPositioned { vm.sliderPanelOnWindow = it.boundsInWindow() }
-            .then(if (Pc.light) Modifier else rememberFrost(22.dp))
+            .then(if (Pc.light) Modifier else rememberFrost(22.dp, BarGlass(shown = 1f - gone().coerceIn(0f, 1f))))
             .clip(RoundedCornerShape(22.dp)).background(SliderPanelFill)
             // a hairline rim, as measured (about 25 over the glass)
             .border(1.dp, Pc.GlassMenuEdge, RoundedCornerShape(22.dp)),
@@ -511,7 +607,7 @@ private fun SliderPanel(vm: CanvasViewModel, which: CanvasViewModel.SliderPanel,
         Text(
             androidx.compose.ui.text.buildAnnotatedString {
                 pushStyle(androidx.compose.ui.text.SpanStyle(fontWeight = FontWeight.Bold))
-                append(if (size) "Size" else "Opacity")
+                append(if (size) tr("Size") else tr("Opacity"))
                 pop()
                 append(" ${sideSliderShownPercent(size, value)}%")
             },
@@ -528,7 +624,7 @@ private fun SliderPanel(vm: CanvasViewModel, which: CanvasViewModel.SliderPanel,
             Box(Modifier.offset(150.dp, 6.dp).size(32.dp).tap { vm.toggleNotch(size) }, contentAlignment = Alignment.Center) {
                 Icon(
                     if (onNotch) PcIcons.NotchRemove else PcIcons.NotchAdd,
-                    contentDescription = if (onNotch) "Remove" else "Save",
+                    contentDescription = if (onNotch) tr("Remove") else tr("Save"),
                     tint = SliderPanelInk,
                     modifier = Modifier.size(24.dp),
                 )
@@ -550,12 +646,14 @@ private fun SliderPanel(vm: CanvasViewModel, which: CanvasViewModel.SliderPanel,
 }
 
 /**
- * An upright slider moved by dragging anywhere on it: the thumb follows the finger (relative,
- * not jump-to-touch), finer the farther out to the side the finger goes, 1 at the top. Moved or
- * held still, its [panel] comes up, and stays up when the finger lifts; its thumb tapped brings
- * the panel up, or takes it away; a tap elsewhere on the track takes the thumb there (and the
- * panel away). Its [notches] (saved values) show as marks on the track; a value dragged near one
- * is pulled onto it, and a tap on one goes there. On a notch, the thumb shows a blue bar.
+ * An upright slider, 1 at the top, as the core's side slider rules say: a touch landing well off
+ * the thumb takes it there at once (and its [panel] away), the pen's from closer by than a
+ * finger's; one gone a few points along drags it from there, finer the farther out to the side the
+ * finger goes, and so does one that lands on or near the thumb, from where the thumb is. Dragged
+ * or held still, its panel comes up; held, it stays up when the finger lifts, and let go after a
+ * drag, it fades away; its thumb tapped quickly brings the panel up, or takes it away. Its [notches] (saved values) show as marks on the track;
+ * a value dragged near one is pulled onto it, and a touch landing on one goes there. On a notch,
+ * the thumb shows a blue bar.
  */
 @Composable
 fun BrushSlider(value: Float, onChange: (Float) -> Unit, modifier: Modifier = Modifier, panel: SliderPanelHooks? = null, notches: List<Float> = emptyList(), height: Dp = Pc.SliderHeight) {
@@ -572,27 +670,58 @@ fun BrushSlider(value: Float, onChange: (Float) -> Unit, modifier: Modifier = Mo
                 awaitEachGesture {
                     val down = awaitFirstDown()
                     down.consume()
+                    val inset = Pc.ThumbInset.toPx()
+                    val half = Pc.ThumbHeight.toPx() / 2f
+                    // the thumb's reach either side of its middle, in the slider's values
+                    val reach = half / travel
+                    // where a point on the track stands for (the thumb's middle there)
+                    fun valueAt(y: Float) = 1f - (y - inset - half) / travel
+                    // as it was when the touch landed
+                    val from = current
+                    val panelWasUp = hooks?.up?.invoke() == true
+                    // where the finger has taken it, before a notch pulls it in
+                    var raw = current
+                    // landing well off the thumb (points from its middle; the pen's reach is
+                    // shorter, landing where it points), the thumb goes there at once, onto a
+                    // notch it lands on, and a panel up goes
+                    val thumbY = inset + half + travel * (1f - from)
+                    val off = kotlin.math.hypot(down.position.x - size.width / 2f, down.position.y - thumbY).toDp().value
+                    val pen = down.type == PointerType.Stylus || down.type == PointerType.Eraser
+                    val landed = sideSliderLand(valueAt(down.position.y), off, pen, reach, marks)
+                    if (landed != null) {
+                        raw = landed
+                        change(landed)
+                        hooks?.hide()
+                    }
+                    val jumped = landed != null
                     var last = down.position.y
-                    var moved = false
+                    var lastAt = down.position
+                    var liftedAt = down.uptimeMillis
+                    var dragged = false
+                    var held = false
                     var lifted = false
                     // the system took the touch back (the pen coming near takes the screen from a
                     // finger): it wasn't lifted, so the panel stays up for the pen to tap its +
                     var taken = false
-                    // where the finger has taken it, before a notch pulls it in
-                    var raw = current
                     // follows the finger; false once it is lifted. Another pointer's event (the
                     // pen hovering in) isn't this touch's.
                     suspend fun AwaitPointerEventScope.follow(): Boolean {
                         val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: return true
+                        lastAt = c.position
                         if (!c.pressed) {
+                            liftedAt = c.uptimeMillis
                             // a cancelled touch ends already consumed; a lift doesn't
                             taken = c.isConsumed
                             return false
                         }
+                        // gone a few points along, it drags the thumb: the whole way from where
+                        // it landed (a finger's wobble as it taps moves nothing)
+                        if (!dragged && sideSliderDrags((c.position.y - down.position.y).toDp().value)) {
+                            dragged = true
+                            hooks?.show()
+                        }
                         val dy = c.position.y - last
-                        if (dy != 0f) {
-                            if (!moved) hooks?.show()
-                            moved = true
+                        if (dragged && dy != 0f) {
                             last = c.position.y
                             // the farther out to the side the finger is, the finer the thumb follows
                             val across = (c.position.x - size.width / 2f).toDp().value
@@ -603,27 +732,30 @@ fun BrushSlider(value: Float, onChange: (Float) -> Unit, modifier: Modifier = Mo
                         return true
                     }
                     withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
-                        while (!lifted && !moved) lifted = !follow()
+                        while (!lifted && !dragged) lifted = !follow()
                     }
-                    if (!lifted && !moved) hooks?.show()
-                    // a tap on the thumb brings up the panel (or takes it away); elsewhere the
-                    // thumb goes there (or onto a notch's mark there) and the panel goes
-                    if (lifted && !moved && !taken) {
-                        val inset = Pc.ThumbInset.toPx()
-                        val at = 1f - (down.position.y - inset - Pc.ThumbHeight.toPx() / 2f) / travel
-                        val up = hooks?.up?.invoke() == true
-                        when (val tap = sideSliderTap(at, current, Pc.ThumbHeight.toPx() / 2f / travel, marks, up)) {
-                            is SideSliderTap.Panel -> hooks?.show()
-                            is SideSliderTap.ClosePanel -> hooks?.hide()
-                            is SideSliderTap.Jump -> {
-                                change(tap.value)
-                                hooks?.hide()
-                            }
-                        }
+                    // held still: the panel comes up
+                    if (!lifted && !dragged) {
+                        held = true
+                        hooks?.show()
                     }
                     while (!lifted) lifted = !follow()
-                    // let go, the panel stays up for its + (and so does it for a touch the pen took)
-                    if (taken) hooks?.show()
+                    // a touch the pen took wasn't let go: the panel stays up for the pen to tap its +;
+                    // held still, it stays up too
+                    if (taken) {
+                        hooks?.show()
+                    } else if (!held) {
+                        // a quick tap on the thumb brings the panel up or takes it away (a jump
+                        // was done as it landed)
+                        val seconds = (liftedAt - down.uptimeMillis) / 1000.0
+                        when (sideSliderLift(valueAt(lastAt.y), from, reach, jumped, dragged, seconds, panelWasUp)) {
+                            is SideSliderTap.Panel -> hooks?.show()
+                            is SideSliderTap.ClosePanel -> hooks?.hide()
+                            // let go after a drag, its panel fades away (#546)
+                            is SideSliderTap.FadePanel -> hooks?.fade?.invoke()
+                            else -> Unit
+                        }
+                    }
                 }
             }
             .drawBehind {
@@ -696,8 +828,9 @@ private val ThumbShadow: List<ShadowStep> by lazy { sideThumbShadow() }
 
 /**
  * The brush's outline where the pen paints or hovers, in the brush's own shape (the round tip's a
- * circle): a thin dark line with a light edge, or in the colour painted with. Hovering, the brush's
- * stamp fills it in the colour, as strong as the brush paints, if its Hover fill says so.
+ * circle): a thin dark line with a light edge outside it, or in the colour painted with. Hovering, the brush's
+ * stamp fills it in the colour, as strong as the brush paints, if its Hover fill says so; and both
+ * fade in once the pen has hovered a moment (none as it comes back from a stroke).
  */
 @Composable
 fun BrushCursor(vm: CanvasViewModel) {
@@ -710,13 +843,17 @@ fun BrushCursor(vm: CanvasViewModel) {
     val shape = vm.cursorShape
     val turn = vm.cursorTurn
     val fill = vm.cursorFill.takeIf { vm.cursorHovering }
-    // as the brush would paint at its estimated pressure: as strong, and as big
+    // as the brush would paint at its estimated pressure: as strong, and as big; and as far as
+    // the hover has faded in
     val look = vm.cursorFillLook
-    val strength = hoverFillStrength(vm.opacity, look.opacity)
+    val painted = hoverFillStrength(vm.opacity, look.opacity)
+    val strength = hoverFillStrength(vm.opacity, look.opacity, vm.cursorFillShown)
+    val lines = vm.cursorShown.coerceIn(0f, 1f)
+    if (lines <= 0f && (fill == null || strength <= 0f)) return
     val fillR = r * look.size.coerceIn(0f, 1f)
     androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
         // the stamp under the outline, turned as the stamps are
-        if (fill != null && fillR >= 1f) {
+        if (fill != null && fillR >= 1f && strength > 0f) {
             rotate(Math.toDegrees(turn.toDouble()).toFloat(), pivot = at) {
                 drawImage(
                     fill,
@@ -728,27 +865,41 @@ fun BrushCursor(vm: CanvasViewModel) {
             }
         }
         // its loops across the brush's diameter, about where it is, turned as the stamps are
+        // (moved `by` pixels along its light edge's way, outside it)
         val (sin, cos) = kotlin.math.sin(turn) to kotlin.math.cos(turn)
-        val paths = shape.map { ring ->
+        val edges = vm.cursorEdges
+        fun paths(by: Float) = shape.mapIndexed { k, ring ->
+            val edge = edges.getOrNull(k)?.takeIf { it.size == ring.size }
             Path().apply {
                 for (i in 0 until ring.size / 2) {
-                    val (dx, dy) = ring[i * 2] to ring[i * 2 + 1]
-                    val x = at.x + (dx * cos - dy * sin) * r * 2f
-                    val y = at.y + (dx * sin + dy * cos) * r * 2f
+                    val dx = ring[i * 2] * r * 2f + (edge?.get(i * 2) ?: 0f) * by
+                    val dy = ring[i * 2 + 1] * r * 2f + (edge?.get(i * 2 + 1) ?: 0f) * by
+                    val x = at.x + dx * cos - dy * sin
+                    val y = at.y + dx * sin + dy * cos
                     if (i == 0) moveTo(x, y) else lineTo(x, y)
                 }
                 close()
             }
         }
-        fun outline(color: Color, width: Float) {
-            if (paths.isEmpty()) drawCircle(color, r, at, style = Stroke(width))
-            for (p in paths) drawPath(p, color, style = Stroke(width))
+        fun outline(color: Color, width: Float, by: Float = 0f) {
+            val shown = color.copy(alpha = color.alpha * lines)
+            if (shape.isEmpty()) drawCircle(shown, r + by, at, style = Stroke(width))
+            for (p in paths(by)) drawPath(p, shown, style = Stroke(width))
         }
-        // (a fill at the faintest opacities is as good as none: the lines show with it)
-        when (cursorLines(style, vm.cursorOutline, filled = fill != null && strength >= CURSOR_FILL_SEEN)) {
+        // a line with a light edge just outside it, so the two read as one line on any colour:
+        // dark on light paint, light on dark (an edge on both sides showed two lines on dark)
+        fun edged(color: Color, width: Float, edge: Color) {
+            val edgeWidth = CURSOR_EDGE.dp.toPx()
+            outline(edge, edgeWidth, by = (width + edgeWidth) / 2f)
+            outline(color, width)
+        }
+        // (a fill at the faintest opacities is as good as none: the lines show with it; whether
+        // it fills is what the brush paints, not how far it has faded in, so the lines don't
+        // come and go as it does)
+        if (lines > 0f) when (cursorLines(style, vm.cursorOutline, filled = fill != null && painted >= CURSOR_FILL_SEEN)) {
             CursorLines.NONE -> Unit
-            CursorLines.CONTRAST -> { outline(Color.White, 3.dp.toPx()); outline(Color.Black, 1.dp.toPx()) }
-            CursorLines.COLOUR -> { outline(Color(0x99FFFFFF), 3.dp.toPx()); outline(paint, 1.5.dp.toPx()) }
+            CursorLines.CONTRAST -> edged(Color.Black, 1.dp.toPx(), Color.White)
+            CursorLines.COLOUR -> edged(paint, 1.5.dp.toPx(), Color(0x99FFFFFF))
         }
     }
 }
@@ -756,8 +907,16 @@ fun BrushCursor(vm: CanvasViewModel) {
 /** A hover fill drawn at least this strong (the brush's opacity) shows by itself. */
 private const val CURSOR_FILL_SEEN = 0.1f
 
-/** How strongly the hover fill shows: the opacity painted with ([opacity]), times what the brush's estimated hover pressure leaves of it ([atPressure]). */
-internal fun hoverFillStrength(opacity: Float, atPressure: Float): Float = opacity.coerceIn(0f, 1f) * atPressure.coerceIn(0f, 1f)
+/** The brush cursor's light edge, how wide (dp): beside its line, outside it. */
+private const val CURSOR_EDGE = 1f
+
+/**
+ * How strongly the hover fill shows: the opacity painted with ([opacity]), times what the brush's
+ * estimated hover pressure leaves of it ([atPressure]), times how far the hover has faded it in
+ * ([shown]).
+ */
+internal fun hoverFillStrength(opacity: Float, atPressure: Float, shown: Float = 1f): Float =
+    opacity.coerceIn(0f, 1f) * atPressure.coerceIn(0f, 1f) * shown.coerceIn(0f, 1f)
 
 /** How the brush cursor's outline is drawn: not at all, a thin dark line with a light edge, or in the colour. */
 internal enum class CursorLines { NONE, CONTRAST, COLOUR }

@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
@@ -40,6 +41,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
@@ -57,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
 import kotlin.math.abs
+import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -77,8 +80,10 @@ private val Muted = Color(0xFF8E8E93)
 
 /**
  * Crop and Resize: the canvas, fitted inside a margin, with a frame over it in quarters whose
- * corners and sides are dragged to change what is kept (inside it, to move it); the header with
- * Cancel, Settings, Reset and Done.
+ * corners and sides are dragged to change what is kept (inside it, to move it: the canvas's
+ * touches do it, two fingers moving the canvas with the frame on it); outside the frame darkened,
+ * and the frame past the canvas in the background's colour; the header with Cancel, Settings,
+ * Reset and Done.
  */
 @Composable
 fun BoxScope.CropOverlay(vm: CanvasViewModel) {
@@ -92,23 +97,22 @@ fun BoxScope.CropOverlay(vm: CanvasViewModel) {
             vm.canvasToWindow(Offset(c.x + d.x * k - d.y * s, c.y + d.x * s + d.y * k))
         }
     }
-    Canvas(
-        Modifier.fillMaxSize().pointerInput(Unit) {
-            // the core takes the part pressed and follows the drag (snapping, a locked aspect)
-            awaitEachGesture {
-                val down = awaitFirstDown()
-                vm.cropPress(down.position)
-                down.consume()
-                while (true) {
-                    val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                    if (!c.pressed) break
-                    c.consume()
-                    vm.cropDrag(c.position)
+    // (the canvas's touches work the frame: nothing here takes them)
+    Canvas(Modifier.fillMaxSize()) {
+        // the frame past the canvas in the background's colour, and outside the frame darkened
+        fun fill(parts: List<List<Float>>, colour: Int) {
+            for (part in parts) {
+                if (part.size < 6) continue
+                val path = Path().apply {
+                    moveTo(part[0], part[1])
+                    for (i in 1 until part.size / 2) lineTo(part[2 * i], part[2 * i + 1])
+                    close()
                 }
-                vm.cropRelease()
+                drawPath(path, Color(colour))
             }
-        },
-    ) {
+        }
+        fill(vm.cropSurround, vm.cropSurroundColour)
+        fill(vm.cropVeil, vm.cropVeilColour)
         val cs = corners(rect)
         // quarters
         for (i in 1..3) {
@@ -135,14 +139,25 @@ fun BoxScope.CropOverlay(vm: CanvasViewModel) {
             val m = (p + next) / 2f
             drawLine(Mark, m - toNext * arm, m + toNext * arm, w, StrokeCap.Butt)
         }
+        // while dragged with snapping on: the lines it lies on, across the canvas, fading out past it
+        val snaps = vm.cropSnapLines
+        for (i in 0 until snaps.size / 4) {
+            val a = Offset(snaps[4 * i], snaps[4 * i + 1])
+            val b = Offset(snaps[4 * i + 2], snaps[4 * i + 3])
+            drawLine(SnapGuide, a, b, 1.dp.toPx())
+            val past = (b - a).let { it / it.getDistance().coerceAtLeast(1f) } * vm.cropSnapFade
+            for ((end, out) in listOf(a to a - past, b to b + past)) {
+                drawLine(Brush.linearGradient(listOf(SnapGuide, SnapGuide.copy(alpha = 0f)), end, out), end, out, 1.dp.toPx())
+            }
+        }
     }
     SizeReadout(vm)
     ToolHeader(
-        "Crop and Resize",
+        tr("Crop and Resize"),
         listOf(
-            ToolButton("Cancel") { vm.endCrop(false) },
-            ToolButton("Settings", chosen = vm.cropSettingsOpen) { vm.cropSettingsOpen = !vm.cropSettingsOpen },
-            ToolButton("Reset") { vm.resetCrop() },
+            ToolButton(tr("Cancel")) { vm.endCrop(false) },
+            ToolButton(tr("Settings"), chosen = vm.cropSettingsOpen) { vm.cropSettingsOpen = !vm.cropSettingsOpen },
+            ToolButton(tr("Reset")) { vm.resetCrop() },
         ),
         onDone = { vm.endCrop(true) },
         modifier = Modifier.align(Alignment.TopCenter),
@@ -169,8 +184,8 @@ private fun BoxScope.SizeReadout(vm: CanvasViewModel) {
     ) {
         Box(Modifier.size(148.dp, 54.dp).clip(RoundedCornerShape(8.dp)).background(PopoverFill)) {
             // each row's name from its left half, its value to the right; 8 either side of the middle
-            ReadoutRow("Width", shown.width, Modifier.align(Alignment.TopStart).padding(top = 3.dp))
-            ReadoutRow("Height", shown.height, Modifier.align(Alignment.TopStart).padding(top = 35.dp))
+            ReadoutRow(tr("Width"), shown.width, Modifier.align(Alignment.TopStart).padding(top = 3.dp))
+            ReadoutRow(tr("Height"), shown.height, Modifier.align(Alignment.TopStart).padding(top = 35.dp))
         }
     }
 }
@@ -179,7 +194,7 @@ private fun BoxScope.SizeReadout(vm: CanvasViewModel) {
 private fun ReadoutRow(name: String, value: UInt, modifier: Modifier) {
     Row(modifier.padding(horizontal = 10.dp).fillMaxWidth().height(16.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(name, color = SettingsInk, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f).padding(start = 4.dp))
-        Text("${value}px", color = SettingsInk, fontSize = 13.sp, textAlign = TextAlign.End, maxLines = 1, modifier = Modifier.weight(1f).padding(start = 4.dp, end = 4.dp))
+        Text(tr("{0}px", value), color = SettingsInk, fontSize = 13.sp, textAlign = TextAlign.End, maxLines = 1, modifier = Modifier.weight(1f).padding(start = 4.dp, end = 4.dp))
     }
 }
 
@@ -189,25 +204,25 @@ private fun CropSettings(vm: CanvasViewModel, modifier: Modifier) {
     Popover(348.dp, 174.5.dp, modifier, fill = PopoverFill, corner = 24.dp) {
         Column(Modifier.padding(10.dp)) {
             Box(Modifier.height(40.dp), contentAlignment = Alignment.CenterStart) {
-                Text("Settings", color = SettingsInk, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 14.dp))
+                Text(tr("Settings"), color = SettingsInk, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 14.dp))
             }
             val (w, h) = vm.cropSize
             Row(Modifier.padding(top = 10.dp).fillMaxWidth().height(44.dp).padding(horizontal = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                 NumberField(w.toString(), "px", Modifier.width(137.dp)) { it.toIntOrNull()?.let { v -> vm.changeCropSize(v, null) } }
                 Box(Modifier.padding(horizontal = 8.dp).size(34.dp, 40.dp).clickable { vm.changeCropAspectLocked(!vm.cropAspectLocked) }, contentAlignment = Alignment.Center) {
-                    Icon(PcIcons.Link, contentDescription = "Aspect lock", tint = if (vm.cropAspectLocked) Pc.Accent else SettingsInk, modifier = Modifier.size(20.dp))
+                    Icon(PcIcons.Link, contentDescription = tr("Aspect lock"), tint = if (vm.cropAspectLocked) Pc.Accent else SettingsInk, modifier = Modifier.size(20.dp))
                 }
                 NumberField(h.toString(), "px", Modifier.width(137.dp)) { it.toIntOrNull()?.let { v -> vm.changeCropSize(null, v) } }
             }
             Column(Modifier.padding(top = 10.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(GroupFill)) {
                 Row(Modifier.fillMaxWidth().height(44.dp).padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("DPI", color = SettingsInk, fontSize = 17.sp, modifier = Modifier.weight(1f))
-                    NumberField("%.1f".format(vm.cropDpi), null, Modifier.width(80.dp).height(36.dp)) { it.toFloatOrNull()?.let(vm::changeCropDpi) }
+                    Text(tr("DPI"), color = SettingsInk, fontSize = 17.sp, modifier = Modifier.weight(1f))
+                    NumberField(cropDpiText(vm.cropDpi), null, Modifier.width(80.dp).height(36.dp)) { it.toFloatOrNull()?.let(vm::changeCropDpi) }
                 }
                 Box(Modifier.fillMaxWidth().height(1.dp).background(RowLine))
-                SwitchRow("Resample canvas", vm.cropResample, vm::changeCropResample)
+                SwitchRow(tr("Resample canvas"), vm.cropResample, vm::changeCropResample)
                 Box(Modifier.fillMaxWidth().height(1.dp).background(RowLine))
-                SwitchRow("Snapping", vm.cropSnapping, vm::changeCropSnapping)
+                SwitchRow(tr("Snapping"), vm.cropSnapping, vm::changeCropSnapping)
             }
             Box(Modifier.padding(top = 10.dp).fillMaxWidth().height(64.dp).clip(RoundedCornerShape(14.dp)).background(GroupFill)) {
                 RotationSlider(vm.cropAngle) { vm.changeCropAngle(it) }
@@ -224,6 +239,19 @@ private fun SwitchRow(label: String, on: Boolean, onChange: (Boolean) -> Unit) {
     }
 }
 
+/**
+ * The DPI as its field shows it: with a point in every language, as the field reads it back (in
+ * Russian, Spanish or German "72,0", a digit typed after it made 7205).
+ */
+internal fun cropDpiText(dpi: Float): String = String.format(Locale.ROOT, "%.1f", dpi)
+
+/**
+ * What a number field keeps of [typed]: digits and the decimal point, a comma (the decimal key of
+ * many languages' keyboards) taken as the point; seven characters at most.
+ */
+internal fun numberTyped(typed: String): String =
+    typed.map { if (it == ',') '.' else it }.filter { it.isDigit() || it == '.' }.joinToString("").take(7)
+
 /** A number typed into a capsule, its unit after it; done as it is typed. */
 @Composable
 private fun NumberField(value: String, unit: String?, modifier: Modifier, onChange: (String) -> Unit) {
@@ -236,7 +264,7 @@ private fun NumberField(value: String, unit: String?, modifier: Modifier, onChan
         BasicTextField(
             text,
             { t ->
-                text = t.filter { it.isDigit() || it == '.' }.take(7)
+                text = numberTyped(t)
                 onChange(text)
             },
             singleLine = true,
@@ -256,8 +284,8 @@ private fun RotationSlider(radians: Float, onChange: (Float) -> Unit) {
     val degrees = Math.toDegrees(radians.toDouble()).toFloat()
     Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
         Row {
-            Text("Rotation", color = SettingsInk, fontSize = 17.sp, modifier = Modifier.weight(1f))
-            Text("%.1f°".format(degrees), color = SettingsInk, fontSize = 17.sp)
+            Text(tr("Rotation"), color = SettingsInk, fontSize = 17.sp, modifier = Modifier.weight(1f))
+            Text(tr("{0}°", "%.1f".format(degrees)), color = SettingsInk, fontSize = 17.sp)
         }
         Box(
             Modifier.fillMaxWidth().height(22.dp).pointerInput(Unit) {

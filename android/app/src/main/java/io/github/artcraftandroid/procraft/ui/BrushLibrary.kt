@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -12,7 +13,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,7 +35,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.runtime.saveable.rememberSaveable
+import kotlinx.coroutines.flow.first
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -55,6 +59,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Rect
@@ -101,6 +107,7 @@ import io.github.artcraftandroid.procraft.canvas.RECENT_SET
 import io.github.artcraftandroid.procraft.core.BrushHoldMove
 import io.github.artcraftandroid.procraft.core.BrushInfo
 import io.github.artcraftandroid.procraft.core.brushHoldMove
+import io.github.artcraftandroid.procraft.core.brushHoldSlop
 import io.github.artcraftandroid.procraft.core.brushMenuWait
 import io.github.artcraftandroid.procraft.core.brushRowSlides
 import io.github.artcraftandroid.procraft.core.ToolKind
@@ -192,7 +199,7 @@ private fun LibrarySearch(query: String, onQuery: (String) -> Unit, onFocus: (Bo
             drawLine(SearchHint, c + Offset(d, d), c + Offset(d + 5.dp.toPx(), d + 5.dp.toPx()), 2.4.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
         }
         Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-            if (query.isEmpty()) Text("Search", color = SearchHint, fontSize = 17.sp, maxLines = 1)
+            if (query.isEmpty()) Text(tr("Search"), color = SearchHint, fontSize = 17.sp, maxLines = 1)
             androidx.compose.foundation.text.BasicTextField(
                 query,
                 onValueChange = onQuery,
@@ -228,7 +235,7 @@ private fun SearchResults(vm: CanvasViewModel, query: String, onPick: (BrushInfo
     val tints = remember(vm.colorRgb(), vm.pluginLooks) { vm.previewTints() }
     if (found.isEmpty()) {
         Box(Modifier.fillMaxSize().padding(top = 24.dp), contentAlignment = Alignment.TopCenter) {
-            Text("No results", color = Pc.PanelTitle, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Text(tr("No results"), color = Pc.PanelTitle, fontSize = 15.sp, fontWeight = FontWeight.Medium)
         }
         return
     }
@@ -238,6 +245,8 @@ private fun SearchResults(vm: CanvasViewModel, query: String, onPick: (BrushInfo
         contentPadding = PaddingValues(start = 12.dp, top = 11.dp, end = 12.dp, bottom = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
+        flingBehavior = rememberScrollFling(),
+        overscrollEffect = rememberScrollEdges(),
     ) {
         items(found, key = { "${it.set}-${it.index}" }) { b ->
             val key = "${b.set}-${b.index}"
@@ -268,8 +277,10 @@ private fun SearchResults(vm: CanvasViewModel, query: String, onPick: (BrushInfo
  */
 @Composable
 fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, floating: FloatingFrame? = null) {
-    // closed, hanging from its button or floating: the core lets go of what its strokes are drawn on
-    androidx.compose.runtime.DisposableEffect(vm) { onDispose { vm.libraryClosed() } }
+    // where its lists stand, kept as it closes for it to open again so on the same set; closed, hanging from its button
+    // or floating, the core lets go of what its strokes are drawn on
+    val spot = remember { LibrarySpot() }
+    androidx.compose.runtime.DisposableEffect(vm) { onDispose { vm.libraryClosed(spot.now(vm.shownSet)) } }
     val sets = vm.brushSets
     val tints = remember(vm.colorRgb(), vm.pluginLooks) { vm.previewTints() }
     // the Recent set, or one of the library's
@@ -286,6 +297,8 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
     } else {
         shown?.brushes.orEmpty().map { it to false }
     }
+    // the brushes of the set shown that came with the app and are changed: their rows offer Reset
+    val resettable = remember(vm.previewRound, vm.shownSet) { if (recent) emptySet() else vm.resettableBrushes(vm.shownSet) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -303,8 +316,20 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
     var query by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
-    // a brush held: its menu (by place, "set-index")
+    // a changed brush that came with the app, asked about before it is reset
+    var resetting by remember { mutableStateOf<io.github.artcraftandroid.procraft.core.BrushInfo?>(null) }
+    // a brush held: its menu (by place, "set-index"); and one held nearly long enough, whose menu is
+    // composed ahead of its time, unseen until then
     var brushMenu by remember { mutableStateOf<String?>(null) }
+    var brushMenuAhead by remember { mutableStateOf<String?>(null) }
+    // when the menu opening now was asked for (uptime ms: a brush's, the touch's time it took hold;
+    // a set's, its tap), for it to open from then; and what the menus hang from (the brushes' rows,
+    // the sets' and the Recent set's, while each is in its list)
+    val menuAsked = remember { longArrayOf(0L) }
+    val frameLag = rememberFrameLag()
+    val brushAnchors = remember { mutableStateMapOf<String, MenuAnchor>() }
+    val setAnchors = remember { mutableStateMapOf<Int, MenuAnchor>() }
+    var recentAnchor by remember { mutableStateOf<MenuAnchor?>(null) }
     // two fingers pinching on the lists: how far (their spread, a part of what it was); the lists
     // follow, as far as the pinch can take them, and spring back when it isn't taken
     var pinched by remember { mutableStateOf<Float?>(null) }
@@ -312,7 +337,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
     val pinchShown = androidx.compose.animation.core.animateFloatAsState(
         pinched?.coerceIn(PINCH_SHOWN_LEAST, PINCH_SHOWN_MOST) ?: 1f,
         if (pinched != null) androidx.compose.animation.core.snap() else androidx.compose.animation.core.spring(),
-        label = "library pinch",
+        label = tr("library pinch"),
     )
     androidx.compose.runtime.DisposableEffect(Unit) {
         onDispose {
@@ -428,33 +453,33 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                 if (vm.pickedBrushes.isNotEmpty()) Row(Modifier.padding(top = 16.dp)) {
                     if (vm.canCombinePicked) {
                         Box(Modifier.size(80.dp, 32.dp).clickable { vm.combinePicked() }, contentAlignment = Alignment.Center) {
-                            Text("Combine", color = SwipeInk, fontSize = 15.sp, maxLines = 1)
+                            Text(tr("Combine"), color = SwipeInk, fontSize = 15.sp, maxLines = 1)
                         }
                         Spacer(Modifier.width(4.dp))
                     }
                     Box(
-                        Modifier.size(63.dp, 32.dp).clickable { deleting = "Delete these brushes?" to { vm.deletePickedBrushes() } },
+                        Modifier.size(63.dp, 32.dp).clickable { deleting = tr("Delete these brushes?") to { vm.deletePickedBrushes() } },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text("Delete", color = SwipeInk, fontSize = 15.sp, maxLines = 1)
+                        Text(tr("Delete"), color = SwipeInk, fontSize = 15.sp, maxLines = 1)
                     }
                 } else Box(Modifier.padding(top = 12.dp).size(41.dp, 40.dp).clickable { adding = true }, contentAlignment = Alignment.Center) {
-                    Icon(PcIcons.PlusMedium, contentDescription = "Add", tint = Pc.PanelGlyph, modifier = Modifier.requiredSize(41.dp))
+                    Icon(PcIcons.PlusMedium, contentDescription = tr("Add"), tint = Pc.PanelGlyph, modifier = Modifier.requiredSize(41.dp))
                     // hangs below the plus, their right edges in line
                     LibraryMenu(adding, androidx.compose.ui.graphics.TransformOrigin(1f, 0f), MenuPlace { a, size -> IntOffset(a.right - size.width, a.bottom) }, onDismiss = { adding = false }, overPanel = true) {
                         // the Recent set holds no brushes of its own to add one to
                         if (!recent) {
-                            MenuItem(PcIcons.MenuNewBrush, "Create new brush") {
+                            MenuItem(PcIcons.MenuNewBrush, tr("Create new brush")) {
                                 adding = false
                                 vm.newBrush()
                             }
                         }
-                        MenuItem(PcIcons.MenuNewSet, "Create new set") {
+                        MenuItem(PcIcons.MenuNewSet, tr("Create new set")) {
                             adding = false
                             vm.newBrushSet()
                         }
                         MenuDivider(11.dp)
-                        MenuItem(PcIcons.MenuFolder, "Import from Files") {
+                        MenuItem(PcIcons.MenuFolder, tr("Import from Files")) {
                             adding = false
                             vm.pickBrushFile?.invoke()
                         }
@@ -535,8 +560,25 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
             }
         } else {
         Row(Modifier.fillMaxSize()) {
+            // the lists as they stood when it last closed on this set, else the shown set and the brush in use scrolled
+            // into sight, as little as it takes (asked as the lists first show: it may open on the libraries' cards)
+            if (!spot.asked) {
+                spot.asked = true
+                spot.start = vm.libraryStart()
+            }
+            val setsState = rememberSaveable(saver = LazyListState.Saver) {
+                val from = spot.start.takeIf { !spot.setsTaken }
+                spot.setsTaken = true
+                LazyListState(from?.setsFirst?.toInt() ?: 0, from?.setsOffset?.roundToInt() ?: 0)
+            }
+            androidx.compose.runtime.SideEffect { spot.sets = setsState }
+            LaunchedEffect(setsState) {
+                if (spot.start == null && !spot.setsRevealed) {
+                    spot.setsRevealed = true
+                    revealRow(setsState, vm.shownSet + 1)
+                }
+            }
             // a brush found (from the search, or the Recent set) shows its set (the Recent row first)
-            val setsState = rememberLazyListState()
             val found = vm.foundBrush
             LaunchedEffect(found) {
                 if (found == null) return@LaunchedEffect
@@ -550,30 +592,33 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                 state = setsState,
                 contentPadding = PaddingValues(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
+                flingBehavior = rememberScrollFling(),
+                overscrollEffect = rememberScrollEdges(),
             ) {
                 // the brushes last painted with, and those pinned there, above the sets
                 item {
-                    Box {
+                    val anchor = remember { MenuAnchor() }
+                    androidx.compose.runtime.DisposableEffect(anchor) {
+                        recentAnchor = anchor
+                        onDispose { if (recentAnchor === anchor) recentAnchor = null }
+                    }
+                    Box(Modifier.menuAnchor(anchor)) {
                         Row(
                             Modifier.fillMaxWidth().height(50.dp).clip(RoundedCornerShape(12.dp))
                                 .background(if (recent) Pc.RowSelected else Pc.SetCell)
-                                .clickable { if (recent) recentMenu = true else vm.showSet(RECENT_SET) },
+                                .clickable {
+                                    if (recent) {
+                                        menuAsked[0] = android.os.SystemClock.uptimeMillis()
+                                        recentMenu = true
+                                    } else {
+                                        vm.showSet(RECENT_SET)
+                                    }
+                                },
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             val ink = if (recent) Color.White else Pc.PanelTitle
                             Icon(PcIcons.RecentSet, contentDescription = null, tint = ink, modifier = Modifier.padding(start = 4.dp).requiredSize(40.dp))
-                            Text("Recent", color = ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.padding(start = 1.dp, end = 8.dp))
-                        }
-                        // as a set's menu, of one item and 65 tall, as measured
-                        val left = with(density) { 6.dp.roundToPx() }
-                        val below = with(density) { MenuTop.roundToPx() }
-                        LibraryMenu(recentMenu, androidx.compose.ui.graphics.TransformOrigin(1f, 0.5f), MenuPlace(below) { a, size -> IntOffset(a.left - size.width - left, a.center.y - size.height / 2) }, onDismiss = { recentMenu = false }) {
-                            Box(Modifier.padding(vertical = 5.5.dp)) {
-                                MenuItem(PcIcons.MenuClear, "Clear") {
-                                    recentMenu = false
-                                    vm.clearRecentBrushes()
-                                }
-                            }
+                            Text(tr("Recent"), color = ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.padding(start = 1.dp, end = 8.dp))
                         }
                     }
                 }
@@ -581,7 +626,12 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                     val selected = i == vm.shownSet
                     // gone from the list, it is nowhere: where it last was may be under another row
                     androidx.compose.runtime.DisposableEffect(i) { onDispose { setBounds.remove(i) } }
-                    Box {
+                    val anchor = remember { MenuAnchor() }
+                    androidx.compose.runtime.DisposableEffect(i, anchor) {
+                        setAnchors[i] = anchor
+                        onDispose { if (setAnchors[i] === anchor) setAnchors.remove(i) }
+                    }
+                    Box(Modifier.menuAnchor(anchor)) {
                         Row(
                             Modifier.fillMaxWidth().height(50.dp).onGloballyPositioned {
                                 setBounds[i] = it.boundsInWindow()
@@ -608,7 +658,14 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                 }
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(if (overSet == i) Pc.Accent else if (selected) Pc.RowSelected else Pc.SetCell)
-                                .clickable { if (selected) setMenu = i else vm.showSet(i) },
+                                .clickable {
+                                    if (selected) {
+                                        menuAsked[0] = android.os.SystemClock.uptimeMillis()
+                                        setMenu = i
+                                    } else {
+                                        vm.showSet(i)
+                                    }
+                                },
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             val ink = if (selected) Color.White else Pc.PanelTitle
@@ -630,8 +687,6 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                 )
                             }
                         }
-                        // centred on the set, a little left of it
-                        val left = with(density) { 6.dp.roundToPx() }
                         val below = with(density) { MenuTop.roundToPx() }
                         // the icons to choose from, right of the menu over the library: under the Customize icon
                         // row, or over it when there is no room below; scrolled to the set's own icon
@@ -657,6 +712,8 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                     columns = GridCells.Fixed(PICKER_COLUMNS),
                                     state = androidx.compose.foundation.lazy.grid.rememberLazyGridState(initialFirstVisibleItemIndex = first),
                                     modifier = look.size(250.dp, 325.dp).clip(shape).background(MenuFill).border(1.dp, MenuEdge, shape).padding(3.dp),
+                                    flingBehavior = rememberScrollFling(),
+                                    overscrollEffect = rememberScrollEdges(),
                                 ) {
                                     items(PcIcons.PICKED_SET_ICONS) { k ->
                                         val chosen = k == set.icon.toInt()
@@ -674,50 +731,63 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                 }
                             }
                         }
-                        // left of the set, 6 clear of it, centred on it
-                        LibraryMenu(setMenu == i, androidx.compose.ui.graphics.TransformOrigin(1f, 0.5f), MenuPlace(below) { a, size -> IntOffset(a.left - size.width - left, a.center.y - size.height / 2) }, onDismiss = { setMenu = null }) {
-                            MenuItem(PcIcons.MenuRename, "Rename") {
-                                setMenu = null
-                                vm.renamingSet = i
-                            }
-                            MenuItem(PcIcons.MenuDuplicate, "Duplicate") {
-                                setMenu = null
-                                vm.duplicateBrushSet(i)
-                            }
-                            Box(Modifier.onGloballyPositioned { c -> c.positionOnScreen().y.let { customizeRow = it to it + c.size.height } }) {
-                                MenuItem(PcIcons.SetIcons.getOrElse(set.icon.toInt()) { PcIcons.BrushSet }, "Customize icon", trailing = PcIcons.MenuChevron) {
-                                    iconPicker = !iconPicker
-                                }
-                            }
-                            MenuDivider()
-                            MenuItem(PcIcons.MenuShare, "Share") {
-                                setMenu = null
-                                share(null)
-                            }
-                            // the only set too: the library is then left with none
-                            MenuDivider()
-                            MenuItem(PcIcons.MenuTrash, "Delete", Pc.MenuDanger) {
-                                setMenu = null
-                                deleting = "Delete this set and its brushes?" to { vm.deleteBrushSet(i) }
-                            }
-                        }
                     }
                 }
             }
             // another set's brushes replace these at once (rows fade only as brushes come and go)
             androidx.compose.runtime.key(vm.shownSet) {
+                // from its top, but the set it opens on: as it stood, or with the brush in use brought into sight (another
+                // set opened meanwhile starts at its top, as there)
+                val opening = !spot.brushesTaken
+                val listState = rememberSaveable(saver = LazyListState.Saver) {
+                    val from = spot.start?.takeIf { opening && it.shownSet == vm.shownSet }
+                    spot.brushesTaken = true
+                    LazyListState(from?.brushesFirst?.toInt() ?: 0, from?.brushesOffset?.roundToInt() ?: 0)
+                }
+                androidx.compose.runtime.SideEffect { spot.brushes = listState }
                 // a brush found from the Recent set is scrolled to in its own
-                val listState = rememberLazyListState()
                 LaunchedEffect(vm.foundBrush) {
-                    val found = vm.foundBrush ?: return@LaunchedEffect
+                    val found = vm.foundBrush
+                    if (found == null) {
+                        if (opening && spot.start?.shownSet != vm.shownSet) revealRow(listState, listed.indexOfFirst { (b, _) -> vm.highlighted(b) })
+                        return@LaunchedEffect
+                    }
                     vm.foundBrush = null
                     listed.indexOfFirst { (b, _) -> "${b.set}-${b.index}" == found }.takeIf { it >= 0 }?.let { listState.scrollToItem(it) }
+                }
+                // a dragged brush reaching past the top or bottom of the list scrolls it that way,
+                // slowly at first and faster the longer it is held there (the core's rule); where
+                // it lands is read afresh from the rows as they move under it
+                LaunchedEffect(dragged != null) {
+                    if (dragged == null) return@LaunchedEffect
+                    var way = 0
+                    var since = 0L
+                    var gone = 0.0
+                    while (dragged != null) {
+                        val now = androidx.compose.runtime.withFrameNanos { it }
+                        val box = brushListBounds
+                        val top = dragAt.y - grab.y
+                        val tall = dragSize.height.takeIf { it > 0f } ?: with(density) { BrushHeight.toPx() }
+                        val towards = io.github.artcraftandroid.procraft.core.dragEdgeWay(top, top + tall, box.top, box.bottom)
+                        if (towards != way) {
+                            way = towards
+                            since = now
+                            gone = 0.0
+                        }
+                        if (way == 0) continue
+                        val scrolled = io.github.artcraftandroid.procraft.core.dragEdgeScrolled((now - since) / 1e9)
+                        val points = (scrolled - gone).toFloat()
+                        gone = scrolled
+                        listState.scrollBy(way * points * density.density)
+                    }
                 }
                 LazyColumn(
                     Modifier.weight(1f).fillMaxHeight().background(Pc.BrushColumn).onGloballyPositioned { brushListBounds = it.boundsInWindow() },
                     state = listState,
                     contentPadding = PaddingValues(start = 12.dp, top = 9.75.dp, end = 12.dp, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(BrushGap),
+                    flingBehavior = rememberScrollFling(),
+                    overscrollEffect = rememberScrollEdges(),
                 ) {
                     items(listed, key = { (b, _) -> "${b.set}-${b.index}" }) { (b, pinned) ->
                         val key = "${b.set}-${b.index}"
@@ -731,7 +801,13 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                         androidx.compose.runtime.DisposableEffect(key) { onDispose { brushBounds.remove(key) } }
                         // the brush in this place now, for a hold that began before it moved here
                         val brushNow by androidx.compose.runtime.rememberUpdatedState(b)
-                        Box(Modifier.animateItem(Motion.rowFade(), Motion.rowMove(), Motion.rowFade())) {
+                        // what its menu hangs from
+                        val anchor = remember { MenuAnchor() }
+                        androidx.compose.runtime.DisposableEffect(key, anchor) {
+                            brushAnchors[key] = anchor
+                            onDispose { if (brushAnchors[key] === anchor) brushAnchors.remove(key) }
+                        }
+                        Box(Modifier.animateItem(Motion.rowFade(), Motion.rowMove(), Motion.rowFade()).menuAnchor(anchor)) {
                             SwipeBrush(
                                 open = vm.swipedBrush == key,
                                 onOpen = { vm.swipedBrush = if (it) key else null },
@@ -741,19 +817,21 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                 onPick = if (recent || selected) null else ({ vm.togglePickedBrush(b) }),
                                 actions = if (recent) {
                                     listOf(
-                                        SwipeAction(PcIcons.SwipeFind, "Find") { vm.findBrush(b) },
+                                        SwipeAction(PcIcons.SwipeFind, tr("Find")) { vm.findBrush(b) },
                                         if (pinned) {
-                                            SwipeAction(PcIcons.SwipeUnpin, "Unpin") { vm.pinRecentBrush(b, false) }
+                                            SwipeAction(PcIcons.SwipeUnpin, tr("Unpin")) { vm.pinRecentBrush(b, false) }
                                         } else {
-                                            SwipeAction(PcIcons.SwipePin, "Pin") { vm.pinRecentBrush(b, true) }
+                                            SwipeAction(PcIcons.SwipePin, tr("Pin")) { vm.pinRecentBrush(b, true) }
                                         },
-                                        SwipeAction(PcIcons.SwipeClear, "Clear") { vm.clearRecentBrush(b) },
+                                        SwipeAction(PcIcons.SwipeClear, tr("Clear")) { vm.clearRecentBrush(b) },
                                     )
                                 } else {
-                                    listOf(
-                                        SwipeAction(PcIcons.SwipeShare, "Share") { share(b) },
-                                        SwipeAction(PcIcons.SwipeDuplicate, "Duplicate") { vm.duplicateBrush(b) },
-                                        SwipeAction(PcIcons.SwipeTrash, "Delete", SwipeDelete, Color.White) { deleting = "Delete this brush?" to { vm.deleteBrush(b) } },
+                                    listOfNotNull(
+                                        SwipeAction(PcIcons.SwipeShare, tr("Share")) { share(b) },
+                                        SwipeAction(PcIcons.SwipeDuplicate, tr("Duplicate")) { vm.duplicateBrush(b) },
+                                        // changed from how it came with the app: back to that
+                                        if (b.index in resettable) SwipeAction(PcIcons.SwipeReset, "Reset") { resetting = b } else null,
+                                        SwipeAction(PcIcons.SwipeTrash, tr("Delete"), SwipeDelete, Color.White) { deleting = tr("Delete this brush?") to { vm.deleteBrush(b) } },
                                     )
                                 },
                             ) {
@@ -763,26 +841,36 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                         .pointerInput(key, recent) {
                                             // held still the core's menu time (as measured), its menu shows with the
                                             // finger still down, and stays when it lifts (let go before, it was a
-                                            // tap); moved on within the core's drag window after that, the menu goes
-                                            // and the brush follows the finger (the Recent set's brushes stay where
-                                            // they are); moved on later, the list has the press and scrolls, the menu
-                                            // staying. One hold for both: a tap's own hold would keep the rest of the
-                                            // press from the drag
+                                            // tap); moved on after that, however long it was held, the menu goes and
+                                            // the brush follows the finger (a brush of the Recent set stays where it
+                                            // is: the list has the press and scrolls, the menu staying). One hold for
+                                            // both: a tap's own hold would keep the rest of the press from the drag
                                             awaitEachGesture {
                                                 val down = awaitFirstDown(requireUnconsumed = false)
                                                 // the menu shows the hold after the finger landed (the
                                                 // touch's own time), not after the press reached here
                                                 val wait = brushMenuWaitMillis(android.os.SystemClock.uptimeMillis() - down.uptimeMillis)
                                                 val menuAt = android.os.SystemClock.uptimeMillis() + wait
-                                                val long = awaitBrushHold(down, wait) ?: return@awaitEachGesture
+                                                // its menu composed a moment ahead, unseen till then: opening from
+                                                // when it takes hold by the touch's clock, less the time a frame takes
+                                                // to reach the screen, its first frame is seen as it takes hold
+                                                val long = try {
+                                                    awaitBrushHold(down, wait, MENU_AHEAD_MS) {
+                                                        menuAsked[0] = menuAt - frameLag
+                                                        brushMenuAhead = key
+                                                    }
+                                                } finally {
+                                                    if (brushMenuAhead == key) brushMenuAhead = null
+                                                } ?: return@awaitEachGesture
                                                 vm.swipedBrush = null
                                                 focus.clearFocus()
                                                 brushMenu = key
                                                 // the rest of the press is the hold's until it is decided: let go it is
                                                 // no tap (taken before the tap under it sees it); dragged, the lists' box
-                                                // follows it from there (this row may go, as another set opens); too
-                                                // late to drag, the list scrolls with it (not taken while it waits, or
-                                                // the list would give it up)
+                                                // follows it from there (this row may go, as another set opens); a
+                                                // Recent brush's move is the list's, which scrolls with it (not taken
+                                                // while it waits, or the list would give it up)
+                                                val slop = brushHoldSlop().dp.toPx()
                                                 while (true) {
                                                     val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull { it.id == long.id }
                                                     if (change == null || change.isConsumed) break
@@ -790,10 +878,13 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                                         change.consume()
                                                         break
                                                     }
-                                                    val moved = (change.position - long.position).getDistance()
-                                                    val since = (change.uptimeMillis - menuAt) / 1000.0
-                                                    val what = brushHoldMove(moved, viewConfiguration.touchSlop, since, !recent)
+                                                    val moved = (change.position - down.position).getDistance()
+                                                    val what = brushHoldMove(moved, slop, !recent)
                                                     if (what == BrushHoldMove.LEAVES) break
+                                                    // a brush that may lift keeps the finger's first few points
+                                                    // from the list (whose own slop is shorter), so it doesn't
+                                                    // start scrolling under the brush about to lift
+                                                    if (what == BrushHoldMove.STAYS && !recent) change.consume()
                                                     if (what == BrushHoldMove.DRAGS) {
                                                         change.consume()
                                                         brushMenu = null
@@ -857,41 +948,10 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                     // a pinned brush's mark, at the cell's top right
                                     if (pinned) {
                                         Icon(
-                                            PcIcons.PinMark, contentDescription = "Pinned", tint = if (selected) Color.White else Pc.PanelTitle,
+                                            PcIcons.PinMark, contentDescription = tr("Pinned"), tint = if (selected) Color.White else Pc.PanelTitle,
                                             modifier = Modifier.align(Alignment.TopEnd).padding(top = 12.5.dp, end = 11.dp).requiredSize(16.dp),
                                         )
                                     }
-                                }
-                            }
-                            // held, its menu under it, their left edges in line: in a set Rename, Duplicate,
-                            // Share and Delete; in the Recent set Find, Pin or Unpin, Share and Clear
-                            LibraryMenu(
-                                brushMenu == key, androidx.compose.ui.graphics.TransformOrigin(0f, 0f),
-                                MenuPlace(with(density) { MenuTop.roundToPx() }) { a, _ -> IntOffset(a.left, a.bottom) },
-                                onDismiss = { brushMenu = null }, overPanel = true,
-                            ) {
-                                fun pick(action: () -> Unit) {
-                                    brushMenu = null
-                                    action()
-                                }
-                                if (recent) {
-                                    MenuItem(PcIcons.SwipeFind, "Find", iconSize = 26.dp) { pick { vm.findBrush(b) } }
-                                    if (pinned) {
-                                        MenuItem(PcIcons.SwipeUnpin, "Unpin", iconSize = 26.dp) { pick { vm.pinRecentBrush(b, false) } }
-                                    } else {
-                                        MenuItem(PcIcons.SwipePin, "Pin", iconSize = 26.dp) { pick { vm.pinRecentBrush(b, true) } }
-                                    }
-                                } else {
-                                    MenuItem(PcIcons.MenuRename, "Rename") { pick { vm.renamingBrush = key } }
-                                    MenuItem(PcIcons.MenuDuplicate, "Duplicate") { pick { vm.duplicateBrush(b) } }
-                                }
-                                MenuDivider()
-                                MenuItem(PcIcons.MenuShare, "Share") { pick { share(b) } }
-                                MenuDivider()
-                                if (recent) {
-                                    MenuItem(PcIcons.MenuClear, "Clear") { pick { vm.clearRecentBrush(b) } }
-                                } else {
-                                    MenuItem(PcIcons.MenuTrash, "Delete", Pc.MenuDanger) { pick { deleting = "Delete this brush?" to { vm.deleteBrush(b) } } }
                                 }
                             }
                         }
@@ -955,13 +1015,122 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
         floating?.let { FloatingBottom(it) }
     }
 
+    // the menus a brush held, the chosen set and the Recent set tapped show, drawn in the window over
+    // everything (no panel cuts them off), each in the frame it is asked for: none waits for a window
+    // of its own to come up. (The brush's or set's shown closing is the last asked for.)
+    val lastMenus = remember { arrayOfNulls<Any>(2) }
+    MenuLayerContent {
+        val below = with(density) { MenuTop.roundToPx() }
+        val left = with(density) { 6.dp.roundToPx() }
+        // held, a brush's menu under it, their left edges in line: in a set Rename, Duplicate, Share
+        // and Delete; in the Recent set Find, Pin or Unpin, Share and Clear
+        (brushMenu ?: brushMenuAhead)?.let { lastMenus[0] = it }
+        (lastMenus[0] as String?)?.let { key ->
+            androidx.compose.runtime.key(key) {
+                listed.firstOrNull { (b, _) -> "${b.set}-${b.index}" == key }?.let { (b, pinned) ->
+                    LibraryWindowMenu(
+                        brushMenu == key, brushAnchors[key], androidx.compose.ui.graphics.TransformOrigin(0f, 0f),
+                        MenuPlace(below) { a, _ -> IntOffset(a.left, a.bottom) },
+                        onDismiss = { brushMenu = null }, overPanel = true, askedAt = menuAsked[0], ahead = brushMenuAhead == key,
+                    ) {
+                        fun pick(action: () -> Unit) {
+                            brushMenu = null
+                            action()
+                        }
+                        if (recent) {
+                            MenuItem(PcIcons.SwipeFind, tr("Find"), iconSize = 26.dp) { pick { vm.findBrush(b) } }
+                            if (pinned) {
+                                MenuItem(PcIcons.SwipeUnpin, tr("Unpin"), iconSize = 26.dp) { pick { vm.pinRecentBrush(b, false) } }
+                            } else {
+                                MenuItem(PcIcons.SwipePin, tr("Pin"), iconSize = 26.dp) { pick { vm.pinRecentBrush(b, true) } }
+                            }
+                        } else {
+                            MenuItem(PcIcons.MenuRename, tr("Rename")) { pick { vm.renamingBrush = key } }
+                            MenuItem(PcIcons.MenuDuplicate, tr("Duplicate")) { pick { vm.duplicateBrush(b) } }
+                        }
+                        MenuDivider()
+                        MenuItem(PcIcons.MenuShare, tr("Share")) { pick { share(b) } }
+                        MenuDivider()
+                        if (recent) {
+                            MenuItem(PcIcons.MenuClear, tr("Clear")) { pick { vm.clearRecentBrush(b) } }
+                        } else {
+                            MenuItem(PcIcons.MenuTrash, tr("Delete"), Pc.MenuDanger) { pick { deleting = tr("Delete this brush?") to { vm.deleteBrush(b) } } }
+                        }
+                    }
+                }
+            }
+        }
+        // the chosen set tapped, its menu left of it, 6 clear of it, centred on it
+        setMenu?.let { lastMenus[1] = it }
+        (lastMenus[1] as Int?)?.let { i ->
+            androidx.compose.runtime.key(i) {
+                sets.getOrNull(i)?.let { set ->
+                    LibraryWindowMenu(
+                        setMenu == i, setAnchors[i], androidx.compose.ui.graphics.TransformOrigin(1f, 0.5f),
+                        MenuPlace(below) { a, size -> IntOffset(a.left - size.width - left, a.center.y - size.height / 2) },
+                        onDismiss = { setMenu = null }, askedAt = menuAsked[0],
+                    ) {
+                        MenuItem(PcIcons.MenuRename, tr("Rename")) {
+                            setMenu = null
+                            vm.renamingSet = i
+                        }
+                        MenuItem(PcIcons.MenuDuplicate, tr("Duplicate")) {
+                            setMenu = null
+                            vm.duplicateBrushSet(i)
+                        }
+                        Box(Modifier.onGloballyPositioned { c -> c.positionOnScreen().y.let { customizeRow = it to it + c.size.height } }) {
+                            MenuItem(PcIcons.SetIcons.getOrElse(set.icon.toInt()) { PcIcons.BrushSet }, tr("Customize icon"), trailing = PcIcons.MenuChevron) {
+                                iconPicker = !iconPicker
+                            }
+                        }
+                        MenuDivider()
+                        MenuItem(PcIcons.MenuShare, tr("Share")) {
+                            setMenu = null
+                            share(null)
+                        }
+                        // the only set too: the library is then left with none
+                        MenuDivider()
+                        MenuItem(PcIcons.MenuTrash, tr("Delete"), Pc.MenuDanger) {
+                            setMenu = null
+                            deleting = tr("Delete this set and its brushes?") to { vm.deleteBrushSet(i) }
+                        }
+                    }
+                }
+            }
+        }
+        // the Recent set's, as a set's, of one item and 65 tall, as measured
+        LibraryWindowMenu(
+            recentMenu, recentAnchor, androidx.compose.ui.graphics.TransformOrigin(1f, 0.5f),
+            MenuPlace(below) { a, size -> IntOffset(a.left - size.width - left, a.center.y - size.height / 2) },
+            onDismiss = { recentMenu = false }, askedAt = menuAsked[0],
+        ) {
+            Box(Modifier.padding(vertical = 5.5.dp)) {
+                MenuItem(PcIcons.MenuClear, tr("Clear")) {
+                    recentMenu = false
+                    vm.clearRecentBrushes()
+                }
+            }
+        }
+    }
+
     // while the question is up, brushes read from a file wait to join the library
-    LaunchedEffect(deleting != null) { vm.brushQuestionOpen = deleting != null }
+    LaunchedEffect(deleting != null || resetting != null) { vm.brushQuestionOpen = deleting != null || resetting != null }
+    Alert(
+        resetting,
+        title = { tr("Reset brush?") },
+        message = { tr("Its settings go back to how it came. It can't be undone.") },
+        action = tr("Reset"),
+        onCancel = { resetting = null },
+        onAction = { b ->
+            resetting = null
+            vm.resetBrush(b)
+        },
+    )
     Alert(
         deleting,
         title = { (title, _) -> title },
-        message = { "It can't be brought back." },
-        action = "Delete",
+        message = { tr("It can't be brought back.") },
+        action = tr("Delete"),
         icon = PcIcons.Trash,
         onCancel = { deleting = null },
         onAction = { (_, action) ->
@@ -972,7 +1141,51 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
 }
 
 /** A button a swiped brush shows: its icon and label, its colours, and what it does. */
-private class SwipeAction(val icon: ImageVector, val label: String, val fill: Color = SwipeFill, val ink: Color = SwipeInk, val onClick: () -> Unit)
+internal class SwipeAction(val icon: ImageVector, val label: String, val fill: Color = SwipeFill, val ink: Color = SwipeInk, val onClick: () -> Unit)
+
+/**
+ * Where the library's lists stand (for when it closes), and where they start as it opens (see
+ * [CanvasViewModel.libraryStart]): asked once, as the lists first show, and each list started from it once.
+ */
+private class LibrarySpot {
+    var asked = false
+    var start: io.github.artcraftandroid.procraft.core.LibraryScroll? = null
+    var setsTaken = false
+    var setsRevealed = false
+    var brushesTaken = false
+    var sets: LazyListState? = null
+    var brushes: LazyListState? = null
+
+    /** The lists as they stand, showing set [shownSet]; none if they never showed. */
+    fun now(shownSet: Int): io.github.artcraftandroid.procraft.core.LibraryScroll? {
+        val sets = sets ?: return null
+        return io.github.artcraftandroid.procraft.core.LibraryScroll(
+            shownSet = shownSet,
+            setsFirst = sets.firstVisibleItemIndex.toUInt(),
+            setsOffset = sets.firstVisibleItemScrollOffset.toFloat(),
+            brushesFirst = (brushes?.firstVisibleItemIndex ?: 0).toUInt(),
+            brushesOffset = (brushes?.firstVisibleItemScrollOffset ?: 0).toFloat(),
+        )
+    }
+}
+
+/**
+ * Scrolls [state] as little as it takes for row [index] to show whole, once the list is laid out: to the top if it is
+ * above, to the bottom if below; nothing if it shows whole already or isn't there.
+ */
+private suspend fun revealRow(state: LazyListState, index: Int) {
+    if (index < 0) return
+    val laid = androidx.compose.runtime.snapshotFlow { state.layoutInfo }.first { it.totalItemsCount > 0 }
+    if (index >= laid.totalItemsCount) return
+    val row = laid.visibleItemsInfo.firstOrNull { it.index == index }
+    if (row != null && row.offset >= 0 && row.offset + row.size <= laid.viewportEndOffset) return
+    val below = row?.let { it.offset > 0 } ?: (index > (laid.visibleItemsInfo.firstOrNull()?.index ?: 0))
+    state.scrollToItem(index)
+    if (!below) return
+    val now = state.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index } ?: return
+    val past = now.offset + now.size - state.layoutInfo.viewportEndOffset
+    if (past < 0) state.scrollBy(past.toFloat())
+}
 
 /**
  * A brush that slides away to the left, showing its [actions] in its place: Share, Duplicate and
@@ -980,7 +1193,7 @@ private class SwipeAction(val icon: ImageVector, val label: String, val fill: Co
  * springs back and is picked or let go ([onPick]).
  */
 @Composable
-private fun SwipeBrush(
+internal fun SwipeBrush(
     open: Boolean,
     onOpen: (Boolean) -> Unit,
     actions: List<SwipeAction>,
@@ -991,13 +1204,32 @@ private fun SwipeBrush(
     var width by remember { mutableIntStateOf(0) }
     val reach = if (onPick == null) 0f else with(LocalDensity.current) { PickReach.toPx() }
     val offset = remember { Animatable(0f) }
+    // let go on the pick side: it springs back to rest without passing it
+    var fromPick by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     // read as the drag goes (the press may have shown the brush's menu since it began)
     val slidesNow by androidx.compose.runtime.rememberUpdatedState(slides)
-    LaunchedEffect(open, width) { offset.animateTo(if (open) -width.toFloat() else 0f, Motion.swipeSettle()) }
+    LaunchedEffect(open, width) {
+        if (open) fromPick = false
+        offset.animateTo(if (open) -width.toFloat() else 0f, Motion.swipeSettle())
+    }
+    val settle = {
+        fromPick = !open && offset.value > 0f
+        scope.launch { offset.animateTo(if (open) -width.toFloat() else 0f, Motion.swipeSettle()) }
+    }
+    // where the row is drawn, and the buttons it has slid off: only that much of them, at their
+    // places in the row
+    val slid = { swipeShownAt(offset.value, fromPick) }
+    val revealed = swipeButtonsFrom(slid(), width)
     Box(Modifier.fillMaxWidth().onSizeChanged { width = it.width }.clipToBounds()) {
-        if (offset.value < 0f) {
-            Row(Modifier.matchParentSize(), horizontalArrangement = Arrangement.spacedBy(SwipeGap)) {
+        if (revealed != null) {
+            Row(
+                Modifier.matchParentSize().drawWithContent {
+                    val from = swipeButtonsFrom(slid(), size.width.roundToInt()) ?: return@drawWithContent
+                    clipRect(left = from.toFloat()) { this@drawWithContent.drawContent() }
+                },
+                horizontalArrangement = Arrangement.spacedBy(SwipeGap),
+            ) {
                 for (a in actions) {
                     SwipeButton(a.icon, a.label, a.fill, a.ink, Modifier.weight(1f)) {
                         onOpen(false)
@@ -1007,22 +1239,25 @@ private fun SwipeBrush(
             }
         }
         Box(
-            Modifier.offset { IntOffset(offset.value.roundToInt(), 0) }.pointerInput(open, width, reach, slides) {
+            Modifier.offset { IntOffset(slid(), 0) }.pointerInput(open, width, reach, slides) {
                 // a press held to the brush's menu isn't followed from then on (nor taken from the
                 // list, which scrolls with it)
                 if (!slides) return@pointerInput
-                detectHorizontalDragGestures(
+                // told from the list's scroll as the original's rows are (a hand scrolling quickly at a slant
+                // slid brushes open)
+                detectRowSwipe(
+                    onDragStart = { fromPick = false },
                     onHorizontalDrag = { change, amount ->
-                        if (!slidesNow) return@detectHorizontalDragGestures
+                        if (!slidesNow) return@detectRowSwipe
                         change.consume()
                         scope.launch { offset.snapTo(brushSlide(offset.value, amount, width.toFloat(), reach, open)) }
                     },
                     onDragEnd = {
                         val (pick, opened) = brushSlideEnd(offset.value, width.toFloat(), reach, open, slidesNow)
                         if (pick) onPick?.invoke()
-                        if (opened == open) scope.launch { offset.animateTo(if (open) -width.toFloat() else 0f, Motion.swipeSettle()) } else onOpen(opened)
+                        if (opened == open) settle() else onOpen(opened)
                     },
-                    onDragCancel = { scope.launch { offset.animateTo(if (open) -width.toFloat() else 0f, Motion.swipeSettle()) } },
+                    onDragCancel = { settle() },
                 )
             },
         ) { content() }
@@ -1055,12 +1290,38 @@ internal fun LibraryMenu(
 ) {
     MenuPresence(open, origin) { look ->
         PcPopup(textScale = MATCHED_POPUP_TEXT, popupPositionProvider = place, onDismissRequest = onDismiss, properties = PopupProperties(focusable = true)) {
-            val shape = RoundedCornerShape(16.dp)
-            // frosted over the canvas; over the library itself, nearly solid
-            val glass = if (overPanel) Modifier.background(Pc.GlassMenuOverPanel) else rememberFrost(16.dp).background(Pc.GlassMenu)
-            Column(look.width(LibraryMenuWidth).clip(shape).then(glass).border(1.dp, MenuEdge, shape).padding(vertical = 7.dp), content = content)
+            LibraryMenuBody(look, overPanel, content)
         }
     }
+}
+
+/**
+ * A menu of the library as [LibraryMenu]'s, hanging from [anchor] and drawn in the window over everything
+ * ([WindowMenu]: put it in the library's [MenuLayerContent]), so that it shows in the frame it is opened,
+ * opening from when it was asked for ([askedAt]); or, [ahead], composed unseen ahead of that time.
+ */
+@Composable
+private fun LibraryWindowMenu(
+    open: Boolean,
+    anchor: MenuAnchor?,
+    origin: androidx.compose.ui.graphics.TransformOrigin,
+    place: PopupPositionProvider,
+    onDismiss: () -> Unit,
+    overPanel: Boolean = false,
+    askedAt: Long = 0L,
+    ahead: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    WindowMenu(open, anchor, origin, place, onDismiss, askedAt, MATCHED_POPUP_TEXT, ahead) { look -> LibraryMenuBody(look, overPanel, content) }
+}
+
+/** A library menu's glass and rows, [modifier] carrying how it looks now (see [MenuPresence]). */
+@Composable
+private fun LibraryMenuBody(modifier: Modifier, overPanel: Boolean, content: @Composable ColumnScope.() -> Unit) {
+    val shape = RoundedCornerShape(16.dp)
+    // frosted over the canvas; over the library itself, nearly solid
+    val glass = if (overPanel) Modifier.background(Pc.GlassMenuOverPanel) else rememberFrost(16.dp).background(Pc.GlassMenu)
+    Column(modifier.width(LibraryMenuWidth).clip(shape).then(glass).border(1.dp, MenuEdge, shape).padding(vertical = 7.dp), content = content)
 }
 
 /** A menu row: its icon (a 40 frame) centred 29.5 in, the label from 52, a chevron 27.5 from the right. */
@@ -1107,16 +1368,16 @@ private fun LibraryTitleMenu(vm: CanvasViewModel, open: Boolean, onDismiss: () -
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     LibraryMenu(open, androidx.compose.ui.graphics.TransformOrigin(0f, 0f), MenuPlace { a, _ -> IntOffset(a.left, a.bottom) }, onDismiss = onDismiss, overPanel = true) {
-        MenuItem(PcIcons.MenuRename, "Rename") {
+        MenuItem(PcIcons.MenuRename, tr("Rename")) {
             onDismiss()
             vm.renamingLibrary = vm.libraryPlace
         }
-        MenuItem(PcIcons.MenuShare, "Share") {
+        MenuItem(PcIcons.MenuShare, tr("Share")) {
             onDismiss()
             scope.launch { vm.libraryFileToShare()?.let { shareFile(context, it, "application/octet-stream") } }
         }
         MenuDivider(11.dp)
-        MenuItem(PcIcons.MenuLibraries, "Back to libraries") {
+        MenuItem(PcIcons.MenuLibraries, tr("Back to libraries")) {
             onDismiss()
             vm.showingLibraries = true
         }
@@ -1196,6 +1457,10 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
     var titleMenu by remember { mutableStateOf(false) }
     var adding by remember { mutableStateOf(false) }
     var cardMenu by remember { mutableStateOf<Int?>(null) }
+    // what the cards' menus hang from, while each is in the grid; when the one opening was asked for
+    // (uptime ms: its hold)
+    val cardAnchors = remember { mutableStateMapOf<Int, MenuAnchor>() }
+    val cardAsked = remember { longArrayOf(0L) }
     // the cards where they show and the grid's corner (window pixels); two fingers pinching out:
     // the card they began on, and how far they have gone
     val cardBounds = remember { mutableStateMapOf<Int, Rect>() }
@@ -1208,7 +1473,7 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
         Box {
             PanelHeader(
                 when {
-                    showing -> "Brush libraries"
+                    showing -> tr("Brush libraries")
                     renaming -> ""
                     else -> vm.libraryName
                 },
@@ -1221,7 +1486,7 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
                     if (renaming) InlineName(vm.libraryName, Pc.PanelTitle, 24.sp) { vm.renameLibrary(vm.libraryPlace, it) }
                     if (showing) {
                         LibraryMenu(titleMenu, androidx.compose.ui.graphics.TransformOrigin(0f, 0f), MenuPlace { a, _ -> IntOffset(a.left, a.bottom) }, onDismiss = { titleMenu = false }, overPanel = true) {
-                            MenuItem(PcIcons.MenuRestore, "Restore default library") {
+                            MenuItem(PcIcons.MenuRestore, tr("Restore default library")) {
                                 titleMenu = false
                                 vm.restoreLibraries()
                             }
@@ -1232,24 +1497,24 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
                 },
             ) {
                 Box(Modifier.padding(top = 12.dp).size(41.dp, 40.dp).clickable { adding = true }, contentAlignment = Alignment.Center) {
-                    Icon(PcIcons.PlusMedium, contentDescription = "Add", tint = Pc.PanelGlyph, modifier = Modifier.requiredSize(41.dp))
+                    Icon(PcIcons.PlusMedium, contentDescription = tr("Add"), tint = Pc.PanelGlyph, modifier = Modifier.requiredSize(41.dp))
                     LibraryMenu(adding, androidx.compose.ui.graphics.TransformOrigin(1f, 0f), MenuPlace { a, size -> IntOffset(a.right - size.width, a.bottom) }, onDismiss = { adding = false }, overPanel = true) {
                         if (showing) {
-                            MenuItem(PcIcons.MenuNewLibrary, "Create new library") {
+                            MenuItem(PcIcons.MenuNewLibrary, tr("Create new library")) {
                                 adding = false
                                 vm.newLibrary()
                             }
-                            MenuItem(PcIcons.MenuFolder, "Import from Files") {
+                            MenuItem(PcIcons.MenuFolder, tr("Import from Files")) {
                                 adding = false
                                 vm.pickBrushFile?.invoke()
                             }
                         } else {
-                            MenuItem(PcIcons.MenuNewSet, "Create new set") {
+                            MenuItem(PcIcons.MenuNewSet, tr("Create new set")) {
                                 adding = false
                                 vm.newBrushSet()
                             }
                             MenuDivider(11.dp)
-                            MenuItem(PcIcons.MenuFolder, "Import from Files") {
+                            MenuItem(PcIcons.MenuFolder, tr("Import from Files")) {
                                 adding = false
                                 vm.pickBrushFile?.invoke()
                             }
@@ -1277,44 +1542,40 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(CardGap),
                 verticalArrangement = Arrangement.spacedBy(CardGap),
+                flingBehavior = rememberScrollFling(),
+                overscrollEffect = rememberScrollEdges(),
             ) {
                 items(vm.brushLibraries.size) { i ->
                     val library = vm.brushLibraries[i]
                     androidx.compose.runtime.DisposableEffect(i) { onDispose { cardBounds.remove(i) } }
+                    val anchor = remember { MenuAnchor() }
+                    androidx.compose.runtime.DisposableEffect(i, anchor) {
+                        cardAnchors[i] = anchor
+                        onDispose { if (cardAnchors[i] === anchor) cardAnchors.remove(i) }
+                    }
                     Box(
                         Modifier.onGloballyPositioned { cardBounds[i] = it.boundsInWindow() }.graphicsLayer {
                             val k = if (pinchedCard == i) cardZoom.coerceIn(1f, PINCH_TO_LIBRARY) else 1f
                             scaleX = k
                             scaleY = k
-                        },
+                        }.menuAnchor(anchor),
                     ) {
-                        LibraryCard(vm, i, library, onOpen = { vm.openLibrary(i) }, onMenu = { cardMenu = i })
-                        LibraryMenu(cardMenu == i, androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f), MenuPlace { a, size -> IntOffset(a.left + (a.width - size.width) / 2, a.top + a.height / 4) }, onDismiss = { cardMenu = null }) {
-                            MenuItem(PcIcons.MenuRename, "Rename") {
-                                cardMenu = null
-                                vm.renamingLibrary = i
-                            }
-                            MenuItem(PcIcons.MenuDuplicate, "Duplicate") {
-                                cardMenu = null
-                                vm.duplicateLibrary(i)
-                            }
-                            if (vm.brushLibraries.size > 1) {
-                                MenuDivider(11.dp)
-                                MenuItem(PcIcons.MenuTrash, "Delete", Pc.MenuDanger) {
-                                    cardMenu = null
-                                    vm.deletingLibrary = i
-                                }
-                            }
-                        }
+                        LibraryCard(
+                            vm, i, library, onOpen = { vm.openLibrary(i) },
+                            onMenu = {
+                                cardAsked[0] = android.os.SystemClock.uptimeMillis()
+                                cardMenu = i
+                            },
+                        )
                     }
                 }
             }
         } else {
             // a library with no sets yet
             Column(Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 48.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("This library has no brushes yet", color = Pc.PanelTitle, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 2)
+                Text(tr("This library has no brushes yet"), color = Pc.PanelTitle, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 2)
                 Text(
-                    "Make a set with +, then brushes in it, or bring brushes in from your files.",
+                    tr("Make a set with +, then brushes in it, or bring brushes in from your files."),
                     color = Pc.PanelGlyph,
                     fontSize = 14.sp,
                     modifier = Modifier.padding(top = 8.dp),
@@ -1323,11 +1584,41 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
         }
         floating?.let { FloatingBottom(it) }
     }
+    // held, a card's menu over it, drawn in the window over everything (see BrushLibrary's)
+    val lastCard = remember { arrayOfNulls<Int>(1) }
+    MenuLayerContent {
+        cardMenu?.let { lastCard[0] = it }
+        lastCard[0]?.let { i ->
+            androidx.compose.runtime.key(i) {
+                LibraryWindowMenu(
+                    cardMenu == i, cardAnchors[i], androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f),
+                    MenuPlace { a, size -> IntOffset(a.left + (a.width - size.width) / 2, a.top + a.height / 4) },
+                    onDismiss = { cardMenu = null }, askedAt = cardAsked[0],
+                ) {
+                    MenuItem(PcIcons.MenuRename, tr("Rename")) {
+                        cardMenu = null
+                        vm.renamingLibrary = i
+                    }
+                    MenuItem(PcIcons.MenuDuplicate, tr("Duplicate")) {
+                        cardMenu = null
+                        vm.duplicateLibrary(i)
+                    }
+                    if (vm.brushLibraries.size > 1) {
+                        MenuDivider(11.dp)
+                        MenuItem(PcIcons.MenuTrash, tr("Delete"), Pc.MenuDanger) {
+                            cardMenu = null
+                            vm.deletingLibrary = i
+                        }
+                    }
+                }
+            }
+        }
+    }
     Alert(
         vm.deletingLibrary,
-        title = { "Delete this library?" },
-        message = { "Its sets and brushes go with it." },
-        action = "Delete",
+        title = { tr("Delete this library?") },
+        message = { tr("Its sets and brushes go with it.") },
+        action = tr("Delete"),
         onCancel = { vm.deletingLibrary = null },
         onAction = { vm.deleteLibrary(it) },
     )
@@ -1393,23 +1684,40 @@ private fun LibraryCard(vm: CanvasViewModel, i: Int, library: io.github.artcraft
 private fun brushMenuWaitMillis(sinceDown: Long): Long = (brushMenuWait(sinceDown / 1000.0) * 1000).roundToLong()
 
 /**
- * The press [down] on a brush held still for [wait] milliseconds more: not lifted, not taken (the
- * list scrolling), not moved past the touch slop. Its last change then (where it took hold), else
- * null.
+ * How long before a held brush's menu shows it is composed (unseen until then), milliseconds: a
+ * menu asked for is first drawn a frame or two later (the press seen, then the menu composed), and
+ * a frame drawn reaches the screen two refresh periods later (see [rememberFrameLag]), so composed
+ * this far ahead its first frame is seen as the hold is reached.
  */
-private suspend fun AwaitPointerEventScope.awaitBrushHold(down: PointerInputChange, wait: Long): PointerInputChange? {
+internal const val MENU_AHEAD_MS = 80L
+
+/**
+ * The press [down] on a brush held still for [wait] milliseconds more: not lifted, not taken (the
+ * list scrolling, the row sliding), not moved past the hold's slop (the core's, 10 points from
+ * where it came down). Its last change then (where it took hold), else null. Still held [ahead]
+ * milliseconds before then, [onAhead] is called.
+ */
+private suspend fun AwaitPointerEventScope.awaitBrushHold(down: PointerInputChange, wait: Long, ahead: Long, onAhead: () -> Unit): PointerInputChange? {
     var last = down
-    val cut = withTimeoutOrNull(wait.coerceAtLeast(1L)) {
-        var still = true
-        while (still) {
-            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id }
-            still = change != null && change.pressed && !change.isConsumed &&
-                (change.position - down.position).getDistance() <= viewConfiguration.touchSlop
-            if (change != null && still) last = change
+    val slop = brushHoldSlop().dp.toPx()
+    val early = (wait - ahead).coerceAtLeast(0L)
+    for (phase in 0..1) {
+        val part = if (phase == 0) early else wait - early
+        if (phase == 1) onAhead()
+        if (part <= 0L) continue
+        val cut = withTimeoutOrNull(part) {
+            var still = true
+            while (still) {
+                val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id }
+                still = change != null && change.pressed && !change.isConsumed &&
+                    (change.position - down.position).getDistance() <= slop
+                if (change != null && still) last = change
+            }
+            true
         }
-        true
+        if (cut != null) return null
     }
-    return if (cut == null) last else null
+    return last
 }
 
 /**
@@ -1440,6 +1748,22 @@ internal fun draggedTogether(held: BrushInfo, picked: List<String>, selected: Bo
     val going = brushes.filter { b -> b.set == held.set && ("${b.set}-${b.index}" in picked || b.index == held.index) }
     return going.ifEmpty { listOf(held) }
 }
+
+/**
+ * Where a brush's row slid to [at] (pixels, left negative) is drawn, in whole pixels; [fromPick], let go on the pick
+ * side and springing back, never past rest (its spring would carry it a few pixels the other way).
+ */
+internal fun swipeShownAt(at: Float, fromPick: Boolean): Int =
+    if (at.isNaN()) 0 else (if (fromPick) at.coerceAtLeast(0f) else at).roundToInt()
+
+/**
+ * Where a brush's row [width] across, drawn [slid] pixels along (left negative), shows its buttons from: the part it
+ * has slid off, the rest under it hidden (none while it is at rest or slid right). They showed whole under a row
+ * that had slid at all, through its clear background (all but the brush in use's), so a swipe showed its buttons at
+ * once under the name and sample stroke rather than the row sliding off them, as the brush in use's did.
+ */
+internal fun swipeButtonsFrom(slid: Int, width: Int): Int? =
+    if (slid < 0 && width > 0) (width + slid).coerceIn(0, width) else null
 
 /**
  * Where a brush's row slid sideways by [amount] comes to from [at] (pixels, left negative): open as

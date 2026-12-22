@@ -3,6 +3,8 @@
 //! how far it has come, and Cancel; once made the pie is full and a check is drawn in it, then the
 //! card goes. It comes and goes as an alert does, the window dimmed, nothing under it touched.
 
+use procraft_core::tr;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -78,6 +80,8 @@ struct Run {
     progress: Box<dyn Fn() -> f32>,
     detail: Option<Detail>,
     exporting: Exporting,
+    /// What Cancel calls besides, to stop the work itself (the core's export at its next layer).
+    stop: Option<Box<dyn Fn()>>,
     since: Instant,
     made: Option<Instant>,
     closing: Option<(Instant, Ended)>,
@@ -93,6 +97,16 @@ impl ExportCard {
     /// the [`Exporting`] to read Cancel from and to end it by.
     pub fn start(&mut self, progress: impl Fn() -> f32 + 'static) -> Exporting {
         self.start_as("Exporting", &crate::icons::TAB_SHARE, progress, None)
+    }
+
+    /// As [`Self::start`], its Cancel calling `stop` too, so the work stops rather than run on
+    /// unseen (the card went, but the window waited on the export's thread meanwhile).
+    pub fn start_stopping(&mut self, progress: impl Fn() -> f32 + 'static, stop: impl Fn() + 'static) -> Exporting {
+        let exporting = self.start(progress);
+        if let Some(run) = self.run.as_mut() {
+            run.stop = Some(Box::new(stop));
+        }
+        exporting
     }
 
     /// Shows the card for files being brought in ("Importing", as the Android app's import card),
@@ -115,6 +129,7 @@ impl ExportCard {
             progress: Box::new(progress),
             detail,
             exporting: exporting.clone(),
+            stop: None,
             since: Instant::now(),
             made: None,
             closing: None,
@@ -210,7 +225,7 @@ impl ExportCard {
                 ui.painter(),
                 button.center(),
                 Align2::CENTER_CENTER,
-                "Cancel",
+                tr("Cancel"),
                 17.0,
                 Weight::Medium,
                 argb(CANCEL_INK),
@@ -224,6 +239,9 @@ impl ExportCard {
         });
         if cancel {
             run.exporting.cancel.store(true, Ordering::Relaxed);
+            if let Some(stop) = &run.stop {
+                stop();
+            }
             run.closing = Some((Instant::now(), Ended::NotMade));
         }
         None
@@ -232,7 +250,9 @@ impl ExportCard {
 
 /// `line` as it fits in `width` at the card's line's size: whole, or with its middle left out.
 fn fitted(painter: &egui::Painter, line: &str, width: f32) -> String {
-    let wide = |s: &str| painter.layout_no_wrap(s.to_owned(), Weight::Regular.font(15.0), Color32::WHITE).size().x;
+    let wide = |s: &str| {
+        crate::look::layout_no_wrap(painter, s.to_owned(), Weight::Regular.font(15.0), Color32::WHITE).size().x
+    };
     if wide(line) <= width {
         return line.to_owned();
     }

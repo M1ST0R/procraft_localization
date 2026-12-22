@@ -14,7 +14,8 @@ use procraft_engine::textures::{self, TEXTURE_SIZE, grain, shape};
 
 use crate::brush_library::LibrarySet;
 pub use crate::plugin_brushes::BrushFileBytes;
-use crate::stand_ins::{drawn_grain, drawn_shape};
+use crate::stand_ins::{blank_grain, drawn_grain, drawn_shape};
+use crate::stock_images;
 use crate::{CanvasSession, MobileError};
 
 /// The set brushes from single brush files go into.
@@ -86,11 +87,22 @@ impl CanvasSession {
 
     /// `brush` as a file with the grain image [`Self::brush_pictures`] writes keeps it.
     fn as_written(&self, brush: Brush) -> Brush {
-        let side = self.full_grain(&brush).map_or(TEXTURE_SIZE as u32, |(side, _)| side);
+        let side = self.full_grain(&brush).map_or_else(|| written_grain_side(&brush), |(side, _)| side);
         brush.with_grain_image_width(side)
     }
 
     fn brush_pictures(&self, brush: &Brush, set: u32, index: u32) -> Made {
+        // its pictures still in their files (or still to be drawn) read on twins of their own, let
+        // go once written: a library of thousands written out held every brush's after (#415)
+        let mut apart = brush.clone();
+        crate::brushes::each_source(&mut apart, &mut |source| {
+            if !source.pixels.is_drawn()
+                && let Some(twin) = source.pixels.twin()
+            {
+                source.pixels = twin;
+            }
+        });
+        let brush = &apart;
         // the preview it came with, else one drawn
         let thumbnail = brush.thumbnail.as_deref().map(<[u8]>::to_vec).unwrap_or_else(|| {
             self.brush_preview_for_file(set, index, THUMBNAIL.0, THUMBNAIL.1)
@@ -102,7 +114,10 @@ impl CanvasSession {
             shape: self.shape_png(brush),
             grain: match self.full_grain(brush) {
                 Some((side, pixels)) => Some(sized_gray_png(side, side, &pixels)),
-                None => grain_pixels(brush).map(|p| gray_png(&p)),
+                None => grain_pixels(brush).map(|p| {
+                    let (side, pixels) = written_grain(brush, p);
+                    sized_gray_png(side, side, &pixels)
+                }),
             },
             metallic: material_pixels(&brush.metallic).map(|p| gray_png(&p)),
             roughness: material_pixels(&brush.roughness).map(|p| gray_png(&p)),
@@ -152,8 +167,9 @@ pub(crate) fn brush_names<'n>(names: impl Iterator<Item = &'n str>) -> bool {
 pub enum ReadBrushes {
     /// A set of their own at the top of the library (a set file's, or another app's brushes),
     /// called `name` ("Imported" if that is blank); another app's with its file (its name, if
-    /// known, and where its bytes are), for a plugin's brush engine to make brushes of too.
-    Set { name: String, brushes: Vec<Brush>, file: Option<(String, BrushFileBytes)> },
+    /// known, and where its bytes are), for a plugin's brush engine to make brushes of too; and
+    /// what to say of them once they come in with no engine's making them (see [`ibis_note`]).
+    Set { name: String, brushes: Vec<Brush>, file: Option<(String, BrushFileBytes)>, note: Option<String> },
     /// One brush, at the top of the "Imported" set.
     One(Box<Brush>),
     /// A file of ours from before (a set, or a brush for the set shown), as its text.
@@ -188,7 +204,12 @@ fn library_brushes(file: brushlibrary::LibraryFile<Brush>, name: String) -> Read
 /// Our brush file's or set file's brushes in `bytes`.
 fn read_ours(bytes: &[u8]) -> Option<ReadBrushes> {
     if let Some((name, files)) = brushfile::read_set(bytes) {
-        return Some(ReadBrushes::Set { name, brushes: files.iter().map(brush_from).collect(), file: None });
+        return Some(ReadBrushes::Set {
+            name,
+            brushes: files.iter().map(brush_from).collect(),
+            file: None,
+            note: None,
+        });
     }
     Some(ReadBrushes::One(Box::new(brush_from(&brushfile::read(bytes)?))))
 }
@@ -197,9 +218,9 @@ fn read_ours(bytes: &[u8]) -> Option<ReadBrushes> {
 /// called `name` unless the file names its own, the file called `file_name` if that is known;
 /// none if it holds none.
 fn read_other(bytes: &[u8], name: String, file_name: &str) -> Option<ReadBrushes> {
-    let (name, brushes) = other_brushes(bytes, name)?;
+    let (name, brushes, note) = other_brushes(bytes, name)?;
     let file = Some((file_name.to_owned(), BrushFileBytes::Memory(bytes.into())));
-    (!brushes.is_empty()).then_some(ReadBrushes::Set { name, brushes, file })
+    (!brushes.is_empty()).then_some(ReadBrushes::Set { name, brushes, file, note })
 }
 
 /// The brushes in a file the user chose, called `file_name` (if known), as
@@ -226,6 +247,7 @@ pub fn read_any_brushes(bytes: &[u8], file_name: Option<String>) -> Option<ReadB
             name: stem,
             brushes: Vec::new(),
             file,
+            note: None,
         }));
     }
     read_ours(bytes)
@@ -243,7 +265,7 @@ impl CanvasSession {
     /// Returns the set they went into, or none if they couldn't be added.
     pub fn add_read_brushes(&self, read: ReadBrushes, shown: u32) -> Option<u32> {
         match read {
-            ReadBrushes::Set { name, mut brushes, file } => {
+            ReadBrushes::Set { name, mut brushes, file, .. } => {
                 // the brush engines of plugins on make brushes of another app's file too
                 let hooks = self.shared.lock().hooks.clone();
                 if let (Some(hooks), Some((file_name, bytes))) = (hooks, file) {
@@ -262,7 +284,7 @@ impl CanvasSession {
                 let name = if name.trim().is_empty() { IMPORTED.to_owned() } else { name.trim().to_owned() };
                 let origins = vec![None; brushes.len()];
                 let icon = crate::brush_library::IMPORTED_ICON;
-                st.library.insert(0, LibrarySet { name, brushes, origins, icon, plugin: None });
+                st.library.insert(0, LibrarySet { name, stock_name: None, brushes, origins, icon, plugin: None });
                 st.move_brush_refs(|(rs, ri)| Some((rs + 1, ri)));
                 Some(0)
             }
@@ -277,6 +299,7 @@ impl CanvasSession {
                             0,
                             LibrarySet {
                                 name: IMPORTED.to_owned(),
+                                stock_name: Some(false),
                                 brushes: Vec::new(),
                                 origins: Vec::new(),
                                 icon: crate::brush_library::IMPORTED_ICON,
@@ -332,7 +355,7 @@ impl BrushEngines {
         limits: crate::plugin_run::ImportLimits,
     ) -> ReadBrushes {
         match (read, &self.0) {
-            (ReadBrushes::Set { name, mut brushes, file: Some((file_name, bytes)) }, Some(hooks)) => {
+            (ReadBrushes::Set { name, mut brushes, file: Some((file_name, bytes)), note }, Some(hooks)) => {
                 reading.told(None);
                 reading.engine_starts(&bytes);
                 let made = crate::plugin_brushes::make_brushes_following(
@@ -351,15 +374,22 @@ impl BrushEngines {
                     let cancelled = reading.cancelled()
                         || trouble.as_ref().is_some_and(|(_, t)| *t == crate::plugin_brushes::ImportTrouble::Cancelled);
                     reading.told(Some(if cancelled {
-                        (None, IMPORT_CANCELLED.to_owned())
+                        (None, crate::tr(IMPORT_CANCELLED).to_owned())
                     } else {
                         match trouble {
                             Some((label, why)) => trouble_notice(&label, why, made.pack),
                             None => (None, brushes_notice(brushes.len(), built_in)),
                         }
                     }));
+                } else if let Some(note) = note {
+                    // no engine on reads it: what the app's own reading left out, said once
+                    reading.told(Some((None, note)));
                 }
-                ReadBrushes::Set { name, brushes, file: None }
+                ReadBrushes::Set { name, brushes, file: None, note: None }
+            }
+            (ReadBrushes::Set { name, brushes, file, note: Some(note) }, _) => {
+                reading.told(Some((None, note)));
+                ReadBrushes::Set { name, brushes, file, note: None }
             }
             (read, _) => read,
         }
@@ -367,15 +397,16 @@ impl BrushEngines {
 }
 
 /// What an import stopped with Cancel says.
-pub const IMPORT_CANCELLED: &str = "Import cancelled. No brushes were added.";
+pub const IMPORT_CANCELLED: &str = crate::message!("Import cancelled. No brushes were added.");
 
 /// What a plugin's brush engine having made a file's brushes says: how many came in, and how many
 /// of them the app's own reading draws.
 fn brushes_notice(all: usize, built_in: usize) -> String {
-    let brushes = if all == 1 { "brush" } else { "brushes" };
-    match built_in {
-        0 => format!("{all} {brushes} imported."),
-        _ => format!("{all} {brushes} imported, {built_in} drawn by the built-in reader."),
+    match (all, built_in) {
+        (1, 0) => crate::tr("1 brush imported.").to_owned(),
+        (_, 0) => crate::trf("{0} brushes imported.", &[("0", &all)]),
+        (1, _) => crate::trf("1 brush imported, {0} drawn by the built-in reader.", &[("0", &built_in)]),
+        _ => crate::trf("{0} brushes imported, {1} drawn by the built-in reader.", &[("0", &all), ("1", &built_in)]),
     }
 }
 
@@ -383,23 +414,29 @@ fn brushes_notice(all: usize, built_in: usize) -> String {
 /// why, that they came in as the app read them, and that it is still on.
 fn trouble_notice(label: &str, why: crate::plugin_brushes::ImportTrouble, pack: bool) -> (Option<String>, String) {
     use crate::plugin_brushes::ImportTrouble;
-    let what = if pack { "pack" } else { "file" };
-    let (title, happened) = match why {
-        ImportTrouble::TooBig => (
-            format!("{} too big for {label}", if pack { "Pack" } else { "File" }),
-            format!("This {what} is too big for {label} on this device."),
-        ),
-        ImportTrouble::TooSlow => {
-            (format!("{label} took too long"), format!("{label} took too long with this {what}."))
+    use crate::{message, trf};
+    let (title, happened) = match (why, pack) {
+        (ImportTrouble::TooBig, true) => {
+            (message!("Pack too big for {0}"), message!("This pack is too big for {0} on this device."))
         }
-        ImportTrouble::Failed | ImportTrouble::Cancelled => {
-            (format!("{label} couldn't read this {what}"), format!("{label} couldn't read this {what}."))
+        (ImportTrouble::TooBig, false) => {
+            (message!("File too big for {0}"), message!("This file is too big for {0} on this device."))
         }
+        (ImportTrouble::TooSlow, true) => {
+            (message!("{0} took too long"), message!("{0} took too long with this pack."))
+        }
+        (ImportTrouble::TooSlow, false) => {
+            (message!("{0} took too long"), message!("{0} took too long with this file."))
+        }
+        (_, true) => (message!("{0} couldn't read this pack"), message!("{0} couldn't read this pack.")),
+        (_, false) => (message!("{0} couldn't read this file"), message!("{0} couldn't read this file.")),
     };
-    let text = format!(
-        "{happened} Its brushes came in with the built-in reader instead, so they may look a little different. {label} is still on."
+    let happened = trf(happened, &[("0", &label)]);
+    let text = trf(
+        "{0} Its brushes came in with the built-in reader instead, so they may look a little different. {1} is still on.",
+        &[("0", &happened), ("1", &label)],
     );
-    (Some(title), text)
+    (Some(trf(title, &[("0", &label)])), text)
 }
 
 impl CanvasSession {
@@ -436,6 +473,12 @@ pub struct BrushFileReading {
     /// What to say once an engine has had the file (a title, if it is to be asked to be read, and
     /// the text): what came in, or what went wrong.
     notice: std::sync::Mutex<Option<(Option<String>, String)>>,
+    /// The brushes' folder each brush read puts its pictures in as it is read, not holding them
+    /// (see `brush_pictures::spill`); none: held.
+    spill_to: std::sync::Mutex<Option<std::path::PathBuf>>,
+    /// The makers' pictures and signatures read so far, by their bytes' hash: every brush of a set
+    /// naming the same shares one (each held its own, a set's maker's picture thousands of times).
+    makers: std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<[u8]>>>,
 }
 
 #[uniffi::export]
@@ -526,19 +569,52 @@ impl BrushFileReading {
     }
 
     /// `file` made a brush, unless the reading was stopped; counted.
+    /// `brush`'s maker's picture and signature (and its second's) shared with the brushes read
+    /// before it that have the same.
+    fn share_makers(&self, brush: &mut Brush) {
+        let mut makers = self.makers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(author) = brush.author.as_mut() {
+            for picture in [&mut author.picture, &mut author.signature].into_iter().flatten() {
+                let shared = makers.entry(crate::project::pixels_hash(picture)).or_insert_with(|| picture.clone());
+                if **shared == **picture {
+                    *picture = std::sync::Arc::clone(shared);
+                }
+            }
+        }
+        drop(makers);
+        if let Some(second) = brush.secondary.as_deref_mut() {
+            self.share_makers(second);
+        }
+    }
+
     fn made(&self, file: Option<BrushFile>) -> Option<Brush> {
         if self.cancelled() {
             return None;
         }
-        let brush = file.map(|f| brush_from(&f));
+        // its pictures decoded only once they fit in memory beside the other brushes' read meanwhile
+        // (side by side, a set's big pictures decoded all at once closed the app, #548)
+        let mut brush = file.map(|f| procraft_engine::par::holding(decoding_bytes(&f), || brush_from(&f)));
+        if let Some(brush) = brush.as_mut() {
+            self.share_makers(brush);
+        }
+        let spill_to = self.spill_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let (Some(brush), Some(dir)) = (brush.as_mut(), spill_to) {
+            crate::brush_pictures::spill(
+                &dir.join(crate::brush_pictures::FOLDER),
+                &crate::grain_store::folder_in(&dir),
+                brush,
+            );
+        }
         self.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         brush
     }
 }
 
-/// How much memory reading one brush of an archive may take while its pictures are decoded, at
-/// the least (a few are read side by side, as many as fit in the budget for such work).
-const BRUSH_READ_BYTES: usize = 64 << 20;
+/// How much memory reading one brush of an archive holds beside its pictures decoded, at the
+/// least: its files, and what is made of them (its shape and grain at up to 1024 a side). A few
+/// are read side by side, as many as fit in the budget for such work; their pictures are decoded
+/// only as many at once as fit in it too ([`decoding_bytes`]).
+const BRUSH_READ_BYTES: usize = 8 << 20;
 
 /// The brushes in the file at `path` the user chose, called `file_name` (if known), as
 /// [`read_any_brushes`] reads them, not yet added. A brush, set or library file (an archive) is
@@ -554,6 +630,11 @@ pub fn read_brushes_from(
     let (stem, ext) = name.rsplit_once('.').unwrap_or((name.as_str(), ""));
     let stem = stem.trim().to_owned();
     let other = OTHER_BRUSH_EXTENSIONS.iter().any(|o| o.eq_ignore_ascii_case(ext));
+    // (nothing said of a file read before)
+    reading.told(None);
+    // each brush's pictures put in their files as it is read, so however many there are only a
+    // few are held (thousands of them closed the app on a phone, #415)
+    *reading.spill_to.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = crate::brush_pictures::spill_folder();
     if !other && let Some(zip) = procraft_engine::zip::ZipReader::open(path) {
         if ext.eq_ignore_ascii_case(brushlibrary::EXTENSION) || brushlibrary::is_library(zip.names()) {
             reading.begin(zip.names().filter(|n| n.ends_with(".brush")).count());
@@ -567,7 +648,8 @@ pub fn read_brushes_from(
         }
         if let Some((set_name, folders)) = brushfile::set_folders(&zip) {
             reading.begin(folders.len());
-            // as many side by side as their pictures fit, by the biggest brush's files
+            // as many side by side as their files fit, by the biggest brush's (their pictures held
+            // to the budget as they are decoded)
             let mut sizes: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
             for f in zip.facts() {
                 if let Some((folder, _)) = f.name.split_once('/') {
@@ -575,7 +657,7 @@ pub fn read_brushes_from(
                     *size = size.saturating_add(f.size);
                 }
             }
-            let each = sizes.values().max().map_or(0, |&s| s.saturating_mul(4)).max(BRUSH_READ_BYTES);
+            let each = sizes.values().max().map_or(0, |&s| s.saturating_mul(2)).max(BRUSH_READ_BYTES);
             let made = procraft_engine::par::side_by_side_within(&folders, each, |folder| {
                 reading.made(brushfile::read_folder(&zip, folder))
             });
@@ -584,7 +666,7 @@ pub fn read_brushes_from(
             }
             let brushes: Vec<Brush> = made.into_iter().flatten().flatten().collect();
             if !brushes.is_empty() {
-                return Some(ReadBrushes::Set { name: set_name, brushes, file: None });
+                return Some(ReadBrushes::Set { name: set_name, brushes, file: None, note: None });
             }
         }
         if let Some(file) = brushfile::read_zip(&zip) {
@@ -597,11 +679,17 @@ pub fn read_brushes_from(
     // another app's, or one of ours from before (its text): read whole; what a plugin's brush
     // engine makes of it is read from the file again as it is handed over, so it isn't held twice
     let bytes = std::fs::read(path).ok()?;
-    let read = read_any_brushes(&bytes, file_name)?;
+    let Some(read) = read_any_brushes(&bytes, file_name) else {
+        // a picture none of whose codes could be read (or that shows none) says so
+        if is_picture(&bytes) {
+            reading.told(Some((None, crate::tr(NO_QR_CODES).to_owned())));
+        }
+        return None;
+    };
     drop(bytes);
     Some(match read {
-        ReadBrushes::Set { name, brushes, file: Some((file_name, _)) } => {
-            ReadBrushes::Set { name, brushes, file: Some((file_name, BrushFileBytes::Disk(path.to_owned()))) }
+        ReadBrushes::Set { name, brushes, file: Some((file_name, _)), note } => {
+            ReadBrushes::Set { name, brushes, file: Some((file_name, BrushFileBytes::Disk(path.to_owned()))), note }
         }
         read => read,
     })
@@ -711,7 +799,7 @@ impl CanvasSession {
         path: String,
         writing: Option<std::sync::Arc<BrushFileWriting>>,
     ) -> Result<(), MobileError> {
-        let (name, count) = self.set_name_and_count(set).ok_or_else(|| file_error("no such set"))?;
+        let (name, count) = self.set_name_and_count(set).ok_or_else(|| file_error(crate::tr("no such set")))?;
         let writing = writing.unwrap_or_default();
         let seed = now_seed();
         write_file(&path, |out| {
@@ -798,7 +886,7 @@ fn now_seed() -> u64 {
 }
 
 fn file_error(why: impl std::fmt::Display) -> MobileError {
-    crate::project::file_error("writing the brush file", why)
+    crate::project::file_error(crate::message!("writing the brush file"), why)
 }
 
 /// The file at `path` written whole through a buffer by `write`, or not at all (what was begun is
@@ -1003,33 +1091,219 @@ pub(crate) fn fitted_at(t: &procraft_engine::abr::AbrTip, n: usize) -> Vec<u8> {
 }
 
 /// The brushes in another app's file, with the set's name (a bundle's own, else `name`).
-fn other_brushes(bytes: &[u8], name: String) -> Option<(String, Vec<Brush>)> {
+fn other_brushes(bytes: &[u8], name: String) -> Option<(String, Vec<Brush>, Option<String>)> {
     use procraft_engine::krita;
     // each made a brush side by side (a big tip takes a while), in their order
     fn each<T: Sync>(items: &[T], f: impl Fn(&T) -> Brush + Sync) -> Vec<Brush> {
         procraft_engine::par::side_by_side(items, f).into_iter().flatten().collect()
     }
     if let Some(brushes) = procraft_engine::abr::read_brushes(bytes) {
-        return Some((name, each(&brushes, abr_brush)));
+        return Some((name, each(&brushes, abr_brush), None));
     }
     if let Some(tips) = procraft_engine::gbr::read(bytes) {
-        return Some((name, each(&tips, tip_brush)));
+        return Some((name, each(&tips, tip_brush), None));
     }
     if let Some(g) = procraft_engine::gbr::read_generated(bytes) {
-        return Some((name, vec![generated_brush(&g)]));
+        return Some((name, vec![generated_brush(&g)], None));
     }
     if let Some((title, presets)) = krita::read_bundle(bytes) {
         let name = if title.trim().is_empty() { name } else { title };
-        return Some((name, each(&presets, krita_brush)));
+        // each preset's pictures decoded only once they fit in memory beside the others' (#548)
+        let made = |k: &krita::KritaBrush| procraft_engine::par::holding(krita_decoding_bytes(k), || krita_brush(k));
+        return Some((name, each(&presets, made), None));
     }
     if let Some(brushes) = procraft_engine::csp::read(bytes) {
-        return Some((name, each(&brushes, csp_brush)));
+        return Some((name, each(&brushes, csp_brush), None));
     }
     // a preset alone has only the pictures it holds itself (newer ones do): one it only names (one
     // that came with Krita) comes round
-    let preset = krita::read_preset(bytes, &|_| None)?;
-    Some((name, vec![krita_brush(&preset)]))
+    if let Some(preset) = krita::read_preset(bytes, &|_| None) {
+        return Some((name, vec![krita_brush(&preset)], None));
+    }
+    // a picture of ibisPaint brushes' QR codes
+    let (brushes, note) = ibis_brushes(bytes)?;
+    Some((name, brushes, note))
 }
+
+/// What a picture none of whose QR codes could be read as a brush says.
+pub const NO_QR_CODES: &str = crate::message!("No brush QR codes could be read in this picture.");
+
+/// Whether `bytes` are a picture the app reads codes in (a PNG or a JPEG), by how they start.
+fn is_picture(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[0xff, 0xd8, 0xff])
+}
+
+/// What an ibisPaint brush without a name of its own is called (in the app, its base brush's name,
+/// which isn't in its code).
+const IBIS_UNNAMED: &str = crate::message!("Untitled Brush");
+
+/// The brushes in a picture of ibisPaint brushes' QR codes (see [`procraft_engine::ibis`]), in the
+/// order the codes are read, and what to say of what they use that our engine leaves out (see
+/// [`ibis_note`]); none if it is no picture, or shows none.
+fn ibis_brushes(bytes: &[u8]) -> Option<(Vec<Brush>, Option<String>)> {
+    let (w, h, channels, pixels) = decode_picture(bytes)?;
+    let grey: Vec<u8> = pixels.chunks_exact(channels.max(1)).map(lightness_on_white).collect();
+    let brushes = procraft_engine::ibis::read_picture(w, h, &grey);
+    (!brushes.is_empty()).then(|| (brushes.iter().map(ibis_brush).collect(), ibis_note(&brushes)))
+}
+
+/// What of an ibisPaint brush our engine doesn't draw, as its plugin does, in plain words: its type
+/// (Watercolor, Double, a pattern in its own colours), ends timed or swelling, opacity by speed,
+/// blur, particles, a blend mode and the pictures it names.
+fn ibis_left_out(i: &procraft_engine::ibis::IbisBrush) -> Vec<&'static str> {
+    use procraft_engine::ibis::IbisKind;
+    let ends = [i.start_thickness, i.end_thickness, i.start_opacity, i.end_opacity];
+    let blurs = [i.blur[0], i.blur[1], i.blur[2], i.blur_degree, i.jitter_blur, i.speed_blur, i.pressure_blur];
+    [
+        (i.kind == IbisKind::Water, crate::tr("Watercolor")),
+        (i.kind == IbisKind::Double, crate::tr("Double brush")),
+        (matches!(i.kind, IbisKind::Colour | IbisKind::Other(_)), crate::tr("color patterns")),
+        (ends.iter().any(|e| (e - 1.0).abs() > IBIS_LEAST_END), crate::tr("timed taper")),
+        (i.speed_opacity != 0.0, crate::tr("opacity by speed")),
+        (blurs.iter().any(|b| *b != 0.0), crate::tr("blur")),
+        (i.switches & IBIS_SCATTER != 0, crate::tr("particles")),
+        (i.blend != 0, crate::tr("blend modes")),
+        (i.pattern.is_some() || i.texture.is_some() || i.third_picture.is_some(), crate::tr("pictures")),
+    ]
+    .into_iter()
+    .filter_map(|(uses, what)| uses.then_some(what))
+    .collect()
+}
+
+/// An ibisPaint brush's switch: its particles scattered.
+const IBIS_SCATTER: u32 = 1 << 16;
+
+/// What a picture's ibisPaint brushes use that our engine leaves out (see [`ibis_left_out`]), said
+/// once for them all, with how to draw them as made; none if they use none of it.
+fn ibis_note(brushes: &[procraft_engine::ibis::IbisBrush]) -> Option<String> {
+    let each: Vec<Vec<&str>> = brushes.iter().map(ibis_left_out).collect();
+    let using = each.iter().filter(|l| !l.is_empty()).count();
+    let mut all: Vec<&str> = Vec::new();
+    for what in each.iter().flatten() {
+        if !all.contains(what) {
+            all.push(what);
+        }
+    }
+    let features = all.join(", ");
+    let note = match (using, brushes.len()) {
+        (0, _) => return None,
+        (1, 1) => {
+            crate::trf("The built-in reader only approximates these settings in this brush: {0}.", &[("0", &features)])
+        }
+        (n, all) if n == all => crate::trf(
+            "The built-in reader only approximates these settings in these brushes: {0}.",
+            &[("0", &features)],
+        ),
+        (1, all) => crate::trf(
+            "The built-in reader only approximates these settings in 1 of these {0} brushes: {1}.",
+            &[("0", &all), ("1", &features)],
+        ),
+        (n, all) => crate::trf(
+            "The built-in reader only approximates these settings in {0} of these {1} brushes: {2}.",
+            &[("0", &n), ("1", &all), ("2", &features)],
+        ),
+    };
+    Some(format!(
+        "{note} {}",
+        crate::tr("Turn on ibisPaint brushes in Prefs › Plugins to use their original settings.")
+    ))
+}
+
+/// A pixel's lightness (0 black, 255 white) from its samples (grey or red, green and blue, with or
+/// without alpha), shown on white as a picture's clear parts are.
+fn lightness_on_white(px: &[u8]) -> u8 {
+    let (v, a) = match *px {
+        [v] => (u32::from(v), 255),
+        [v, a] => (u32::from(v), u32::from(a)),
+        [r, g, b] => ((299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) + 500) / 1000, 255),
+        [r, g, b, a, ..] => ((299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) + 500) / 1000, u32::from(a)),
+        [] => (255, 255),
+    };
+    ((v * a + 255 * (255 - a) + 127) / 255) as u8
+}
+
+/// A brush of a shared brush's QR code (see [`procraft_engine::ibis`]), on our round tip: its pattern and its texture are only named
+/// in the code (by a digest of their pixels), so neither comes. Its thickness and opacity are where
+/// its size and opacity sliders start, its least and most thickness the size's ends, its pattern's
+/// opacity our flow; its spacing, the pressure on its thickness and opacity (with their curves,
+/// from 14.0), its ends thinning and fading (over our pen's own lengths), its jitter and its
+/// colour's jitter (brightness above 0 lighter, below darker) come as ours, and speed thins it
+/// (the code's below 0, thinner when faster). A stroke thicker or more opaque at an end than in its
+/// middle is as its middle there. Left out: its angle (our tip is round), its blur, a water or
+/// double brush's mixing and second colour (it paints as a plain one), a blend mode other than
+/// normal, its particles and its on/off switches.
+fn ibis_brush(i: &procraft_engine::ibis::IbisBrush) -> Brush {
+    use procraft_engine::brush::{SIZE_CURVE, Taper};
+    use procraft_engine::geom::Vec2;
+    let name = if i.name.trim().is_empty() { crate::tr(IBIS_UNNAMED).to_owned() } else { i.name.trim().to_owned() };
+    let mut b = Brush { name, ..Brush::round_pen() };
+    // (the spacing first: it sets how big it may be)
+    b.spacing = Brush::spacing_within_reach(i.spacing);
+    b.max_size = i.max_thickness.max(i.thickness).clamp(0.5, b.most_size() * b.size_unit());
+    b.min_size = i.min_thickness.clamp(0.0, b.max_size);
+    let (least, most) = (b.min_size, b.biggest());
+    let size = if most > least {
+        ((i.thickness - least) / (most - least)).clamp(0.0, 1.0).powf(1.0 / SIZE_CURVE)
+    } else {
+        1.0
+    };
+    (b.min_opacity, b.max_opacity) = (0.0, 1.0);
+    b.sliders[0] = Some([size, i.opacity.clamp(0.0, 1.0)]);
+    b.flow = i.pattern_opacity.clamp(0.0, 1.0);
+    // pressure, through its curves (the thickness's first, then the opacity's); what scales our
+    // opacity before it is eased is unwound
+    b.pressure_size = i.pressure_thickness.clamp(-1.0, 1.0);
+    b.pressure_opacity = i.pressure_opacity.clamp(-1.0, 1.0);
+    if let Some(points) = i.curves.first() {
+        b.size_curve = Curve::new(points);
+    }
+    if b.pressure_opacity != 0.0 {
+        let straight = [Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)];
+        b.opacity_curve = eased_root(&Curve::new(i.curves.get(1).map_or(straight.as_slice(), Vec::as_slice)));
+    }
+    // its ends, as far as the end that goes furthest
+    let taken = |share: f32| (1.0 - share).clamp(0.0, 1.0);
+    let (thins, fades) =
+        ([taken(i.start_thickness), taken(i.end_thickness)], [taken(i.start_opacity), taken(i.end_opacity)]);
+    let ends = [thins[0].max(fades[0]) > IBIS_LEAST_END, thins[1].max(fades[1]) > IBIS_LEAST_END];
+    for taper in [&mut b.pen_taper, &mut b.touch_taper] {
+        *taper = Taper {
+            start: if ends[0] { taper.start } else { 0.0 },
+            end: if ends[1] { taper.end } else { 0.0 },
+            size: thins[0].max(thins[1]),
+            opacity: fades[0].max(fades[1]),
+        };
+    }
+    if i.speed_thickness != 0.0 {
+        b.set_setting("speed_size", -i.speed_thickness);
+    }
+    let [place, thickness, opacity, spacing, _] = i.jitter;
+    if place > 0.0 {
+        let control = jitter_control(&b, place);
+        b.set_setting("jitter_lateral", control);
+        b.set_setting("jitter_linear", control);
+    }
+    for (key, amount) in [("jitter_size", thickness), ("jitter_opacity", opacity), ("spacing_jitter", spacing)] {
+        if amount > 0.0 {
+            b.set_setting(key, amount);
+        }
+    }
+    let [hue, saturation, brightness] = i.colour_jitter;
+    for (key, amount) in [
+        ("stamp_hue", hue),
+        ("stamp_saturation", saturation),
+        ("stamp_lightness", brightness),
+        ("stamp_darkness", -brightness),
+    ] {
+        if amount > 0.0 {
+            b.set_setting(key, amount);
+        }
+    }
+    b
+}
+
+/// The least an ibisPaint brush's end thins or fades by that tapers it.
+const IBIS_LEAST_END: f32 = 0.005;
 
 /// A brush of a Clip Studio sub tool: its tip (an image, else round with its edge and roundness),
 /// spacing, angle and how it turns, size, opacity and flow, and its texture.
@@ -1374,8 +1648,8 @@ fn csp_paper(b: &mut Brush, t: &procraft_engine::csp::CspTexture) {
     // its thumbnail may be smaller than the picture
     let own = t.width.filter(|w| *w > 0).map_or(1.0, |w| w as f32 / ink.width.max(1) as f32);
     let depth = t.density.unwrap_or(1.0) * if t.emphasized { 2.0 } else { 1.0 };
-    let png = sized_gray_png(ink.width, ink.height, &ink.pixels);
-    paper(b, &[png], t.reverse, depth.min(1.0), t.scale.unwrap_or(1.0) * own);
+    let size = (ink.width as usize, ink.height as usize);
+    paper(b, size, &ink.pixels, t.reverse, depth.min(1.0), t.scale.unwrap_or(1.0) * own);
     if b.grain.source.is_none() {
         return;
     }
@@ -1436,20 +1710,21 @@ fn csp_ink(png: &[u8]) -> Option<procraft_engine::abr::AbrTip> {
     })
 }
 
-/// Gives `b` another app's texture as its grain, paper the stroke paints through: the first of
-/// `pngs` that lets paint through anywhere (one may be blank), dark letting it through if
-/// `inverted`, showing `depth` strongly, tiled at the picture's own size times `scale`. Nothing if
-/// none of them will do.
-fn paper(b: &mut Brush, pngs: &[Vec<u8>], inverted: bool, depth: f32, scale: f32) {
-    let found = pngs.iter().find_map(|png| {
-        let source = gray_texture(png, inverted).filter(|s| s.pixels.iter().any(|&v| v > 0))?;
-        Some((source, decode_picture(png)?.0))
-    });
-    if let Some((source, width)) = found {
+/// Gives `b` another app's texture as its grain, paper the stroke paints through: its grey
+/// `pixels`, `w` x `h`, dark letting paint through if `inverted`, showing `depth` strongly, tiled
+/// at the picture's own size times `scale`. Nothing if it lets paint through nowhere (or isn't
+/// `w` x `h`, or is bigger than a picture read may be).
+fn paper(b: &mut Brush, (w, h): (usize, usize), pixels: &[u8], inverted: bool, depth: f32, scale: f32) {
+    // (taken as they are: written out as a PNG, a big picture was read back whole twice, #548)
+    if w == 0 || h == 0 || w.checked_mul(h) != Some(pixels.len()) || pixels.len() > MOST_PNG_BYTES {
+        return;
+    }
+    let source = Source::new(gray_square((w, h, 1), pixels, inverted, TEXTURE_SIZE));
+    if let Some(source) = source.filter(|s| s.pixels.iter().any(|&v| v > 0)) {
         b.grain.image = None;
         b.grain.source = Some(source);
         b.grain.depth = depth.clamp(0.0, 1.0);
-        b.set_setting("grain_scale", width as f32 * scale / procraft_engine::studio::MAX_GRAIN_SCALE);
+        b.set_setting("grain_scale", w as f32 * scale / procraft_engine::studio::MAX_GRAIN_SCALE);
     }
 }
 
@@ -1649,9 +1924,8 @@ fn abr_paper(b: &mut Brush, t: &procraft_engine::abr::AbrTexture) {
     use procraft_engine::brush::PressureCurve;
     use procraft_engine::document::BlendMode;
     use procraft_engine::geom::Vec2;
-    let png = sized_gray_png(t.width, t.height, &t.pixels);
     let depth = t.depth.unwrap_or(1.0);
-    paper(b, &[png], t.invert, depth, t.scale.unwrap_or(1.0));
+    paper(b, (t.width as usize, t.height as usize), &t.pixels, t.invert, depth, t.scale.unwrap_or(1.0));
     if b.grain.source.is_none() {
         return;
     }
@@ -2036,7 +2310,7 @@ fn krita_paper(b: &mut Brush, t: &procraft_engine::krita::KritaTexture, speckled
             *v = (height.grain(f32::from(*v) / 255.0) * 255.0).round() as u8;
         }
     }
-    paper(b, &[sized_gray_png(w, h, &pixels)], false, t.strength, t.scale);
+    paper(b, (w as usize, h as usize), &pixels, false, t.strength, t.scale);
     if b.grain.source.is_none() {
         return;
     }
@@ -2330,6 +2604,7 @@ pub(crate) fn brush_from(file: &BrushFile) -> Brush {
     }
     b.notches = file.notches.clone();
     b.sliders = file.sliders;
+    b.pressures = file.pressures;
     // (a second's grain goes on stamp by stamp, by the grain's own tile, but from the file's
     // image at its own size, as the first's does)
     b.secondary = file.secondary.as_deref().map(|second| Box::new(brush_from(second)));
@@ -2353,7 +2628,7 @@ pub(crate) fn brush_from(file: &BrushFile) -> Brush {
         roughness: stock(&file.roughness),
     };
     // its own preview, if it can be shown
-    b.thumbnail = file.thumbnail.as_deref().filter(|t| thumbnail_pixels(t).is_some()).map(Into::into);
+    b.thumbnail = file.thumbnail.as_deref().filter(|t| own_thumbnail_pixels(t).is_some()).map(Into::into);
     // drawn by a plugin's brush engine, if one was
     b.engine = file.engine.as_ref().map(|(engine, data)| procraft_engine::brush::OutsideBrush {
         engine: engine.clone(),
@@ -2371,6 +2646,13 @@ pub(crate) fn brush_from(file: &BrushFile) -> Brush {
 
 /// A preview image (PNG) as premultiplied RGBA8, with its width and height; none if it can't be
 /// read.
+/// A brush's own preview's pixels (see [`thumbnail_pixels`]), none for the clear 1 × 1 stand-in a
+/// set file holds where no stroke could be drawn for it as it was written (a plugin's set, written
+/// with no GPU): shown as supplied, each such brush was blank in the library (Discord, 12-04).
+pub(crate) fn own_thumbnail_pixels(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    thumbnail_pixels(bytes).filter(|(w, h, rgba)| !(*w == 1 && *h == 1 && rgba.get(3) == Some(&0)))
+}
+
 pub(crate) fn thumbnail_pixels(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let (w, h, channels, buf) = decode_picture(bytes)?;
     let mut rgba = Vec::with_capacity(w * h * 4);
@@ -2417,6 +2699,62 @@ fn decode_png(bytes: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
     (w > 0 && h > 0).then_some((w, h, info.color_type.samples(), buf))
 }
 
+/// A picture's width and height and the most samples a pixel it decodes to (see
+/// [`decode_picture`]), from its header: a grey PNG grey with alpha, another PNG or a JPEG in
+/// colour with alpha (as any of them may be made). None if it's neither.
+fn picture_size(bytes: &[u8]) -> Option<(usize, usize, usize)> {
+    let word = |at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.get(12..16) == Some(b"IHDR") {
+        let samples = if matches!(bytes.get(25), Some(0 | 4)) { 2 } else { 4 };
+        return Some((word(16)? as usize, word(20)? as usize, samples));
+    }
+    let reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+    let (w, h) = reader.into_dimensions().ok()?;
+    Some((w as usize, h as usize, 4))
+}
+
+/// About the memory a picture takes decoded, with `beside` bytes a pixel more made of it while it
+/// is held (0 for one that isn't a picture).
+fn decoded_bytes(bytes: &[u8], beside: usize) -> usize {
+    picture_size(bytes).map_or(0, |(w, h, samples)| w.saturating_mul(h).saturating_mul(samples + beside))
+}
+
+/// About the most memory making a brush of `file` ([`brush_from`]) holds at once, by its pictures'
+/// headers: the biggest of them decoded (they are decoded one at a time), its preview with its
+/// colours beside it.
+fn decoding_bytes(file: &BrushFile) -> usize {
+    let texture = |t: &Texture| match t {
+        Texture::Image { bytes, .. } => decoded_bytes(bytes, 0),
+        _ => 0,
+    };
+    let preview = file.thumbnail.as_deref().map_or(0, |p| decoded_bytes(p, 4));
+    let makers = [&file.author_picture, &file.signature].into_iter().flatten().map(|p| decoded_bytes(p, 0));
+    [texture(&file.shape), texture(&file.grain), texture(&file.metallic), texture(&file.roughness), preview]
+        .into_iter()
+        .chain(makers)
+        .chain(file.secondary.as_deref().map(decoding_bytes))
+        .max()
+        .unwrap_or(0)
+}
+
+/// About the most memory making a brush of Krita preset `k` ([`krita_brush`]) holds at once, by
+/// its pictures' headers: its tip decoded, its grey kept beside it; its texture's picture decoded,
+/// its mask beside it; and its masking brush's.
+fn krita_decoding_bytes(k: &procraft_engine::krita::KritaBrush) -> usize {
+    use procraft_engine::krita::{KritaPicture, KritaTip};
+    let tip = match &k.tip {
+        KritaTip::Round { .. } => 0,
+        KritaTip::Image(t) => t.pixels.len(),
+        KritaTip::Png(png) => decoded_bytes(png, 1),
+    };
+    let texture = k.texture.as_ref().map_or(0, |t| match &t.picture {
+        KritaPicture::Encoded(picture) => decoded_bytes(picture, 1),
+        KritaPicture::Grey(g) => g.pixels.len(),
+    });
+    let masking = k.masking.as_ref().map_or(0, |m| krita_decoding_bytes(&m.brush));
+    tip.saturating_add(texture).saturating_add(masking)
+}
+
 /// The shape for a file's: its image, or our nearest, or the round tip at a hardness.
 pub(crate) fn shape_for(t: &Texture) -> (Option<u32>, Option<Source>, Option<f32>) {
     match t {
@@ -2428,8 +2766,17 @@ pub(crate) fn shape_for(t: &Texture) -> (Option<u32>, Option<Source>, Option<f32
                 (Some(shape::GRAINY_DISC), None, None)
             }
         },
-        Texture::Stock { name, inverted } => drawn_shape(&shape_stand_in(name, *inverted)),
-        Texture::Drawn(s) => drawn_shape(s),
+        Texture::Stock { name, inverted } => stock_shape_for(&shape_stand_in(name, *inverted)),
+        Texture::Drawn(s) => stock_shape_for(s),
+    }
+}
+
+fn stock_shape_for(s: &StandIn) -> (Option<u32>, Option<Source>, Option<f32>) {
+    if let Some(source) = stock_images::source(s.key, s.inverted) {
+        let hardness = if let Pick::Round(h) = s.pick { Some(h) } else { None };
+        (None, Some(source), hardness)
+    } else {
+        drawn_shape(s)
     }
 }
 
@@ -2632,40 +2979,68 @@ const EVEN_PREVIEW: f32 = 0.95;
 /// says nothing of its grain.
 const OPAQUE_PREVIEW: f32 = 0.99;
 
-/// The grain for a file's: its image, or our nearest, or none. A stock grain whose name says nothing
-/// we know stands in as a dark speckle if the brush's own preview (`preview`, a PNG) draws faintly,
-/// as none if its middle draws evenly, else as a light mottle, as most stock grains are.
+/// The grain for a file's: its image, or our nearest. A file with no grain to show (none named or
+/// carried, or a picture that can't be read) has the blank grain, white all over, as it does when
+/// it names it: its grain blend mode still combines it with the shape (a white grain dodged paints
+/// in full), so it is never left out. A stock grain whose name says nothing we know stands in as a
+/// dark speckle if the brush's own preview (`preview`, a PNG) draws faintly, as the blank grain if
+/// its middle draws evenly, else as a light mottle, as most stock grains are.
 pub(crate) fn grain_for(t: &Texture, preview: Option<&[u8]>) -> (Option<u32>, Option<Source>) {
     match t {
-        Texture::None => (None, None),
+        Texture::None => blank_grain(false),
         Texture::Image { bytes, inverted } => match gray_texture(bytes, *inverted) {
             Some(s) => (None, Some(s)),
-            None => (Some(grain::PAPER), None),
+            None => {
+                log::warn!("a brush file's grain can't be read: drawing with a blank one");
+                blank_grain(*inverted)
+            }
         },
-        Texture::Stock { name, inverted } => drawn_grain(&grain_stand_in(name, *inverted, preview)),
-        Texture::Drawn(s) => drawn_grain(s),
+        Texture::Stock { name, inverted } => {
+            let s = grain_stand_in(name, *inverted, preview);
+            let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+            if !name.to_ascii_lowercase().contains("blank")
+                && let Some(source) = stock_images::source(s.key, s.inverted)
+            {
+                return (None, Some(source));
+            }
+            drawn_grain(&s)
+        }
+        Texture::Drawn(s) => {
+            if s.pick != Pick::Blank
+                && let Some(source) = stock_images::source(s.key, s.inverted)
+            {
+                (None, Some(source))
+            } else {
+                drawn_grain(s)
+            }
+        }
     }
 }
 
-/// Our stand-in for the stock grain a brush file names `name`, chosen by what its name says (none
-/// for a blank one); one whose name says nothing we know by the brush's own preview (`preview`, a
-/// PNG): a dark speckle if it draws faintly, none if its middle draws evenly, else a light mottle.
+/// Our stand-in for the stock grain a brush file names `name`, chosen by what its name says (the
+/// blank grain for a blank one); one whose name says nothing we know by the brush's own preview
+/// (`preview`, a PNG): a dark speckle if it draws faintly, the blank grain if its middle draws
+/// evenly, else a light mottle.
 pub(crate) fn grain_stand_in(name: &str, inverted: bool, preview: Option<&[u8]>) -> StandIn {
     let n = name.to_lowercase();
     let unknown = || match preview.and_then(preview_look) {
-        Some(PreviewLook::Faint) => Some(grain::SPECKLED),
-        // about white: as good as none
-        Some(PreviewLook::Even) => None,
-        _ => Some(grain::MOTTLED),
+        Some(PreviewLook::Faint) => Pick::Ours(Some(grain::SPECKLED)),
+        // about white
+        Some(PreviewLook::Even) => Pick::Blank,
+        _ => Pick::Ours(Some(grain::MOTTLED)),
     };
-    let image = if n.contains("blank") { None } else { named_grain(&n).map_or_else(unknown, Some) };
-    StandIn { pick: Pick::Ours(image), key: textures::stock_key(name), inverted }
+    let pick =
+        if n.contains("blank") { Pick::Blank } else { named_grain(&n).map_or_else(unknown, |g| Pick::Ours(Some(g))) };
+    StandIn { pick, key: textures::stock_key(name), inverted }
 }
 
 /// The source a file's metalness or roughness is painted through: its image, or our nearest grain
 /// to a stock image it names, or none (the amount all over) for one it can't show or names in
 /// words we don't know.
 pub(crate) fn material_for(t: &Texture) -> (Option<u32>, Option<Source>) {
+    if let Some(source) = stock_images::material(t) {
+        return (None, Some(source));
+    }
     match t {
         Texture::None => (None, None),
         Texture::Image { bytes, inverted } => (None, gray_texture(bytes, *inverted)),
@@ -2729,6 +3104,9 @@ fn named_grain(n: &str) -> Option<u32> {
         (&["scale"], grain::SCALES),
         (&["hex", "honeycomb"], grain::HEXAGONS),
         (&["leather", "skin"], grain::LEATHER),
+        // bark chips heaped every way, of every size (not a trunk's furrows): stood in as the
+        // noise of the stock image's own octaves
+        (&["brush-preset-bark"], grain::WASH),
         (&["bark"], grain::BARK),
         (&["rust"], grain::RUST),
         (&["scratch"], grain::SCRATCHES),
@@ -2756,7 +3134,11 @@ fn gray_texture(bytes: &[u8], inverted: bool) -> Option<Source> {
 /// What the image of a brush file's grain gives it beyond `source`: its width, and the image at up
 /// to [`FULL_GRAIN_MOST`] a side if it has more than `source` holds.
 fn grain_file_for(t: &Texture, source: Option<&Source>) -> Option<GrainFile> {
-    let (Texture::Image { bytes, inverted }, Some(source)) = (t, source) else { return None };
+    let source = source?;
+    if let Some(width) = stock_images::width_of(source) {
+        return Some(GrainFile { source: source.id, width, full: None });
+    }
+    let Texture::Image { bytes, inverted } = t else { return None };
     let (w, h, channels, buf) = decode_picture(bytes)?;
     Some(GrainFile { source: source.id, width: w as u32, full: full_image((w, h, channels), &buf, *inverted) })
 }
@@ -2864,6 +3246,53 @@ pub(crate) fn grain_pixels(b: &Brush) -> Option<Vec<u8>> {
     b.grain.image.and_then(textures::grain_image).map(|g| g.pixels)
 }
 
+/// The most scale a brush file's grain has: its slider's end, the tile 16 times the picture's width
+/// (over root two, fixed to the canvas).
+const MOST_FILE_GRAIN_SCALE: f32 = 16.0;
+
+/// The side a grain picture of ours ([`TEXTURE_SIZE`] a side) is written at for `brush`: doubled
+/// (up to [`FULL_GRAIN_MOST`]) while a grain fixed to the canvas tiles so widely that the most
+/// scale a file has couldn't keep its tile at the picture's width (a stock grain's stand-in tiles
+/// as widely as the stock picture it stands in for: Quicksilver's 4039 px tile came back 2896 px).
+fn written_grain_side(brush: &Brush) -> u32 {
+    let mut side = TEXTURE_SIZE;
+    if brush.grain.mode == procraft_engine::brush::GrainMode::Texturized && brush.grain_file_now().is_some() {
+        let tile = brush.grain_tile();
+        while side < FULL_GRAIN_MOST && tile * std::f32::consts::SQRT_2 / side as f32 > MOST_FILE_GRAIN_SCALE {
+            side *= 2;
+        }
+    }
+    side as u32
+}
+
+/// A grain picture of ours, `pixels` ([`TEXTURE_SIZE`] a side, tiling), as a file is to have it
+/// for `brush` (see [`written_grain_side`]): drawn bigger, read between its pixels as a tiled grain
+/// is. Its side and pixels.
+fn written_grain(brush: &Brush, pixels: Vec<u8>) -> (u32, Vec<u8>) {
+    let n = TEXTURE_SIZE;
+    let side = written_grain_side(brush) as usize;
+    if side <= n || pixels.len() != n * n {
+        return (n as u32, pixels);
+    }
+    let k = (side / n) as f32;
+    let at = |x: isize, y: isize| {
+        let (x, y) = (x.rem_euclid(n as isize) as usize, y.rem_euclid(n as isize) as usize);
+        f32::from(pixels.get(y * n + x).copied().unwrap_or(0))
+    };
+    let bigger = (0..side * side)
+        .map(|i| {
+            let (x, y) = (((i % side) as f32 + 0.5) / k - 0.5, ((i / side) as f32 + 0.5) / k - 0.5);
+            let (x0, y0) = (x.floor(), y.floor());
+            let (tx, ty) = (x - x0, y - y0);
+            let (x0, y0) = (x0 as isize, y0 as isize);
+            let top = at(x0, y0) * (1.0 - tx) + at(x0 + 1, y0) * tx;
+            let bottom = at(x0, y0 + 1) * (1.0 - tx) + at(x0 + 1, y0 + 1) * tx;
+            (top * (1.0 - ty) + bottom * ty).round().clamp(0.0, 255.0) as u8
+        })
+        .collect();
+    (side as u32, bigger)
+}
+
 /// A metalness or roughness source as an image, if it has one.
 pub(crate) fn material_pixels(m: &MaterialSource) -> Option<Vec<u8>> {
     if let Some(s) = &m.source {
@@ -2925,13 +3354,13 @@ mod tests {
         // light refracted through water (the stock Water brush's grain, and the water brushes
         // people make from it): our caustics, a web of bright lines on the dark. Its name said
         // nothing we knew, so it stood in as the dark speckle a faint preview takes
-        let stock = |name: &str| Texture::Stock { name: name.into(), inverted: false };
-        let (image, source) = grain_for(&stock("Brush-Artery-Refract.png"), None);
+        let stand_in = |name| drawn_grain(&grain_stand_in(name, false, None));
+        let (image, source) = stand_in("Brush-Artery-Refract.png");
         assert_eq!(image, Some(grain::CAUSTICS));
         assert!(source.is_some());
         assert_eq!(named_grain("pool-caustics.png"), Some(grain::CAUSTICS));
         // the sea's ripples running across (the stock Oceans brush's): our wood's rings, not a speckle
-        assert_eq!(grain_for(&stock("Brush-Artery-Ocean.jpg"), None).0, Some(grain::WOOD));
+        assert_eq!(stand_in("Brush-Artery-Ocean.jpg").0, Some(grain::WOOD));
         assert_eq!(named_grain("ripples.png"), Some(grain::WOOD));
         // its foam is no ripple: it goes by its preview as before
         assert_ne!(named_grain("ocean-foam.jpg"), Some(grain::WOOD));
@@ -2952,14 +3381,14 @@ mod tests {
     #[test]
     fn an_oil_painted_canvas_stands_in_as_its_own_noise_not_a_weave() {
         // painted over, its weave doesn't show: its own octaves of noise, measured, not our canvas
-        let stock = |name: &str| Texture::Stock { name: name.into(), inverted: false };
-        let (image, source) = grain_for(&stock("Oil-Canvas.jpg"), None);
+        let stand_in = |name| drawn_grain(&grain_stand_in(name, false, None));
+        let (image, source) = stand_in("Oil-Canvas.jpg");
         assert_eq!(image, Some(grain::WASH));
         assert!(textures::stock_grain_octaves("Oil-Canvas.jpg").is_some() && source.is_some());
         // one whose weave shows keeps it
-        assert_eq!(grain_for(&stock("Raw-Canvas.jpg"), None).0, Some(grain::ROUGH_CANVAS));
+        assert_eq!(stand_in("Raw-Canvas.jpg").0, Some(grain::ROUGH_CANVAS));
         // a daisy's long narrow petals, not our rounder flower's
-        assert_eq!(shape_for(&stock("Brush-Artery-Flower.jpg")).0, Some(shape::DAISY));
+        assert_eq!(drawn_shape(&shape_stand_in("Brush-Artery-Flower.jpg", false)).0, Some(shape::DAISY));
     }
 
     #[test]
@@ -2981,13 +3410,12 @@ mod tests {
     fn stock_flicks_a_spike_and_stubble_stand_in_as_drawn_to_them() {
         // splashes, one fine line, short hairs: our drawings of them, taking the pictures' tones
         // but not the marks put on a shape of ours standing in for one we know less of
-        let stock = |name: &str| Texture::Stock { name: name.into(), inverted: false };
         for (name, want) in [
             ("Brush-Artery-Water-Flicks.jpg", shape::FLICKS),
             ("Brush-Preset-Spike.png", shape::SPINDLE),
             ("Brush-Artery-Stubble.jpg", shape::STUBBLE),
         ] {
-            let (image, source, _) = shape_for(&stock(name));
+            let (image, source, _) = drawn_shape(&shape_stand_in(name, false));
             assert_eq!(image, Some(want), "{name}");
             assert!(textures::drawn_to_stock(want) && source.is_some(), "{name}");
         }
@@ -3537,6 +3965,37 @@ mod tests {
         assert_eq!(second.setting("pressure_flow"), 0.0);
     }
 
+    /// Whether a grain (as [`grain_for`] gives it) is a plain image all `value`: none of ours, a
+    /// picture of its own of that one value throughout.
+    fn plain_grain(grain: &(Option<u32>, Option<Source>), value: u8) -> bool {
+        grain.0.is_none() && grain.1.as_ref().is_some_and(|s| s.pixels.iter().all(|&v| v == value))
+    }
+
+    #[test]
+    fn a_grain_with_nothing_to_show_is_the_blank_grain_white_all_over() {
+        // the stock blank grain by its name, none at all, a picture that can't be read: white
+        let blank = |inverted| Texture::Stock { name: "Brush-Preset-Blank.png".into(), inverted };
+        let unreadable = |inverted| Texture::Image { bytes: b"not a picture".to_vec(), inverted };
+        for t in [blank(false), Texture::None, unreadable(false)] {
+            assert!(plain_grain(&grain_for(&t, None), 255), "{t:?}");
+        }
+        // inverted (as the grain is read through, whatever it is): black
+        for t in [blank(true), unreadable(true)] {
+            assert!(plain_grain(&grain_for(&t, None), 0), "{t:?}");
+        }
+        // each the same picture, drawn once for every brush that has it
+        let (Some(a), Some(b)) = (grain_for(&Texture::None, None).1, grain_for(&blank(false), None).1) else {
+            panic!("no grain")
+        };
+        assert_eq!(a.id, b.id);
+        assert!(procraft_engine::brush::Pixels::same(&a.pixels, &b.pixels));
+        // a file's own white picture is white too, and its metalness and roughness on the blank
+        // image stay the amount all over
+        let white = Texture::Image { bytes: crate::project::rgba_png(8, 8, &[255; 256]), inverted: false };
+        assert!(plain_grain(&grain_for(&white, None), 255));
+        assert_eq!(material_for(&blank(false)), (None, None));
+    }
+
     #[test]
     fn stock_names_find_our_nearest() {
         // a hard tip: our disc as its picture; a medium one, the round tip by its hardness
@@ -3548,8 +4007,7 @@ mod tests {
             (None, None, Some(0.5))
         );
         // the small point: our soft dot, not a square of grain
-        let (image, source, hardness) =
-            shape_for(&Texture::Stock { name: "Brush-Small-Point.png".into(), inverted: false });
+        let (image, source, hardness) = drawn_shape(&shape_stand_in("Brush-Small-Point.png", false));
         assert_eq!((image, hardness), (None, None));
         assert!(*source.unwrap().pixels == textures::point_at(TEXTURE_SIZE));
         assert_eq!(shape_for(&Texture::Stock { name: "Soft.png".into(), inverted: false }).0, Some(shape::SOFT_ROUND));
@@ -3568,7 +4026,7 @@ mod tests {
         assert_eq!(shape("Old-Square-Dots.jpg"), Some(shape::STOCK_SQUARE_DOTS));
         // a stock blot keeps its drops close, not ours that are pushed out for stamps that turn
         assert_eq!(shape("Old-Ink-Blot.jpg"), Some(shape::STOCK_BLOT));
-        assert_eq!(grain_for(&Texture::Stock { name: "Blank.png".into(), inverted: false }, None), (None, None));
+        assert!(plain_grain(&grain_for(&Texture::Stock { name: "Blank.png".into(), inverted: false }, None), 255));
         assert_eq!(
             grain_for(&Texture::Stock { name: "Old-Canvas.jpg".into(), inverted: false }, None).0,
             Some(grain::ROUGH_CANVAS)
@@ -3593,7 +4051,7 @@ mod tests {
             let px: Vec<u8> = (0..60 * 30).flat_map(|i| [alpha(i); 4]).collect();
             crate::project::rgba_png(60, 30, &px)
         };
-        assert_eq!(grain_for(&mystery, Some(&stroke(&|_| 220))).0, None);
+        assert!(plain_grain(&grain_for(&mystery, Some(&stroke(&|_| 220))), 255));
         assert_eq!(grain_for(&mystery, Some(&stroke(&|i| if i % 3 == 0 { 120 } else { 240 }))).0, Some(grain::MOTTLED));
         assert_eq!(
             grain_for(&Texture::Stock { name: "Munched-Paper.png".into(), inverted: false }, None).0,
@@ -4294,6 +4752,59 @@ mod tests {
         assert_eq!(*back.pixels, textures::grains()[3].pixels);
     }
 
+    /// Another app's texture taken as its grey pixels is the grain it was when it was written out
+    /// as a PNG and read back (which read a big picture back whole twice, #548): the same pixels,
+    /// depth and scale, for pictures smaller and bigger than the grain, inverted or not; and none
+    /// where it lets no paint through, or isn't the size it says.
+    #[test]
+    fn a_texture_taken_as_its_pixels_is_the_grain_its_picture_was() {
+        // the way it was: a PNG of the pixels, read back for the grain and again for its width
+        fn by_png(b: &mut Brush, (w, h): (usize, usize), pixels: &[u8], inverted: bool, depth: f32, scale: f32) {
+            let png = sized_gray_png(w as u32, h as u32, pixels);
+            let source = gray_texture(&png, inverted).filter(|s| s.pixels.iter().any(|&v| v > 0));
+            if let Some((source, width)) = source.zip(decode_picture(&png).map(|p| p.0)) {
+                b.grain.image = None;
+                b.grain.source = Some(source);
+                b.grain.depth = depth.clamp(0.0, 1.0);
+                b.set_setting("grain_scale", width as f32 * scale / procraft_engine::studio::MAX_GRAIN_SCALE);
+            }
+        }
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut noise = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    // (never blank, nor blank inverted: 1 to 254)
+                    ((x >> 32) % 254 + 1) as u8
+                })
+                .collect()
+        };
+        let mut cases: Vec<((usize, usize), Vec<u8>)> =
+            [(1, 1), (3, 5), (255, 256), (256, 256), (700, 300), (513, 2048)]
+                .map(|(w, h)| ((w, h), noise(w * h)))
+                .into();
+        // blank either way, and pictures that aren't the size they say
+        cases.extend([((64, 64), vec![0; 64 * 64]), ((64, 64), vec![255; 64 * 64])]);
+        cases.extend([((0, 8), vec![]), ((8, 0), vec![]), ((8, 8), vec![9; 63]), ((8, 8), vec![9; 65])]);
+        let mut grained = 0;
+        for ((w, h), pixels) in &cases {
+            for inverted in [false, true] {
+                let (mut ours, mut was) = (Brush::round_pen(), Brush::round_pen());
+                paper(&mut ours, (*w, *h), pixels, inverted, 0.7, 1.5);
+                by_png(&mut was, (*w, *h), pixels, inverted, 0.7, 1.5);
+                let source = |b: &Brush| b.grain.source.as_ref().map(|s| (s.id, s.pixels.to_vec()));
+                assert_eq!(source(&ours), source(&was), "{w} x {h}, inverted {inverted}");
+                assert_eq!(ours.setting("grain_scale"), was.setting("grain_scale"), "{w} x {h}");
+                assert_eq!(ours, was, "{w} x {h}, inverted {inverted}");
+                grained += usize::from(ours.grain.source.is_some());
+            }
+        }
+        // the noise both ways, and each blank one the way it lets paint through
+        assert_eq!(grained, 6 * 2 + 2);
+    }
+
     #[test]
     fn a_brush_file_s_jpeg_is_read_as_its_image_not_taken_for_a_bad_one() {
         // a bright disc on black
@@ -4597,8 +5108,11 @@ mod tests {
         assert!((curves.through(PressureCurve::Flow, 0.0) - 0.2).abs() < 0.01);
         assert!((curves.at(PressureCurve::OpacityJitter, 0.0) - 1.0).abs() < 0.01);
         assert!(curves.at(PressureCurve::OpacityJitter, 1.0) < 0.01);
-        // the soft tip: our soft round, not a hard one
-        assert_eq!(b.shape.image, Some(shape::SOFT_ROUND));
+        assert_eq!(b.shape.image, None);
+        let source = b.shape.source.unwrap();
+        assert_eq!(source.stand_in_for, Some(textures::stock_key("Brush-Preset-Soft.png")));
+        let n = TEXTURE_SIZE;
+        assert!(source.pixels[n / 2 * n + n / 2] > source.pixels[0]);
     }
 
     /// A stamp's opacity under a pen pressing `p` (upright, slow, nothing fallen off) as the
@@ -4689,6 +5203,103 @@ mod tests {
         }
     }
 
+    /// #553 (imported watercolour brushes blended and showed through wrongly): every stock brush
+    /// that paints wet or glazes, shared as a file and brought back, keeps every setting its file
+    /// holds (the wet mix, rendering, blend modes, flow, wet and burnt edges and the rest) and its
+    /// sizes, and still paints wet or glazes as it did. Two are written changed on purpose and
+    /// checked by what they keep: a grain fixed to the canvas, its scale over the width of the
+    /// picture written (see `as_written`), keeps its tile; our round tip, written as a picture
+    /// inside a bigger square, its most size grown to match, is as wide where half covered (as
+    /// `a_soft_round_brush_shared_and_brought_back_is_as_wide_and_as_soft` has it).
+    #[test]
+    fn wet_and_glazing_stock_brushes_shared_and_brought_back_keep_their_settings() {
+        let s = CanvasSession::new(32, 32);
+        let plain = Brush::round_pen().setting("rendering_mode");
+        let wet: Vec<(u32, u32, Brush)> = {
+            let st = s.shared.lock();
+            st.library
+                .iter()
+                .enumerate()
+                .flat_map(|(set, l)| {
+                    l.brushes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| b.mixes_wet() || b.setting("rendering_mode") != plain)
+                        .map(move |(i, b)| (set as u32, i as u32, b.clone()))
+                })
+                .collect()
+        };
+        assert!(wet.len() > 20, "{} wet or glazing stock brushes", wet.len());
+        // every one shared before any comes back: the first brought back makes the "Imported" set
+        // at the top of the library, moving the stock sets down one
+        let files: Vec<(&Brush, Vec<u8>)> = wet
+            .iter()
+            .map(|(set, index, was)| {
+                let file = s.brush_as_file(*set, *index);
+                (was, file.unwrap_or_else(|| panic!("{} (set {set}, brush {index}) not shared", was.name)))
+            })
+            .collect();
+        let (mut off, mut rounds, mut tiles) = (Vec::new(), Vec::new(), 0);
+        for (was, file) in files {
+            let keys = brushfile::read(&file).unwrap_or_else(|| panic!("{}'s file not read", was.name)).settings;
+            let back_set = s
+                .import_any_brushes(file, Some("Wet.brush".into()), 0)
+                .unwrap_or_else(|| panic!("{} not brought back", was.name));
+            let back = s.shared.lock().library[back_set as usize].brushes[0].clone();
+            let tiled = was.grain.mode == GrainMode::Texturized && was.grain_file_now().is_some();
+            for (key, _) in &keys {
+                let (a, b) = (was.setting(key), back.setting(key));
+                if (a - b).abs() > 2e-3 && !(tiled && key == "grain_scale") {
+                    off.push(format!("{}: {key} {a} -> {b}", was.name));
+                }
+            }
+            if tiled {
+                let (a, b) = (was.grain_tile(), back.grain_tile());
+                tiles += 1;
+                if (a - b).abs() > a * 1e-2 {
+                    off.push(format!("{}: grain tile {a} -> {b} px", was.name));
+                }
+            }
+            let (was_width, back_width) = if was.round_tip() {
+                // where its stamp is half covered, at its most size: the round tip's edge fades
+                // from its hardness's share of its radius out; brought back, the picture's middle row
+                let n = TEXTURE_SIZE;
+                let covered = back.shape.source.as_ref().map_or(0.0, |source| {
+                    let pixels = source.pixels.to_vec();
+                    pixels.get(n * (n / 2)..n * (n / 2 + 1)).map_or(0, |row| row.iter().filter(|&&v| v >= 128).count())
+                        as f32
+                        / n as f32
+                });
+                rounds.push(format!("{} {:.3}", was.name, back.biggest() / was.biggest()));
+                (was.biggest() * (1.0 + was.hardness) / 2.0, back.biggest() * covered)
+            } else {
+                (was.biggest(), back.biggest())
+            };
+            let tolerance = if was.round_tip() { 3e-2 } else { 1e-3 };
+            if (was_width - back_width).abs() > was_width * tolerance
+                || was.mixes_wet() != back.mixes_wet()
+                || was.laid_in_place() != back.laid_in_place()
+            {
+                off.push(format!(
+                    "{}: width {was_width} -> {back_width} px, wet {} -> {}, in place {} -> {}",
+                    was.name,
+                    was.mixes_wet(),
+                    back.mixes_wet(),
+                    was.laid_in_place(),
+                    back.laid_in_place()
+                ));
+            }
+        }
+        println!(
+            "{} wet or glazing stock brushes shared and brought back ({tiles} with grains fixed to the canvas, round tips' \
+             most sizes grown: {}); {} changes",
+            wet.len(),
+            rounds.join(", "),
+            off.len()
+        );
+        assert!(off.is_empty(), "{}", off.join("\n"));
+    }
+
     #[test]
     fn a_soft_round_brush_shared_and_brought_back_is_as_wide_and_as_soft() {
         // a stock brush drawn with our round tip at a medium hardness: its file's shape is that
@@ -4723,5 +5334,330 @@ mod tests {
             back_half / was_half
         );
         assert!((back_half / was_half - 1.0).abs() < 0.02, "{back_half} against {was_half}");
+    }
+
+    /// ibisPaint brushes' QR codes users shared, as their bytes (base64). "Sketch Pencil", 14.0.2:
+    /// thinning to nothing and fading at its end, half opaque, its pressure on its opacity half.
+    const IBIS_SKETCH_PENCIL: &str = "SVBCWgACIuJjZGBiYmBgjGcAkgwM6kJA4qijWlqa0wcGBrsdgW9AovYNDAw2yte5QGxbnzNn7YH0CgUhWRANk0cG6HxiALoeu5kzZwEpgQ0vLM0yj96+0vIlxGHipyo3kNhSfwbHlQ+jWflVjyR/vF3iycAbnJ1akpyhEJCal5yZA9L+Hwjsoc51WIDVRkxj0MB+/xhN24fu6yA8JhQH2hsk+YEEYU5Hcj42MaB7/s0EAA==";
+    /// "XD Line", 10.1.0: no ends, no pressure.
+    const IBIS_XD_LINE: &str = "SVBCWgABhwRjZGBiYmBglGUAkgwM2tJAgsXhAAOD4wIGBvsGVAwCNsrXuUDsFQoCogw4AEwtKQBdjwOEL7DUn8Fx5cNoVn7VI8kfb5d4YhVjj3BR8MnMSwXp+A8E9kDa1ufMWYcFWO3CZihe8P//v9sA";
+    /// "manga lineart (pen pressure)", 14.1.0: its thickness by pressure, thinner when fast.
+    const IBIS_MANGA_LINEART: &str = "SVBCWgACI0RjZGBiYmBgnMgAJBkY1EVBpMNmY2PHBQxw4ADFzpYMDDbK17nsGxgYXigIyILkQGx0gE0MHeznOXMWnx4HCCXwwfYL70wJx3BB2XnXthf8XAgSW+rP4LjyYTQrv+qR5I+3SzwZ5HMT89ITFXIy81ITi0oUNApS8xQKilKLi0uLUjUfzVkBMuk/ENgDaVufM2cdFjBgA5gGo3tMcuYsBI8JRc4uSmYNTBDkGSQPYRPD4IPNOHPmLAhD3PsvHQA=";
+    /// "Scattered Flowers", 13.1.9: scattered far.
+    const IBIS_FLOWERS: &str = "SVBCWgAB/D1jZGBiYmBgdGEAkgwM6slA4pJjtLGxswkDg30DKnbawsBgyyq3A8ReoSAky4ADgOQdplQ9xCWPSw8WvsCGF5ZmmUdvX2n5EuIw8VOVG0hsqT+D48qH0az8qkeSP94u8WSQC05OLClJLUpNUXDLyS9PLSpWeLtg39tdK94u2PN2zx6QQf+BwB5I2/qcOeuwAKsTMM1FA/v5YzSRuCgutjdI8vv//98WAA==";
+    /// A brush keeping its base brush's name, 14.0.0: fading in and out.
+    const IBIS_NAMELESS: &str = "SVBCWgACIuBjZGBiYmBgDGAAkgwM6oJAQsdxAQOD0wcGBvsGCLZRvs4Fwk5bGBjsfM6ctZecOWuFAgNILVyNPQMCgPikAnQ9UL7AUxNfPwaxxK9n197YFt2kHQQSW+rP4LjyYTQrv+qR5I+3SzxBCv8DAcgNtkD3OSzAagVWfbgBEwrPLrPiKkwQ5mdkhWhiQPf8WwEA";
+
+    fn ibis_code(base64: &str) -> Vec<u8> {
+        procraft_engine::base64::decode(base64).unwrap()
+    }
+
+    fn ibis(base64: &str) -> Brush {
+        ibis_brush(&procraft_engine::ibis::read_code(&ibis_code(base64)).unwrap())
+    }
+
+    /// A picture of `codes` side by side, each 4 pixels a module, black on a white ground with room
+    /// around them: its width, height and grey pixels.
+    fn ibis_picture(codes: &[&[u8]]) -> (u32, u32, Vec<u8>) {
+        let drawn: Vec<qrcode::QrCode> =
+            codes.iter().map(|c| qrcode::QrCode::with_error_correction_level(c, qrcode::EcLevel::M).unwrap()).collect();
+        let (scale, margin) = (4, 16);
+        let side = drawn.iter().map(|q| q.width()).max().unwrap() * scale;
+        let (w, h) = (margin + drawn.len() * (side + margin), side + 2 * margin);
+        let mut pixels = vec![255u8; w * h];
+        for (k, q) in drawn.iter().enumerate() {
+            let left = margin + k * (side + margin);
+            for y in 0..q.width() * scale {
+                for x in 0..q.width() * scale {
+                    if q[(x / scale, y / scale)] == qrcode::Color::Dark {
+                        pixels[(margin + y) * w + left + x] = 0;
+                    }
+                }
+            }
+        }
+        (w as u32, h as u32, pixels)
+    }
+
+    fn set_of(read: Option<ReadBrushes>) -> (String, Vec<String>) {
+        match read {
+            Some(ReadBrushes::Set { name, brushes, .. }) => (name, brushes.into_iter().map(|b| b.name).collect()),
+            _ => panic!("not a set"),
+        }
+    }
+
+    #[test]
+    fn a_picture_of_ibis_brushes_codes_comes_in_as_a_set_of_them() {
+        let (sketch, manga) = (ibis_code(IBIS_SKETCH_PENCIL), ibis_code(IBIS_MANGA_LINEART));
+        let (w, h, grey) = ibis_picture(&[&sketch, &manga]);
+        let named = ["Sketch Pencil", "manga lineart (pen pressure)\u{2728}"];
+        // a PNG, by any name
+        let png = sized_gray_png(w, h, &grey);
+        assert_eq!(
+            set_of(read_any_brushes(&png, Some("shared.png".into()))),
+            ("shared".to_owned(), named.map(String::from).to_vec())
+        );
+        assert_eq!(set_of(read_any_brushes(&png, None)).1, named);
+        // in colour, its ground see-through (and black where it is)
+        let mut rgba = Vec::new();
+        let mut encoder = png::Encoder::new(&mut rgba, w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let clear: Vec<u8> =
+            grey.iter().flat_map(|&v| if v < 128 { [30, 20, 60, 255] } else { [0, 0, 0, 0] }).collect();
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&clear).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(set_of(read_any_brushes(&rgba, Some("clear.png".into()))).1, named);
+        // a JPEG, as a photo is sent
+        let mut jpeg = Vec::new();
+        let rgb: Vec<u8> = grey.iter().flat_map(|&v| [v, v, v]).collect();
+        image::ImageEncoder::write_image(
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 70),
+            &rgb,
+            w,
+            h,
+            image::ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+        assert_eq!(set_of(read_any_brushes(&jpeg, Some("photo.jpg".into()))).1, named);
+    }
+
+    #[test]
+    fn a_picture_without_ibis_brushes_codes_brings_none() {
+        let white = sized_gray_png(64, 64, &[255; 64 * 64]);
+        assert!(read_any_brushes(&white, Some("white.png".into())).is_none());
+        // a code of something else
+        let (w, h, grey) = ibis_picture(&[b"https://example.com/"]);
+        assert!(read_any_brushes(&sized_gray_png(w, h, &grey), Some("link.png".into())).is_none());
+    }
+
+    #[test]
+    fn an_ibis_brush_starts_at_its_thickness_and_opacity_and_tapers_as_far_as_its_ends_go() {
+        let b = ibis(IBIS_SKETCH_PENCIL);
+        assert_eq!(b.name, "Sketch Pencil");
+        assert!(b.round_tip());
+        let [size, opacity] = b.sliders[0].unwrap();
+        assert!((b.diameter(size) - 10.4).abs() < 0.01, "{}", b.diameter(size));
+        // fully opaque, each stamp at half (its pattern's opacity)
+        assert!((b.opacity(opacity) - 1.0).abs() < 1e-4);
+        assert!((b.flow - 0.5).abs() < 1e-4);
+        assert!((b.min_size - 0.3).abs() < 1e-4 && b.max_size <= 120.0);
+        assert!((b.spacing - Brush::spacing_within_reach(0.05)).abs() < 1e-6);
+        // thinning to 36% at its start and to nothing at its end, fading to 1% there: both ends
+        // thin and fade as far as the end that goes furthest, over our pen's lengths
+        let pen = Brush::round_pen();
+        for (t, own) in [(&b.pen_taper, &pen.pen_taper), (&b.touch_taper, &pen.touch_taper)] {
+            assert_eq!((t.start, t.end), (own.start, own.end));
+            assert!((t.size - 1.0).abs() < 1e-6 && (t.opacity - 0.99).abs() < 1e-4);
+        }
+        // its thickness half by pressure, its opacity not
+        assert!((b.pressure_size - 0.5).abs() < 1e-6);
+        assert_eq!(b.pressure_opacity, 0.0);
+
+        // a brush as thick and opaque at its ends as in its middle has no taper
+        let b = ibis(IBIS_XD_LINE);
+        let [size, _] = b.sliders[0].unwrap();
+        assert!((b.diameter(size) - 6.0).abs() < 0.01 && (b.min_size - 4.0).abs() < 1e-4);
+        assert_eq!((b.pen_taper.start, b.pen_taper.end, b.touch_taper.start, b.touch_taper.end), (0.0, 0.0, 0.0, 0.0));
+        assert_eq!((b.pressure_size, b.pressure_opacity), (0.0, 0.0));
+
+        // one that only fades in and out keeps its thickness at its ends
+        let b = ibis(IBIS_NAMELESS);
+        assert_eq!(b.name, "Untitled Brush");
+        assert_eq!(b.pen_taper.size, 0.0);
+        assert!((b.pen_taper.opacity - 0.99).abs() < 1e-4 && b.pen_taper.start > 0.0 && b.pen_taper.end > 0.0);
+    }
+
+    #[test]
+    fn an_ibis_brush_follows_pressure_and_speed_and_scatters_as_its_code_says() {
+        let b = ibis(IBIS_MANGA_LINEART);
+        assert_eq!((b.pressure_size, b.pressure_opacity), (0.0, 1.0));
+        // thinner when faster
+        assert!((b.setting("speed_size") - 0.55).abs() < 1e-4);
+        assert_eq!(b.setting("jitter_lateral"), 0.0);
+
+        let b = ibis(IBIS_FLOWERS);
+        assert!(b.setting("jitter_lateral") > 0.5, "{}", b.setting("jitter_lateral"));
+        assert_eq!(b.setting("jitter_lateral"), b.setting("jitter_linear"));
+        assert_eq!(b.setting("speed_size"), 0.0);
+    }
+
+    #[test]
+    fn a_picture_without_codes_read_says_so_and_another_file_says_nothing() {
+        let dir = std::env::temp_dir().join(format!("procraft-no-codes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (white, text) = (dir.join("white.png"), dir.join("words.txt"));
+        std::fs::write(&white, sized_gray_png(64, 64, &[255; 64 * 64])).unwrap();
+        std::fs::write(&text, b"no brushes here").unwrap();
+        let reading = BrushFileReading::default();
+        assert!(read_brushes_from(&white, Some("white.png".into()), &reading).is_none());
+        assert_eq!(reading.notice().as_deref(), Some(NO_QR_CODES));
+        // the next file read starts with nothing said
+        assert!(read_brushes_from(&text, Some("words.txt".into()), &reading).is_none());
+        assert_eq!(reading.notice(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_an_ibis_brush_uses_that_our_engine_leaves_out_is_said_once_for_a_picture() {
+        use procraft_engine::ibis::IbisKind;
+        let plain = procraft_engine::ibis::read_code(&ibis_code(IBIS_XD_LINE)).unwrap();
+        assert_eq!(ibis_left_out(&plain), Vec::<&str>::new());
+        let moved = |f: &dyn Fn(&mut procraft_engine::ibis::IbisBrush)| {
+            let mut i = plain.clone();
+            f(&mut i);
+            ibis_left_out(&i)
+        };
+        assert_eq!(moved(&|i| i.kind = IbisKind::Water), ["Watercolor"]);
+        assert_eq!(moved(&|i| i.kind = IbisKind::Double), ["Double brush"]);
+        assert_eq!(moved(&|i| i.start_thickness = 0.0), ["timed taper"]);
+        assert_eq!(moved(&|i| i.end_opacity = 2.0), ["timed taper"]);
+        assert_eq!(moved(&|i| i.speed_opacity = -1.04), ["opacity by speed"]);
+        assert_eq!(moved(&|i| i.blur[1] = 0.5), ["blur"]);
+        assert_eq!(moved(&|i| i.switches |= IBIS_SCATTER), ["particles"]);
+        assert_eq!(moved(&|i| i.blend = 14), ["blend modes"]);
+        assert_eq!(moved(&|i| i.texture = Some([7; 16])), ["pictures"]);
+        // what the built-in reader does draw says nothing
+        assert!(moved(&|i| (i.pressure_thickness, i.jitter[1], i.speed_thickness) = (0.5, 0.3, -1.0)).is_empty());
+        // a picture of a plain brush and a tapered one: said once, for the one
+        let (sketch, xd) = (ibis_code(IBIS_SKETCH_PENCIL), ibis_code(IBIS_XD_LINE));
+        let (w, h, grey) = ibis_picture(&[&sketch, &xd]);
+        let read = read_any_brushes(&sized_gray_png(w, h, &grey), Some("two.png".into())).unwrap();
+        let Some(note) = (match &read {
+            ReadBrushes::Set { note, .. } => note.clone(),
+            _ => None,
+        }) else {
+            panic!("no note")
+        };
+        assert!(
+            note.starts_with(
+                "The built-in reader only approximates these settings in 1 of these 2 brushes: timed taper, pictures."
+            ),
+            "{note}"
+        );
+        assert!(
+            note.ends_with("Turn on ibisPaint brushes in Prefs › Plugins to use their original settings."),
+            "{note}"
+        );
+        // no engine reading it: said when the brushes come in
+        let reading = BrushFileReading::default();
+        let made = BrushEngines::of(None).make_following(read, &reading);
+        assert_eq!(reading.notice(), Some(note));
+        assert!(matches!(made, ReadBrushes::Set { note: None, .. }));
+        // a picture of the plain one alone says nothing
+        let (w, h, grey) = ibis_picture(&[&xd]);
+        let read = read_any_brushes(&sized_gray_png(w, h, &grey), Some("one.png".into()));
+        assert!(matches!(read, Some(ReadBrushes::Set { note: None, .. })));
+    }
+
+    /// With `IBIS_KNOWN=<folder>` (see `procraft_engine::ibis`'s known exports test), each export of
+    /// the series made a brush of ours: what changed from the one before, where it lands in our
+    /// brush, and the note for what it uses that we leave out, printed; each control the built-in
+    /// reader draws must move its place in our brush, and each it leaves out must be in the note.
+    #[test]
+    fn known_exports_land_where_our_brush_keeps_each_or_in_the_note() {
+        use procraft_engine::ibis::IbisBrush;
+        let Some(dir) = std::env::var_os("IBIS_KNOWN").map(std::path::PathBuf::from) else { return };
+        let ours = |b: &Brush| -> Vec<(&'static str, String)> {
+            let settings =
+                |keys: &[&str]| keys.iter().map(|k| format!("{:.4}", b.setting(k))).collect::<Vec<_>>().join(" ");
+            vec![
+                ("size", format!("{:?} {:.3} {:.3}", b.sliders[0].map(|s| s[0]), b.min_size, b.max_size)),
+                ("opacity", format!("{:?}", b.sliders[0].map(|s| s[1]))),
+                ("flow", format!("{:.4}", b.flow)),
+                ("spacing", format!("{:.5}", b.spacing)),
+                ("pressure_size", format!("{:.4}", b.pressure_size)),
+                ("pressure_opacity", format!("{:.4}", b.pressure_opacity)),
+                ("size_curve", format!("{:?}", b.size_curve)),
+                ("opacity_curve", format!("{:?}", b.opacity_curve)),
+                ("taper", format!("{:?} {:?}", b.pen_taper, b.touch_taper)),
+                (
+                    "jitter",
+                    settings(&["jitter_lateral", "jitter_linear", "jitter_size", "jitter_opacity", "spacing_jitter"]),
+                ),
+                ("stamp", settings(&["stamp_hue", "stamp_saturation", "stamp_lightness", "stamp_darkness"])),
+                ("speed_size", format!("{:.4}", b.setting("speed_size"))),
+            ]
+        };
+        // where a change of the code lands: a place of ours, or a word of the note
+        let lands = |was: &IbisBrush, now: &IbisBrush| -> Vec<&'static str> {
+            let mut out = Vec::new();
+            let mut need = |moved: bool, place: &'static str| {
+                if moved && !out.contains(&place) {
+                    out.push(place);
+                }
+            };
+            need(was.thickness != now.thickness || was.min_thickness != now.min_thickness, "size");
+            need(was.max_thickness != now.max_thickness, "size");
+            need(was.opacity != now.opacity, "opacity");
+            need(was.pattern_opacity != now.pattern_opacity, "flow");
+            need(was.spacing != now.spacing, "spacing");
+            need(was.pressure_thickness.clamp(-1.0, 1.0) != now.pressure_thickness.clamp(-1.0, 1.0), "pressure_size");
+            need(was.pressure_opacity != now.pressure_opacity, "pressure_opacity");
+            let ends = |i: &IbisBrush| {
+                [i.start_thickness, i.end_thickness, i.start_opacity, i.end_opacity].map(|e| e.min(1.0))
+            };
+            need(ends(was) != ends(now), "taper");
+            need(was.jitter[..4] != now.jitter[..4], "jitter");
+            need(was.colour_jitter != now.colour_jitter, "stamp");
+            need(was.speed_thickness != now.speed_thickness, "speed_size");
+            need(was.curves.first() != now.curves.first(), "size_curve");
+            need(was.curves.get(1) != now.curves.get(1) && now.pressure_opacity != 0.0, "opacity_curve");
+            for word in ibis_left_out(now) {
+                if !ibis_left_out(was).contains(&word) {
+                    need(true, word);
+                }
+            }
+            out
+        };
+        let log = std::fs::read_to_string(dir.join("log.txt")).unwrap();
+        let (mut last, mut wrong) = (None::<(IbisBrush, Brush)>, Vec::new());
+        for line in log.lines() {
+            let tag = line.split_whitespace().next().unwrap_or_default();
+            let Ok(bytes) = std::fs::read(dir.join("bin").join(format!("{tag}.bin"))) else { continue };
+            let i = procraft_engine::ibis::read_code(&bytes).unwrap_or_else(|| panic!("{tag} doesn't read"));
+            let b = ibis_brush(&i);
+            if let Some((was_i, was_b)) = &last {
+                let (before, after) = (ours(was_b), ours(&b));
+                let moved: Vec<&str> =
+                    before.iter().zip(&after).filter(|(x, y)| x.1 != y.1).map(|(x, _)| x.0).collect();
+                let noted = ibis_left_out(&i);
+                println!("core {tag}: ours {moved:?}, noted {noted:?}");
+                for place in lands(was_i, &i) {
+                    if !moved.contains(&place) && !noted.contains(&place) {
+                        wrong.push(format!("{tag}: {place} didn't move"));
+                    }
+                }
+            }
+            last = Some((i, b));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn an_ibis_brush_of_known_settings_comes_in_with_each_where_it_belongs() {
+        // the numbers of an export with every control moved, each in the field it was read into
+        let mut i = procraft_engine::ibis::read_code(&ibis_code(IBIS_XD_LINE)).unwrap();
+        i.opacity = 0.5;
+        i.pattern_opacity = 0.41;
+        (i.pressure_thickness, i.pressure_opacity) = (-1.53, 0.8);
+        i.jitter = [0.0, 0.31, 0.41, 0.76, 0.6];
+        i.colour_jitter = [0.7, 0.41, -0.59];
+        i.blur = [0.31, 0.5, 0.7];
+        let b = ibis_brush(&i);
+        let [_, opacity] = b.sliders[0].unwrap();
+        assert!((b.opacity(opacity) - 0.5).abs() < 1e-4 && (b.flow - 0.41).abs() < 1e-6);
+        assert_eq!((b.pressure_size, b.pressure_opacity), (-1.0, 0.8));
+        for (key, want) in [
+            ("jitter_size", 0.31),
+            ("jitter_opacity", 0.41),
+            ("spacing_jitter", 0.76),
+            ("stamp_hue", 0.7),
+            ("stamp_saturation", 0.41),
+            ("stamp_lightness", 0.0),
+            ("stamp_darkness", 0.59),
+        ] {
+            assert!((b.setting(key) - want).abs() < 1e-6, "{key}: {}", b.setting(key));
+        }
     }
 }

@@ -1,11 +1,11 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,6 +36,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -53,6 +54,7 @@ import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
 import io.github.artcraftandroid.procraft.canvas.SelectionKind
 import io.github.artcraftandroid.procraft.canvas.SelectionPopup
 import io.github.artcraftandroid.procraft.canvas.toScreen
+import io.github.artcraftandroid.procraft.core.selectMarkSegments
 import kotlin.math.roundToInt
 
 /** The selection toolbar's buttons with room for all of it (landscape), its widest icon, and its ways' pill. */
@@ -61,6 +63,10 @@ private val SelectionIcon = 44.dp
 private val SelectionPill = 524.dp
 private val FeatherWidth = 250.dp
 private val StartDot = Color(0xFFC7C7C7)
+
+/** The selection tool's hover mark: a thin dark line over a light edge, seen on any colour. */
+private val MarkLine = Color(0x8C000000)
+private val MarkEdge = Color(0x8CFFFFFF)
 private val SavedThumb = Color(0xFF000000)
 /** A kept selection's row slid left this far shows Delete (59 x 38, 13 in from the right) beside it. */
 private val SavedReveal = 82.dp
@@ -94,22 +100,22 @@ fun SelectionToolbar(vm: CanvasViewModel, screenWidth: Dp, modifier: Modifier = 
         // and only from a selection there is
         val joins = vm.selectionKind != SelectionKind.AUTOMATIC
         val removable = joins && has
-        ToolbarButton(PcIcons.SelectAdd, "Add", active = !removable || !vm.selectionRemoves, width = w, iconSize = 44.dp) {
+        ToolbarButton(PcIcons.SelectAdd, tr("Add"), active = !removable || !vm.selectionRemoves, width = w, iconSize = 44.dp) {
             if (joins) vm.chooseSelectionRemoves(false)
         }
-        ToolbarButton(PcIcons.SelectRemove, "Remove", active = removable && vm.selectionRemoves, enabled = removable, width = w, iconSize = 44.dp) { vm.chooseSelectionRemoves(true) }
-        ToolbarButton(PcIcons.Invert, "Invert", enabled = has, width = w, iconSize = 44.dp) { vm.invertSelection() }
-        ToolbarButton(PcIcons.SelectCopyPaste, "Copy & Paste", enabled = has || drawing, width = w, iconSize = 44.dp, labelSize = long) { vm.copySelectionToLayer() }
-        ToolbarButton(PcIcons.Feather, "Feather", active = vm.selectionPopup == SelectionPopup.FEATHER, enabled = has || drawing, width = w, iconSize = 44.dp) {
+        ToolbarButton(PcIcons.SelectRemove, tr("Remove"), active = removable && vm.selectionRemoves, enabled = removable, width = w, iconSize = 44.dp) { vm.chooseSelectionRemoves(true) }
+        ToolbarButton(PcIcons.Invert, tr("Invert"), enabled = has, width = w, iconSize = 44.dp) { vm.invertSelection() }
+        ToolbarButton(PcIcons.SelectCopyPaste, tr("Copy & Paste"), enabled = has || drawing, width = w, iconSize = 44.dp, labelSize = long) { vm.copySelectionToLayer() }
+        ToolbarButton(PcIcons.Feather, tr("Feather"), active = vm.selectionPopup == SelectionPopup.FEATHER, enabled = has || drawing, width = w, iconSize = 44.dp) {
             vm.openSelectionPopup(SelectionPopup.FEATHER)
         }
-        ToolbarButton(PcIcons.SaveLoad, "Save & Load", active = vm.selectionPopup == SelectionPopup.SAVED, enabled = has || drawing, width = w, iconSize = 44.dp, labelSize = long) {
+        ToolbarButton(PcIcons.SaveLoad, tr("Save & Load"), active = vm.selectionPopup == SelectionPopup.SAVED, enabled = has || drawing, width = w, iconSize = 44.dp, labelSize = long) {
             vm.openSelectionPopup(SelectionPopup.SAVED)
         }
-        ToolbarButton(PcIcons.ColorFill, "Color Fill", active = vm.colorFill, width = w, iconSize = 37.dp) { vm.toggleColorFill() }
+        ToolbarButton(PcIcons.ColorFill, tr("Color Fill"), active = vm.colorFill, width = w, iconSize = 37.dp) { vm.toggleColorFill() }
         // on a model: a selection reaches every surface under it
-        if (vm.modelOpen) ToolbarButton(PcIcons.XRay, "X-Ray", active = vm.selectionXRay, width = w, iconSize = 44.dp) { vm.toggleSelectionXRay() }
-        ToolbarButton(PcIcons.ClearSelection, "Clear", enabled = has || drawing, width = w, iconSize = 44.dp) { vm.clearSelection() }
+        if (vm.modelOpen) ToolbarButton(PcIcons.XRay, tr("X-Ray"), active = vm.selectionXRay, width = w, iconSize = 44.dp) { vm.toggleSelectionXRay() }
+        ToolbarButton(PcIcons.ClearSelection, tr("Clear"), enabled = has || drawing, width = w, iconSize = 44.dp) { vm.clearSelection() }
     }
 }
 
@@ -125,11 +131,11 @@ fun SelectionPopover(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
     MenuPopover(centre - left, left, toolbarButtonsTop(screenHeight), width) {
         when (popup) {
             SelectionPopup.FEATHER -> {
-                MenuTitle("Feather")
+                MenuTitle(tr("Feather"))
                 Spacer(Modifier.height(4.dp))
                 Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(MenuGroupCorner)).background(MenuGroup).padding(vertical = 8.dp)) {
                     val amount = vm.featherAmount
-                    SliderRow("Amount", amount, if (amount <= 0f) "None" else "${(amount * 100).roundToInt()}%", onEnd = { vm.featherLetGo() }) { vm.featherTo(it) }
+                    SliderRow(tr("Amount"), amount, if (amount <= 0f) tr("None") else "${(amount * 100).roundToInt()}%", onEnd = { vm.featherLetGo() }) { vm.featherTo(it) }
                 }
             }
             SelectionPopup.SAVED -> SavedSelections(vm)
@@ -141,20 +147,24 @@ fun SelectionPopover(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
 @Composable
 private fun SavedSelections(vm: CanvasViewModel) {
     Row(Modifier.fillMaxWidth().height(40.dp).padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("Selections", color = MenuText, fontSize = 24.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.015).em, maxLines = 1, modifier = Modifier.weight(1f))
+        Text(tr("Selections"), color = MenuText, fontSize = 24.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.015).em, maxLines = 1, modifier = Modifier.weight(1f))
         Box(Modifier.size(40.dp, 36.dp).tap { vm.saveSelection() }, contentAlignment = Alignment.Center) {
-            Icon(PcIcons.Add, contentDescription = "Save new selection", tint = MenuText, modifier = Modifier.requiredSize(40.dp))
+            Icon(PcIcons.Add, contentDescription = tr("Save new selection"), tint = MenuText, modifier = Modifier.requiredSize(40.dp))
         }
     }
     Spacer(Modifier.height(8.dp))
     // one row at a time slid open; a tap on another row, or on it, closes it. The newest is at the
     // top, each named by its place among them, oldest first
     var open by remember { mutableStateOf<Int?>(null) }
-    LazyColumn(Modifier.fillMaxWidth().height(172.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+    LazyColumn(
+        Modifier.fillMaxWidth().height(172.dp), verticalArrangement = Arrangement.spacedBy(1.dp),
+        flingBehavior = rememberScrollFling(),
+        overscrollEffect = rememberScrollEdges(),
+    ) {
         items(vm.savedSelections) { row ->
             val i = vm.savedSelections - 1 - row
             SavedSelectionRow(
-                vm, i, open == i,
+                i, vm.savedThumbnails[i], open == i,
                 onOpen = { open = if (it) i else null },
                 onTap = { if (open != null) open = null else vm.loadSelection(i) },
                 onDelete = {
@@ -166,9 +176,12 @@ private fun SavedSelections(vm: CanvasViewModel) {
     }
 }
 
-/** A kept selection's row: a tap loads it; slid left under a finger, it shows Delete. */
+/**
+ * A kept selection's row ([i], its [thumbnail]): a tap loads it; slid left under a finger, told from the list's
+ * scroll as the brushes' are ([detectRowSwipe]), it shows Delete.
+ */
 @Composable
-private fun SavedSelectionRow(vm: CanvasViewModel, i: Int, open: Boolean, onOpen: (Boolean) -> Unit, onTap: () -> Unit, onDelete: () -> Unit) {
+internal fun SavedSelectionRow(i: Int, thumbnail: ImageBitmap?, open: Boolean, onOpen: (Boolean) -> Unit, onTap: () -> Unit, onDelete: () -> Unit) {
     val reveal = with(LocalDensity.current) { SavedReveal.toPx() }
     var dragging by remember { mutableStateOf(false) }
     var dragX by remember { mutableFloatStateOf(0f) }
@@ -178,12 +191,12 @@ private fun SavedSelectionRow(vm: CanvasViewModel, i: Int, open: Boolean, onOpen
             Modifier.align(Alignment.CenterEnd).padding(end = 13.dp).size(59.dp, 38.dp).clip(RoundedCornerShape(11.dp)).background(SavedDelete).tap(onDelete),
             contentAlignment = Alignment.Center,
         ) {
-            Text("Delete", color = Color.White, fontSize = 15.sp, maxLines = 1)
+            Text(tr("Delete"), color = Color.White, fontSize = 15.sp, maxLines = 1)
         }
         Row(
             Modifier.fillMaxSize().offset { IntOffset(x.roundToInt(), 0) }.clip(RoundedCornerShape(MenuGroupCorner)).background(MenuGroup)
                 .pointerInput(i) {
-                    detectHorizontalDragGestures(
+                    detectRowSwipe(
                         onDragStart = {
                             dragX = x
                             dragging = true
@@ -202,7 +215,7 @@ private fun SavedSelectionRow(vm: CanvasViewModel, i: Int, open: Boolean, onOpen
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(Modifier.size(64.dp, 46.dp).clip(RoundedCornerShape(topStart = MenuGroupCorner, bottomStart = MenuGroupCorner)).background(SavedThumb), contentAlignment = Alignment.Center) {
-                vm.savedThumbnails[i]?.let { Image(it, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
+                thumbnail?.let { Image(it, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
             }
             Spacer(Modifier.width(14.dp))
             MenuLabel("Selection ${i + 1}", modifier = Modifier.weight(1f))
@@ -222,8 +235,24 @@ fun SelectionOverlay(vm: CanvasViewModel, barTop: Dp) {
     val threshold = vm.thresholdDrag
     val taken = vm.takenBox
     val outlines = vm.selectionOutlines
-    if (drag == null && path.isEmpty() && threshold == null && taken.size != 8 && outlines.isEmpty()) return
+    val mark = vm.selectMarkAt
+    if (drag == null && path.isEmpty() && threshold == null && taken.size != 8 && outlines.isEmpty() && mark == null) return
     Canvas(Modifier.fillMaxSize()) {
+        // where the pen or a pointer hovers: the tool's mark, four short bars round a gap, thin and
+        // dark over a light edge
+        mark?.let { at ->
+            val bars = selectMarkSegments()
+            for ((colour, width) in listOf(MarkEdge to 2.5.dp.toPx(), MarkLine to 1.dp.toPx())) {
+                for (i in 0 until bars.size - 3 step 4) {
+                    drawLine(
+                        colour,
+                        Offset(at.x + bars[i].dp.toPx(), at.y + bars[i + 1].dp.toPx()),
+                        Offset(at.x + bars[i + 2].dp.toPx(), at.y + bars[i + 3].dp.toPx()),
+                        width,
+                    )
+                }
+            }
+        }
         // the shapes joined to the selection while the tool is open: their paths, dashed
         for (outline in outlines) {
             if (outline.size < 2) continue
@@ -277,7 +306,7 @@ fun SelectionOverlay(vm: CanvasViewModel, barTop: Dp) {
     }
     threshold?.let { (_, t) ->
         Box(Modifier.offset(y = barTop).fillMaxWidth().height(24.dp).background(Pc.MessageBar), contentAlignment = Alignment.Center) {
-            Text("Selection Threshold ${formatPercent(t)}", color = Pc.MessageText, fontSize = 14.sp)
+            Text(tr("Selection Threshold {0}", formatPercent(t)), color = Pc.MessageText, fontSize = 14.sp)
         }
     }
 }

@@ -45,8 +45,19 @@ extension CanvasModel {
     /// are the panel's rows where they are on the screen, `held` the row held over a moment, if
     /// any (the shared core decides).
     func rowDrop(_ l: LayerInfo, rows: [UInt64: CGRect], y: CGFloat, held: UInt64?) -> RowDrop {
-        let shown = rows.map { ShownRow(id: $0.key, top: Float($0.value.minY), bottom: Float($0.value.maxY)) }
-        return session.rowDrop(id: l.id, rows: shown, y: Float(y), held: held)
+        session.rowDrop(id: l.id, rows: shownRows(rows), y: Float(y), held: held)
+    }
+
+    /// The panel's `rows` where they are on the screen, as the shared core takes them.
+    func shownRows(_ rows: [UInt64: CGRect]) -> [ShownRow] {
+        rows.map { ShownRow(id: $0.key, top: Float($0.value.minY), bottom: Float($0.value.maxY)) }
+    }
+
+    /// `l` dragged in the layers panel with what goes with it, followed by the shared core: told
+    /// where its middle is each frame, it says where it lands, how far the other rows stand aside
+    /// to show it, and a row held over.
+    func dragRows(_ l: LayerInfo) -> RowDragging {
+        session.dragRows(id: l.id)
     }
 
     /// Moves `l` (with what goes with it) to `place`, as `rowDrop` placed it; a chosen layer with
@@ -124,7 +135,7 @@ extension CanvasModel {
             return
         }
         question = Question(
-            title: "Delete shared layer?", message: "\u{201C}\(l.name)\u{201D} is on every mesh of this texture set."
+            title: tr("Delete shared layer?"), message: tr("\u{201C}{0}\u{201D} is on every mesh of this texture set.", l.name)
         ) { [weak self] in self?.delete(l) }
     }
 
@@ -198,7 +209,7 @@ extension CanvasModel {
     func rasterize(_ l: LayerInfo) {
         _ = session.rasterizeLayer(id: l.id)
         refresh()
-        showNotice(l.text ? "Text rasterized" : "Layer rasterized", warning: true)
+        showNotice(l.text ? tr("Text rasterized") : tr("Layer rasterized"), warning: true)
     }
 
     /// A plugin's layer `l`: the strokes the selection takes (every one with nothing selected)
@@ -302,7 +313,7 @@ extension CanvasModel {
             let files = (try? session.exportChosenPngs(dir: folder.path)) ?? []
             DispatchQueue.main.async {
                 if files.isEmpty {
-                    self?.showNotice("The layers couldn't be exported.", warning: true)
+                    self?.showNotice(tr("The layers couldn't be exported."), warning: true)
                 } else {
                     Sharing.share(files.map { URL(fileURLWithPath: $0) })
                 }

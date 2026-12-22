@@ -81,6 +81,19 @@ pub(crate) struct Picture {
     pub(crate) levels: Arc<Vec<u8>>,
 }
 
+/// A wet tip keeps its first choice of image resolution while the brush is selected.
+#[derive(Default)]
+pub(crate) struct PictureChoice(Option<(u64, Option<Picture>)>);
+
+impl PictureChoice {
+    pub(crate) fn get(&mut self, big: &Big) -> Option<Picture> {
+        if self.0.as_ref().is_none_or(|(id, _)| *id != big.id) {
+            self.0 = Some((big.id, ready(big)));
+        }
+        self.0.as_ref().and_then(|(_, picture)| picture.clone())
+    }
+}
+
 impl Picture {
     /// `pixels`, `side` square, ready; none if they aren't that.
     fn of(side: u32, pixels: &[u8]) -> Option<Picture> {
@@ -134,11 +147,24 @@ pub(crate) fn grain_tile(brush: &Brush, diameter: f32) -> f32 {
 
 /// The big pictures `brush` (and its second) can read at its most size: those to have ready.
 pub(crate) fn reached_by(brush: &Brush) -> Vec<Big> {
+    reached_at(brush, 1.0)
+}
+
+/// The big pictures `brush` (and its second) reaches at size `size` (the size slider's, 0..1),
+/// and those it reaches only at a greater size.
+pub(crate) fn reached_now_and_later(brush: &Brush, size: f32) -> (Vec<Big>, Vec<Big>) {
+    let now = reached_at(brush, size);
+    let later = reached_by(brush).into_iter().filter(|big| !now.iter().any(|n| n.id == big.id)).collect();
+    (now, later)
+}
+
+/// The big pictures `brush` (and its second) reads at size `size` (the size slider's, 0..1).
+pub(crate) fn reached_at(brush: &Brush, size: f32) -> Vec<Big> {
     let second = brush.secondary.as_deref().map(|b| b.clone().as_second());
     std::iter::once(brush)
         .chain(second.as_ref())
         .flat_map(|b| {
-            let most = b.diameter(1.0);
+            let most = b.diameter(size);
             let shape = shape_of(b).filter(|_| past_held(most));
             let grain = grain_of(b).filter(|_| past_held(grain_tile(b, most)));
             [shape, grain]
@@ -194,6 +220,13 @@ struct Store {
     making: Option<u64>,
     /// Whether a thread is making them.
     working: bool,
+    /// The next this many pictures panic as they are made: for tests.
+    #[cfg(test)]
+    panics: u32,
+    /// A panic in making a picture ends the thread, as it did: for tests holding that it no longer
+    /// does.
+    #[cfg(test)]
+    unguarded: bool,
 }
 
 struct Shared {
@@ -305,6 +338,38 @@ pub(crate) fn ready(big: &Big) -> Option<Picture> {
     None
 }
 
+/// Reads those of `bigs` made and kept in their files, but no longer held in memory (let go for
+/// others, or as the system ran short), into memory now: for a stroke about to begin, before it
+/// holds the canvas (read under it, as [`ready`] reads them, they held the frames up meanwhile:
+/// a 2048 square picture decoded and its smaller levels made). None is made here, but where
+/// pictures are made at once (a test's, see [`at_once`]): those not made yet are made here, as
+/// [`ready`] would make them under the canvas (a test's stroke begun as its brush's picture drew
+/// held the frames up 434 ms so).
+pub(crate) fn read_ahead(bigs: &[Big]) {
+    let shared = shared();
+    for big in bigs {
+        let folder = {
+            let store = shared.lock();
+            if store.held.iter().any(|(id, _)| *id == big.id) {
+                continue;
+            }
+            store.folder.clone()
+        };
+        if let Some(picture) = folder.as_deref().and_then(|f| read(f, big.id)) {
+            hold(&mut shared.lock(), big.id, picture);
+        } else if at_once()
+            && let Some((side, pixels)) = big.drawn()
+        {
+            if let Some(folder) = folder.as_deref() {
+                write(folder, big.id, &pixels);
+            }
+            if let Some(picture) = Picture::of(side, &pixels) {
+                hold(&mut shared.lock(), big.id, picture);
+            }
+        }
+    }
+}
+
 /// A brush chosen: its big pictures (`bigs`) read into memory off this thread, and (`make`) those
 /// not made yet made before any other.
 pub(crate) fn load(bigs: Vec<Big>, make: bool) {
@@ -330,7 +395,7 @@ pub(crate) fn load(bigs: Vec<Big>, make: bool) {
             }
         }
         if make {
-            ask(&reader, &unmade, true);
+            choose(&reader, &unmade);
         }
     };
     let thread = std::thread::Builder::new().name("procraft-big-pictures-read".to_owned());
@@ -349,6 +414,25 @@ pub(crate) fn make_ahead(bigs: Vec<Big>) {
     ask(&shared, &bigs, false);
 }
 
+/// A brush chosen: its pictures (`bigs`, those not made yet) made before any other and held once
+/// made, and those an earlier choice still waits for made after them as pictures made ahead are
+/// (on a few threads, kept but not held), unless a stroke wants one of them again.
+fn choose(shared: &Arc<Shared>, bigs: &[Big]) {
+    put_first(&mut shared.lock(), bigs);
+    ask(shared, bigs, true);
+}
+
+/// The waiting pictures wanted before, but not among `bigs` (a brush chosen since), no longer
+/// wanted first: behind `bigs` once those are put in front, and made ahead.
+fn put_first(store: &mut Store, bigs: &[Big]) {
+    let Store { waiting, wanted, .. } = store;
+    for big in waiting.iter() {
+        if !bigs.iter().any(|b| b.id == big.id) {
+            wanted.remove(&big.id);
+        }
+    }
+}
+
 /// Puts `bigs` among those to make (`first`: before the others, and held once made), starting
 /// the thread that makes them if it isn't going.
 fn ask(shared: &Arc<Shared>, bigs: &[Big], first: bool) {
@@ -356,6 +440,19 @@ fn ask(shared: &Arc<Shared>, bigs: &[Big], first: bool) {
         return;
     }
     let mut store = shared.lock();
+    queue(&mut store, bigs, first);
+    let start = !store.working && !store.waiting.is_empty();
+    if start {
+        store.working = true;
+    }
+    drop(store);
+    if start {
+        work(shared);
+    }
+}
+
+/// `bigs` put among those waiting in `store` (`first`: in front, in their order, and wanted).
+fn queue(store: &mut Store, bigs: &[Big], first: bool) {
     for big in bigs.iter().rev() {
         if store.held.iter().any(|(id, _)| *id == big.id) {
             continue;
@@ -377,14 +474,6 @@ fn ask(shared: &Arc<Shared>, bigs: &[Big], first: bool) {
             (None, true) => store.waiting.push_front(big.clone()),
             (None, false) => store.waiting.push_back(big.clone()),
         }
-    }
-    let start = !store.working && !store.waiting.is_empty();
-    if start {
-        store.working = true;
-    }
-    drop(store);
-    if start {
-        work(shared);
     }
 }
 
@@ -430,23 +519,19 @@ fn make_waiting(shared: &Shared) {
             }
         }
         let Some(big) = big else { continue };
-        // kept already (by an earlier start), and not wanted in memory: nothing to do
-        let kept = folder.as_deref().is_some_and(|f| file(f, big.id).is_file());
-        let picture = if kept && !wanted {
-            None
-        } else if let Some(picture) = folder.as_deref().and_then(|f| read(f, big.id)) {
-            Some(picture)
+        // one that panics as it is made is let go (told), and the others made: the panic ended the
+        // thread with it still said to be making them, so none was made again until the app
+        // started anew, and a chosen brush drew with its small pictures only
+        let one = || make_one(shared, &big, folder.as_deref(), wanted, &mut made);
+        #[cfg(test)]
+        let picture = if shared.lock().unguarded {
+            let mut one = one;
+            one()
         } else {
-            let drawn =
-                if wanted { big.drawn() } else { procraft_engine::par::within_threads(AHEAD_THREADS, || big.drawn()) };
-            made += usize::from(drawn.is_some());
-            if let (Some((_, pixels)), Some(folder)) = (&drawn, folder.as_deref()) {
-                write(folder, big.id, pixels);
-            }
-            // ready in memory only for a brush chosen (by now)
-            let wanted = wanted || shared.lock().wanted.contains(&big.id);
-            drawn.filter(|_| wanted).and_then(|(side, pixels)| Picture::of(side, &pixels))
+            guarded(one)
         };
+        #[cfg(not(test))]
+        let picture = guarded(one);
         let mut store = shared.lock();
         store.making = None;
         if store.wanted.remove(&big.id)
@@ -462,6 +547,49 @@ fn make_waiting(shared: &Shared) {
             hold(&mut store, big.id, picture);
         }
         shared.changed.notify_all();
+    }
+}
+
+/// `make` done, none made where it panics (told).
+fn guarded(make: impl FnOnce() -> Option<Picture>) -> Option<Picture> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|panic| {
+        log::error!("a brush's big picture couldn't be made: {}", procraft_gpu::panic_message(panic.as_ref()));
+        None
+    })
+}
+
+/// `big`'s picture read, or made and kept in `folder` (`made` counting it); none where it is kept
+/// already and not `wanted` in memory.
+fn make_one(shared: &Shared, big: &Big, folder: Option<&Path>, wanted: bool, made: &mut usize) -> Option<Picture> {
+    #[cfg(test)]
+    panic_if_asked(shared);
+    // kept already (by an earlier start), and not wanted in memory: nothing to do
+    let kept = folder.is_some_and(|f| file(f, big.id).is_file());
+    if kept && !wanted {
+        return None;
+    }
+    if let Some(picture) = folder.and_then(|f| read(f, big.id)) {
+        return Some(picture);
+    }
+    let drawn = if wanted { big.drawn() } else { procraft_engine::par::within_threads(AHEAD_THREADS, || big.drawn()) };
+    *made += usize::from(drawn.is_some());
+    if let (Some((_, pixels)), Some(folder)) = (&drawn, folder) {
+        write(folder, big.id, pixels);
+    }
+    // ready in memory only for a brush chosen (by now)
+    let wanted = wanted || shared.lock().wanted.contains(&big.id);
+    drawn.filter(|_| wanted).and_then(|(side, pixels)| Picture::of(side, &pixels))
+}
+
+/// Panics where a test asked for it ([`Store::panics`]).
+#[cfg(test)]
+#[allow(clippy::panic)] // (only ever asked by a test)
+fn panic_if_asked(shared: &Shared) {
+    let mut store = shared.lock();
+    if store.panics > 0 {
+        store.panics -= 1;
+        drop(store);
+        panic!("a brush's big picture panicking as it is made, as a test asked");
     }
 }
 
@@ -540,11 +668,11 @@ fn read(folder: &Path, id: u64) -> Option<Picture> {
 fn write(folder: &Path, id: u64, pixels: &[u8]) {
     let packed = procraft_engine::applz4::encode(pixels);
     let written = std::fs::create_dir_all(folder)
-        .map_err(|e| crate::project::file_error("keeping a brush's big picture", e))
+        .map_err(|e| crate::project::file_error(crate::message!("keeping a brush's big picture"), e))
         .and_then(|()| {
             crate::project::write_atomically(&file(folder, id), |p| {
                 crate::storage::write(p, &packed)
-                    .map_err(|e| crate::project::file_error("keeping a brush's big picture", e))
+                    .map_err(|e| crate::project::file_error(crate::message!("keeping a brush's big picture"), e))
             })
         });
     if let Err(e) = written {
@@ -561,6 +689,20 @@ mod tests {
 
     use super::*;
     use crate::{CanvasSession, PenSample, PointerKind};
+
+    #[test]
+    fn a_wet_tip_keeps_its_choice_when_a_sharper_picture_arrives() {
+        let big = Big { id: 42, side: 2, draw: Draw::Shape(0) };
+        let mut first = PictureChoice::default();
+        OFF.with(|off| off.set(true));
+        assert!(first.get(&big).is_none());
+        OFF.with(|off| off.set(false));
+
+        let shared = shared();
+        hold(&mut shared.lock(), big.id, Picture::of(2, &[0, 63, 127, 255]).unwrap());
+        assert!(first.get(&big).is_none());
+        assert_eq!(PictureChoice::default().get(&big).unwrap().side, 2);
+    }
 
     /// A folder of its own for a test's pictures, empty.
     fn folder(name: &str) -> PathBuf {
@@ -589,6 +731,97 @@ mod tests {
             wait_for_big_pictures(Duration::from_secs(120));
             *shared.lock() = Store::default();
         }
+    }
+
+    /// A brush chosen has its pictures made first, and those a brush chosen before it still waits
+    /// for come after them, made ahead (on a few threads, not held), unless a stroke wants one of
+    /// them again; an imported brush's last.
+    #[test]
+    fn the_brush_chosen_last_has_its_pictures_made_first() {
+        let big = |id: u64| Big { id, side: 1024, draw: Draw::Grain(grain::GRUNGE) };
+        let mut store = Store::default();
+        let wanted = |store: &Store| {
+            let mut ids: Vec<u64> = store.wanted.iter().copied().collect();
+            ids.sort_unstable();
+            ids
+        };
+        let order = |store: &Store| store.waiting.iter().map(|b| b.id).collect::<Vec<u64>>();
+        // a brush chosen, then another, then an import's made ahead
+        for (bigs, first) in [(vec![big(1), big(2)], true), (vec![big(3), big(4)], true), (vec![big(5)], false)] {
+            if first {
+                put_first(&mut store, &bigs);
+            }
+            queue(&mut store, &bigs, first);
+        }
+        assert_eq!(order(&store), [3, 4, 1, 2, 5]);
+        assert_eq!(wanted(&store), [3, 4]);
+        // a stroke of the first brush wants its grain: first, and held once made
+        queue(&mut store, &[big(2)], true);
+        assert_eq!(order(&store), [2, 3, 4, 1, 5]);
+        assert_eq!(wanted(&store), [2, 3, 4]);
+    }
+
+    /// Every stock brush whose grain's tile at its most size passes what brushes hold has a big
+    /// picture to read, but a paper or wash drawn by its stock image's octaves where that image has
+    /// no more pixels than its texels (a 1024 one: a bigger picture would be finer than the image),
+    /// and every one whose stamp does, but our round tip and shapes soft all through (as sharp
+    /// magnified). Our grains of noise and the papers and washes of 2048 images had none.
+    #[test]
+    fn every_grain_and_shape_that_shows_more_big_has_a_big_picture() {
+        let sets = crate::stock_library::shipped();
+        let noise = [grain::NOISE, grain::SHEET, grain::FINE_NOISE, grain::SPECKLED, grain::MOTTLED, grain::SPRAYED];
+        let (mut grains, mut had, mut have, mut by_octaves) = (0, 0, 0, 0);
+        let (mut shapes, mut shapes_have, mut soft) = (0, 0, 0);
+        // the blank grain, white all over, shows nothing more big
+        let blank = Some(procraft_engine::textures::stock_key(crate::stand_ins::BLANK_GRAIN));
+        let mut plain = 0;
+        for brush in sets.iter().flat_map(|s| &s.brushes) {
+            let second = brush.secondary.as_deref().map(|b| b.clone().as_second());
+            for b in std::iter::once(brush).chain(second.as_ref()) {
+                let most = b.diameter(1.0);
+                if b.grain.source.as_ref().is_some_and(|s| s.stand_in_for == blank) {
+                    assert!(grain_of(b).is_none(), "{}", b.name);
+                    plain += 1;
+                } else if b.grain.depth > 0.0
+                    && (b.grain.image.is_some() || b.grain.source.is_some())
+                    && past_held(grain_tile(b, most))
+                {
+                    grains += 1;
+                    let big = grain_of(b);
+                    let index = b.grain.image.unwrap_or(u32::MAX);
+                    let octaves = procraft_engine::textures::drawn_by_octaves(index)
+                        && b.grain.source.as_ref().is_some_and(|s| s.pixels.most_side() <= 512);
+                    have += usize::from(big.is_some());
+                    // (by the rules before: none for noise or for a paper or wash by octaves)
+                    had += usize::from(
+                        big.is_some() && !noise.contains(&index) && !procraft_engine::textures::drawn_by_octaves(index),
+                    );
+                    if big.is_none() {
+                        assert!(octaves, "{}: grain {index} on a tile of {}", b.name, grain_tile(b, most));
+                        by_octaves += 1;
+                    }
+                }
+                if past_held(most) {
+                    shapes += 1;
+                    match shape_of(b) {
+                        Some(_) => shapes_have += 1,
+                        None => {
+                            // our round tip, a shape of ours soft all through, or a stand-in drawn so
+                            let ours = b.shape.image.is_some_and(|i| !procraft_engine::textures::shape_sharpens(i));
+                            let drawn = b.shape.source.as_ref().is_some_and(|s| s.pixels.most_side() <= TEXTURE_SIZE);
+                            assert!(b.round_tip() || ours || drawn, "{}", b.name);
+                            soft += 1;
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "grains past what brushes hold: {grains}, {have} with a big picture (by the rules before, {had});              {by_octaves} a paper or wash whose image has no more pixels; shapes: {shapes}, {shapes_have} with one,              {soft} soft all through or our round tip"
+        );
+        assert_eq!(have + by_octaves, grains);
+        assert!(have > had);
+        assert!(plain >= 94, "{plain} on the blank grain");
     }
 
     #[test]
@@ -642,7 +875,12 @@ mod tests {
     fn the_key_is_the_drawing_code_s() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut key = 0xcbf2_9ce4_8422_2325u64;
-        for path in ["../engine/src/textures.rs", "../engine/src/stock_tones.rs", "src/stand_ins.rs"] {
+        for path in [
+            "../engine/src/textures.rs",
+            "../engine/src/stock_tones.rs",
+            "../engine/src/stock_spectra.rs",
+            "src/stand_ins.rs",
+        ] {
             let text = std::fs::read(root.join(path)).unwrap();
             for byte in path.bytes().chain(text.into_iter().filter(|&b| b != b'\r')) {
                 key = (key ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
@@ -689,6 +927,49 @@ mod tests {
 
     /// Wanted and not made, a picture is made off the thread that asked (which isn't held up), first
     /// among those waiting, and kept; those held in memory never pass their bytes.
+    /// Set (to anything), the test below leaves the making of big pictures unguarded, as it was:
+    /// for checking that it sees the fault, which it must then fail.
+    const BIG_UNGUARDED: &str = "PROCRAFT_BIG_PICTURES_UNGUARDED";
+
+    /// A big picture whose making panics is not the last made: the panic ended the thread making
+    /// them with it still said to be making, so none was made again until the app started anew.
+    /// Here the one made ahead panics: it is let go, the making is over at once, and a brush's
+    /// picture wanted after it is made.
+    #[test]
+    fn a_big_picture_whose_making_panics_is_not_the_last_made() {
+        let _aside = Aside::on();
+        let dir = folder("panic");
+        use_folder(&dir);
+        let big_of = |i: u32| {
+            let mut b = Brush::round_pen();
+            b.shape.image = Some(i);
+            shape_of(&b).unwrap()
+        };
+        {
+            let shared = shared();
+            let mut store = shared.lock();
+            store.unguarded = std::env::var_os(BIG_UNGUARDED).is_some();
+            store.panics = 1;
+        }
+        let started = Instant::now();
+        make_ahead(vec![big_of(shape::STAR)]);
+        assert!(wait_for_big_pictures(Duration::from_secs(30)), "the making never ended after a panic");
+        let ended = started.elapsed();
+        assert_eq!((big_pictures_left(), shared().lock().panics), (0, 0));
+        // wanted after: made
+        let heart = big_of(shape::HEART);
+        assert!(ready(&heart).is_none());
+        let drawn = loop {
+            if let Some(p) = ready(&heart) {
+                break p;
+            }
+            assert!(started.elapsed() < Duration::from_secs(120), "none made after a panic");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(drawn.levels[..SHARPEST * SHARPEST], textures::shape_at(shape::HEART, SHARPEST).unwrap());
+        eprintln!("a big picture panicked: the making over in {} ms, the next made", ended.as_millis());
+    }
+
     #[test]
     fn a_picture_not_made_is_made_aside_first_and_held_within_bounds() {
         let _aside = Aside::on();
@@ -1278,6 +1559,25 @@ mod tests {
         let started = Instant::now();
         let (mut made, mut raw, mut packed, mut slowest) = (0, 0, 0, Duration::ZERO);
         let (mut kept, mut packing, mut unpacking) = (0, Duration::ZERO, Duration::ZERO);
+        // as PNGs would pack them shipped with the app, each at most 512 or 1024 a side (averaged
+        // down to that)
+        let png = |pixels: &[u8], side: usize| {
+            let rows: Vec<u8> = (0..pixels.len())
+                .map(|i| pixels[i].wrapping_sub(if i >= side { pixels[i - side] } else { 0 }))
+                .collect();
+            miniz_oxide::deflate::compress_to_vec(&rows, 6).len()
+        };
+        let down = |pixels: &[u8], side: usize, to: usize| -> Vec<u8> {
+            let k = side / to;
+            (0..to * to)
+                .map(|i| {
+                    let (x, y) = (i % to * k, i / to * k);
+                    let sum: u32 = (0..k * k).map(|j| u32::from(pixels[(y + j / k) * side + x + j % k])).sum();
+                    ((sum as f32 / (k * k) as f32).round()) as u8
+                })
+                .collect()
+        };
+        let mut capped = [0usize; 2];
         for big in reached.iter().take(most) {
             let one = Instant::now();
             let Some((side, pixels)) = big.drawn() else { continue };
@@ -1290,6 +1590,9 @@ mod tests {
                 .map(|i| pixels[i].wrapping_sub(if i >= side { pixels[i - side] } else { 0 }))
                 .collect();
             packed += miniz_oxide::deflate::compress_to_vec(&rows, 6).len();
+            for (n, cap) in capped.iter_mut().zip([512, 1024]) {
+                *n += if side > cap { png(&down(&pixels, side, cap), cap) } else { png(&pixels, side) };
+            }
             // as kept on disk
             let t = Instant::now();
             let lz4 = procraft_engine::applz4::encode(&pixels);
@@ -1309,6 +1612,7 @@ mod tests {
             raw >> 20,
             packed >> 20
         );
+        eprintln!("shipped as PNGs at most 512 a side: {} MB; at most 1024: {} MB", capped[0] >> 20, capped[1] >> 20);
         eprintln!(
             "kept as LZ4: {} MB ({} ms packing each, {} ms unpacking each on average)",
             kept >> 20,
@@ -1362,8 +1666,7 @@ mod tests {
     fn stand_in_brush(key: u64) -> Option<(procraft_engine::brushfile::StandIn, Brush)> {
         let stand_in =
             crate::stock_brushes::SETS.iter().flat_map(|s| s.brushes).find_map(|b| b.shape.filter(|s| s.key == key))?;
-        let (image, source, hardness) =
-            crate::brush_files::shape_for(&procraft_engine::brushfile::Texture::Drawn(stand_in));
+        let (image, source, hardness) = crate::stand_ins::drawn_shape(&stand_in);
         let mut brush = Brush { name: "Ramp".to_owned(), ..Brush::round_pen() };
         brush.shape.image = image;
         brush.shape.source = source;

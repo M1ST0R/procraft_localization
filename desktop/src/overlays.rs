@@ -2,13 +2,15 @@
 //! (ui/AppRoot.kt, ui/Eyedropper.kt, ui/AdjustmentsUi.kt): the notice band under the top bar
 //! ("Undo Brush stroke"), the eyedropper's band and loupe, and the bar of a snapped shape.
 
+use procraft_core::tr;
+
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use procraft_core::{CanvasSession, LOUPE_LIFT, Pick, QuickShapeAnchor, QuickShapeInfo, QuickShapeKind};
 
 use crate::icons;
-use crate::look::{Look, Themed, Weight, argb, pc, text};
+use crate::look::{Look, Themed, Weight, argb, modes_ink, pc, text};
 use crate::prefs::CursorStyle;
 
 const NOTICE_FILL: u32 = 0xC2424242;
@@ -21,9 +23,6 @@ const MESSAGE_TEXT: Themed = Themed(0xFFB5B5B5, 0xFF3B3B3B);
 const LOUPE_OUTER: f32 = 69.0;
 const LOUPE_INNER: f32 = 53.5;
 const LOUPE_EDGE: u32 = 0xFF808080;
-const MODE_BAR: Themed = Themed(0xD63B3B3B, 0xD6EEEEEE);
-const MODE_TEXT: u32 = 0xFFC5C5C5;
-const MODES_FILL: Themed = Themed(0xFF7B7B7B, 0xFFFFFFFF);
 /// The hover fill's stamp is made at most this many pixels across (larger, it is drawn bigger).
 const CURSOR_FILL_MOST: usize = 256;
 /// A hover fill whose stamp is nowhere stronger than this (of 255) is too faint to see.
@@ -81,6 +80,17 @@ pub struct Overlays {
     cursor_fill: Option<(Vec<u8>, usize, f32, f32)>,
     /// The stamp's picture, by what it was made from.
     cursor_fill_picture: Option<(u64, TextureHandle)>,
+    /// The outline is where the pointer hovers (not where a stroke paints), and a plugin moved it
+    /// off the pointer.
+    hovering: bool,
+    moved: bool,
+    /// Where the system's pointer may show the hovering outline this frame (the canvas, points)
+    /// and its picture's pixels a point: none, the frame draws it (see [`crate::brush_pointer`]).
+    pub pointer_room: Option<(Rect, f32)>,
+    /// The fine cross where the pointer hovers this frame, for the system's pointer to show.
+    pub cross: Option<Pos2>,
+    /// What the system's pointer shows after this frame, in place of the interface's.
+    pointer: Option<crate::brush_pointer::Look>,
 }
 
 impl Default for Overlays {
@@ -100,6 +110,11 @@ impl Default for Overlays {
             cursor_style: CursorStyle::Brush,
             cursor_fill: None,
             cursor_fill_picture: None,
+            hovering: false,
+            moved: false,
+            pointer_room: None,
+            cross: None,
+            pointer: None,
         }
     }
 }
@@ -140,6 +155,7 @@ impl Overlays {
     /// newest stamp once it has one), or away.
     pub fn cursor(&mut self, ctx: &egui::Context, session: &CanvasSession, at: Option<(f32, f32)>) {
         let ppp = ctx.pixels_per_point();
+        self.hovering = false;
         if self.cursor.is_none() && at.is_some() {
             self.cursor_shape = session.brush_outline();
         }
@@ -170,10 +186,13 @@ impl Overlays {
     /// as it is now (`info`); or away.
     pub fn hover(&mut self, session: &CanvasSession, info: &procraft_core::CanvasInfo, ppp: f32, at: Option<Pos2>) {
         // where a stroke's sample there lands, as a plugin may move it: the cursor stands where the stroke goes
+        let pointer = at;
         let at = at.map(|at| match session.cursor_point(at.x * ppp, at.y * ppp)[..] {
             [x, y] => pos2(x / ppp, y / ppp),
             _ => at,
         });
+        self.hovering = at.is_some();
+        self.moved = pointer.zip(at).is_some_and(|(p, at)| (p - at).length() * ppp > 0.25);
         match at {
             Some(at) => {
                 // the core keeps the brush's outline: asked again, it is handed back as it was
@@ -267,6 +286,16 @@ impl Overlays {
         let mut chosen = None;
         self.spent = None;
         self.frost = None;
+        // the brush's outline (and its fill) on the canvas, under the bars and panels over it, as
+        // the canvas itself is: it ran over the top bar and the side bar near them
+        egui::Area::new(egui::Id::unique("brush cursor"))
+            .fixed_pos(window.min)
+            .order(egui::Order::Background)
+            .interactable(false)
+            .show(&ctx, |ui| {
+                ui.set_clip_rect(window);
+                self.draw_cursor(ui, current);
+            });
         let shown = egui::Area::new(egui::Id::unique("canvas overlays"))
             .fixed_pos(window.min)
             .order(egui::Order::Middle)
@@ -285,7 +314,11 @@ impl Overlays {
                             ui.painter(),
                             band.center(),
                             Align2::CENTER_CENTER,
-                            if p.from_reference { "Picking color from reference" } else { "Picking color from canvas" },
+                            if p.from_reference {
+                                tr("Picking color from reference")
+                            } else {
+                                tr("Picking color from canvas")
+                            },
                             14.0,
                             Weight::Regular,
                             ink,
@@ -293,62 +326,6 @@ impl Overlays {
                     }
                 }
                 self.notice_band(ui, under_bar, window);
-                // hovering, the brush's stamp in the colour, as strongly as it paints, under its
-                // outline
-                if let (Some((at, r, _)), Some((stamp, side, strength, size))) = (self.cursor, &self.cursor_fill)
-                    && r >= 2.0
-                    && r * size >= 1.0
-                    && stamp.len() >= side * side
-                {
-                    let key = crate::chrome::stamp_key(stamp, *side);
-                    let picture = match self.cursor_fill_picture.take() {
-                        Some((k, t)) if k == key => t,
-                        _ => {
-                            let pixels = stamp.iter().map(|&a| Color32::from_white_alpha(a)).collect();
-                            let image = egui::ColorImage { size: [*side, *side], pixels, ..Default::default() };
-                            ui.ctx().load_texture("cursor fill", image, TextureOptions::LINEAR)
-                        }
-                    };
-                    let (sin, cos) = self.cursor_turn.sin_cos();
-                    let corner = |x: f32, y: f32| at + vec2(x * cos - y * sin, x * sin + y * cos) * r * *size;
-                    let colour = current.gamma_multiply(*strength);
-                    let mut mesh = egui::Mesh::with_texture(picture.id());
-                    for (x, y, u, v) in
-                        [(-1.0, -1.0, 0.0, 0.0), (1.0, -1.0, 1.0, 0.0), (1.0, 1.0, 1.0, 1.0), (-1.0, 1.0, 0.0, 1.0)]
-                    {
-                        mesh.vertices.push(egui::epaint::Vertex { pos: corner(x, y), uv: pos2(u, v), color: colour });
-                    }
-                    mesh.add_triangle(0, 1, 2);
-                    mesh.add_triangle(0, 2, 3);
-                    ui.painter().add(egui::Shape::mesh(mesh));
-                    self.cursor_fill_picture = Some((key, picture));
-                }
-                // the brush's outline where the pen paints: a thin dark ring with a light edge, or
-                // the colour, as the brush says
-                if let Some((at, r, outline)) = self.outline() {
-                    // it stands in for the system's pointer (none drawn over it)
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-                    let (under, over) = match outline {
-                        2 => (egui::Stroke::new(3.0, Color32::from_white_alpha(0x99)), egui::Stroke::new(1.5, current)),
-                        _ => (egui::Stroke::new(3.0, Color32::WHITE), egui::Stroke::new(1.0, Color32::BLACK)),
-                    };
-                    for stroke in [under, over] {
-                        if self.cursor_shape.is_empty() {
-                            ui.painter().circle_stroke(at, r, stroke);
-                        }
-                        // the brush's own shape, across its diameter, turned as the stamps are
-                        let (sin, cos) = self.cursor_turn.sin_cos();
-                        for ring in &self.cursor_shape {
-                            let points: Vec<Pos2> = ring
-                                .as_chunks::<2>()
-                                .0
-                                .iter()
-                                .map(|&[x, y]| at + egui::vec2(x * cos - y * sin, x * sin + y * cos) * (2.0 * r))
-                                .collect();
-                            ui.painter().add(egui::Shape::closed_line(points, stroke));
-                        }
-                    }
-                }
                 if self.shape_editing
                     && let Some(info) = &self.shape
                 {
@@ -370,6 +347,136 @@ impl Overlays {
             ctx.move_to_top(shown.response.layer_id);
         }
         chosen
+    }
+
+    /// The brush's outline where the pointer hovers (or the pen paints), and the stamp filling it
+    /// as the brush's Hover fill says, in the paint colour `current`.
+    fn draw_cursor(&mut self, ui: &Ui, current: Color32) {
+        // hovering, the system's pointer shows it where it can, following the pointer at once
+        // whatever the frames do; the frame draws what it can't
+        if self.give_pointer(ui.ctx(), current) {
+            return;
+        }
+        // hovering, the brush's stamp in the colour, as strongly as it paints, under its
+        // outline
+        if let (Some((at, r, _)), Some((stamp, side, strength, size))) = (self.cursor, &self.cursor_fill)
+            && r >= 2.0
+            && r * size >= 1.0
+            && stamp.len() >= side * side
+        {
+            let key = crate::chrome::stamp_key(stamp, *side);
+            let picture = match self.cursor_fill_picture.take() {
+                Some((k, t)) if k == key => t,
+                _ => {
+                    let pixels = stamp.iter().map(|&a| Color32::from_white_alpha(a)).collect();
+                    let image = egui::ColorImage { size: [*side, *side], pixels, ..Default::default() };
+                    ui.ctx().load_texture("cursor fill", image, TextureOptions::LINEAR)
+                }
+            };
+            let (sin, cos) = self.cursor_turn.sin_cos();
+            let corner = |x: f32, y: f32| at + vec2(x * cos - y * sin, x * sin + y * cos) * r * *size;
+            let colour = current.gamma_multiply(*strength);
+            let mut mesh = egui::Mesh::with_texture(picture.id());
+            for (x, y, u, v) in
+                [(-1.0, -1.0, 0.0, 0.0), (1.0, -1.0, 1.0, 0.0), (1.0, 1.0, 1.0, 1.0), (-1.0, 1.0, 0.0, 1.0)]
+            {
+                mesh.vertices.push(egui::epaint::Vertex { pos: corner(x, y), uv: pos2(u, v), color: colour });
+            }
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            ui.painter().add(egui::Shape::mesh(mesh));
+            self.cursor_fill_picture = Some((key, picture));
+        }
+        // the brush's outline where the pen paints: a thin dark ring with a light edge, or
+        // the colour, as the brush says
+        if let Some((at, r, outline)) = self.outline() {
+            // it stands in for the system's pointer (none drawn over it)
+            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+            // the light edge just outside the line, so the two read as one line on any colour
+            let (under, over) = crate::brush_pointer::strokes(outline, current);
+            let out = (over.width + under.width) / 2.0;
+            let edges = procraft_core::outline_edges(self.cursor_shape.clone());
+            for (stroke, by) in [(under, out), (over, 0.0)] {
+                if self.cursor_shape.is_empty() {
+                    ui.painter().circle_stroke(at, r + by, stroke);
+                }
+                // the brush's own shape, across its diameter, turned as the stamps are
+                let (sin, cos) = self.cursor_turn.sin_cos();
+                for (ring, edge) in self.cursor_shape.iter().zip(&edges) {
+                    let points: Vec<Pos2> = ring
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .zip(edge.as_chunks::<2>().0)
+                        .map(|(&[x, y], &[ex, ey])| {
+                            let (x, y) = (x * 2.0 * r + ex * by, y * 2.0 * r + ey * by);
+                            at + egui::vec2(x * cos - y * sin, x * sin + y * cos)
+                        })
+                        .collect();
+                    ui.painter().add(egui::Shape::closed_line(points, stroke));
+                }
+            }
+        }
+    }
+
+    /// What the system's pointer shows after this frame, if it stands in for the interface's.
+    pub fn pointer(&self) -> Option<&crate::brush_pointer::Look> {
+        self.pointer.as_ref()
+    }
+
+    /// The hovering outline, its fill and the fine cross as the system's pointer's picture, where
+    /// it has room: true if it shows them all (the frame draws none). Too big for it, or over the
+    /// interface, the frame draws the outline and fill, the pointer the fine cross where that has
+    /// room (else the frame's outline stands in for it, as it does while painting).
+    fn give_pointer(&mut self, ctx: &egui::Context, current: Color32) -> bool {
+        use crate::brush_pointer::{Fill, Look, clear_of_interface};
+        self.pointer = None;
+        let cross = self.cross.take();
+        let Some((canvas, scale)) = self.pointer_room.take() else { return false };
+        // the outline and fill where the pointer hovers (one a plugin moved off it stays the
+        // frame's)
+        let hover = self.cursor.filter(|_| self.hovering && !self.moved).and_then(|(at, r, _)| {
+            let lines = self.outline().map_or(0, |(_, _, lines)| lines);
+            let fill = self
+                .cursor_fill
+                .as_ref()
+                .filter(|(stamp, side, _, size)| r >= 2.0 && r * size >= 1.0 && stamp.len() >= side * side)
+                .map(|(stamp, side, strength, size)| Fill {
+                    stamp: stamp.clone(),
+                    side: *side,
+                    key: crate::chrome::stamp_key(stamp, *side),
+                    strength: *strength,
+                    size: *size,
+                });
+            let shape = if lines != 0 { self.cursor_shape.clone() } else { Vec::new() };
+            let look =
+                Look { shape, radius: r, turn: self.cursor_turn, lines, colour: current, fill, cross: false, scale };
+            (lines != 0 || look.fill.is_some()).then_some((at, look))
+        });
+        let shown = match hover {
+            Some((at, mut look)) => {
+                look.cross = cross.is_some();
+                if look.fits() && clear_of_interface(ctx, canvas, at, look.reach()) {
+                    self.pointer = Some(look);
+                    true
+                } else {
+                    // (the cross was given room where it was asked for)
+                    let cross = Look::cross(scale);
+                    if cross.fits() && (look.cross || clear_of_interface(ctx, canvas, at, cross.reach())) {
+                        self.pointer = Some(cross);
+                    }
+                    false
+                }
+            }
+            None => {
+                self.pointer = cross.map(|_| Look::cross(scale));
+                false
+            }
+        };
+        if self.pointer.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+        shown
     }
 
     /// The notice band: it slides down from under the bar, stays a moment, and slides back.
@@ -411,11 +518,11 @@ impl Overlays {
         let bar = Rect::from_min_size(pos2(window.left(), top), vec2(window.width(), 32.0));
         let several = info.choices.len() > 1;
         strip_area("shape bar", bar, ctx, |ui| {
-            ui.painter().rect_filled(bar, 0, argb(MODE_BAR));
+            ui.painter().rect_filled(bar, 0, argb(pc::MODE_BAR));
             if ui.allocate_rect(bar, Sense::click()).clicked() {
                 self.shape_editing = true;
             }
-            let ink = argb(MODE_TEXT);
+            let ink = argb(pc::MODE_TEXT);
             let name = if self.shape_editing { "Editing" } else { label(info.kind) };
             // laid out from the middle: the icon, the name, the kind in grey and the disclosure
             let painter = ui.painter();
@@ -457,7 +564,7 @@ impl Overlays {
         let mut chosen = None;
         strip_area("shape kinds", row, ctx, |ui| {
             ui.allocate_rect(row, Sense::hover());
-            ui.painter().rect_filled(row, 16, argb(MODES_FILL));
+            ui.painter().rect_filled(row, 16, argb(pc::MODES_FILL));
             for (i, kind) in info.choices.iter().enumerate() {
                 let cell = Rect::from_min_size(
                     pos2(row.left() + 2.0 + (each + 2.0) * i as f32, row.top() + 2.0),
@@ -468,7 +575,7 @@ impl Overlays {
                 }
                 let words = crate::look::text_width(ui.painter(), label(*kind), 14.0, Weight::Regular);
                 let start = cell.center().x - (28.0 + 6.0 + words) / 2.0;
-                look.icon(ui, icon(*kind), pos2(start + 14.0, cell.center().y), 28.0, Color32::WHITE);
+                look.icon(ui, icon(*kind), pos2(start + 14.0, cell.center().y), 28.0, ink);
                 text(
                     ui.painter(),
                     pos2(start + 34.0, cell.center().y),
@@ -476,7 +583,7 @@ impl Overlays {
                     label(*kind),
                     14.0,
                     Weight::Regular,
-                    Color32::WHITE,
+                    ink,
                 );
                 if ui.interact(cell, ui.scope_id().with(("shape kind", i)), Sense::click()).clicked() {
                     chosen = Some(*kind);
@@ -631,36 +738,18 @@ fn shape_handles(ui: &Ui, points: &[Pos2], info: &QuickShapeInfo) {
 
 pub fn label(kind: QuickShapeKind) -> &'static str {
     match kind {
-        QuickShapeKind::Line => "Line",
-        QuickShapeKind::Polyline => "Polyline",
-        QuickShapeKind::Arc => "Arc",
-        QuickShapeKind::Curve => "Curve",
-        QuickShapeKind::Ellipse => "Ellipse",
-        QuickShapeKind::Circle => "Circle",
-        QuickShapeKind::Triangle => "Triangle",
-        QuickShapeKind::EquilateralTriangle => "Equilateral",
-        QuickShapeKind::Quadrilateral => "Quadrilateral",
-        QuickShapeKind::Rectangle => "Rectangle",
-        QuickShapeKind::Square => "Square",
+        QuickShapeKind::Line => tr("Line"),
+        QuickShapeKind::Polyline => tr("Polyline"),
+        QuickShapeKind::Arc => tr("Arc"),
+        QuickShapeKind::Curve => tr("Curve"),
+        QuickShapeKind::Ellipse => tr("Ellipse"),
+        QuickShapeKind::Circle => tr("Circle"),
+        QuickShapeKind::Triangle => tr("Triangle"),
+        QuickShapeKind::EquilateralTriangle => tr("Equilateral"),
+        QuickShapeKind::Quadrilateral => tr("Quadrilateral"),
+        QuickShapeKind::Rectangle => tr("Rectangle"),
+        QuickShapeKind::Square => tr("Square"),
     }
-}
-
-/// What a stroke snapped to, for the notice band.
-pub fn snapped_to(kind: QuickShapeKind) -> String {
-    let what = match kind {
-        QuickShapeKind::Line => "a line",
-        QuickShapeKind::Polyline => "a polyline",
-        QuickShapeKind::Arc => "an arc",
-        QuickShapeKind::Curve => "a curve",
-        QuickShapeKind::Ellipse => "an ellipse",
-        QuickShapeKind::Circle => "a circle",
-        QuickShapeKind::Triangle => "a triangle",
-        QuickShapeKind::EquilateralTriangle => "an equilateral triangle",
-        QuickShapeKind::Quadrilateral => "a quadrilateral",
-        QuickShapeKind::Rectangle => "a rectangle",
-        QuickShapeKind::Square => "a square",
-    };
-    format!("Snapped to {what}")
 }
 
 fn icon(kind: QuickShapeKind) -> &'static icons::Icon {
@@ -759,6 +848,30 @@ mod tests {
         /// Whether a press at `at` is the interface's, as the window's events go by.
         fn interface_at(&self, at: Pos2) -> bool {
             self.ctx.layer_id_at(at).is_some_and(|l| l.order != egui::Order::Background)
+        }
+    }
+
+    impl Overlays {
+        /// A frame hovering `session`'s brush at `at` (points) over an 800 x 600 window, the
+        /// canvas all of it: what the system's pointer shows, and how many shapes the frame drew.
+        pub fn hover_frame(
+            &mut self,
+            ctx: &egui::Context,
+            session: &CanvasSession,
+            info: &procraft_core::CanvasInfo,
+            at: Pos2,
+        ) -> (Option<crate::brush_pointer::Look>, usize) {
+            let window = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+            let raw = RawInput { screen_rect: Some(window), ..RawInput::default() };
+            let mut look = Look::default();
+            let mut output = ctx.run_ui(raw, |ui| {
+                self.pointer_room = Some((window, 1.0));
+                self.hover(session, info, 1.0, Some(at));
+                self.show(ui, &mut look, Color32::WHITE, true);
+            });
+            let drawn = output.shapes.iter().filter(|s| !matches!(s.shape, egui::Shape::Noop)).count();
+            output.textures_delta.clear();
+            (self.pointer().cloned(), drawn)
         }
     }
 

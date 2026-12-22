@@ -23,9 +23,10 @@ private let resultFill = Color(argb: 0x14FF_FFFF)
 private let searchBlock: CGFloat = 60
 /// Menus stay below the top bar.
 private let menuTop: CGFloat = 57
-/// A brush held goes on to follow the finger once it has moved this far, while it still may (the
-/// core's brush_hold_move says until when).
-private let heldSlop: CGFloat = 8
+/// A brush held lets the finger wander this far (points: the core's), its menu still coming; once
+/// the menu shows, moved further, however long it was held, it lifts and follows the finger (the
+/// core's brush_hold_move).
+private let heldSlop = CGFloat(brushHoldSlop())
 /// A brush's cell as the touch comes down: it shrinks to this (deepest about 0.09 s in) and is back
 /// to its size about 0.2 s in, the finger still down, as measured (0.876 to 0.88).
 private let pressShrink: CGFloat = 0.88
@@ -149,6 +150,22 @@ private final class LibraryUi {
     var brushFrames: [String: CGRect] = [:]
     /// Where the shown set's brushes list is.
     var brushListFrame = CGRect.zero
+    /// Where the lists start as the library opens (see `CanvasModel.libraryStart`): asked once, as
+    /// the lists first show; and whether the brushes' list has started.
+    @ObservationIgnored var startAsked = false
+    @ObservationIgnored var start: LibraryScroll?
+    @ObservationIgnored var brushesStarted = false
+
+    /// Where the lists start as the library opens: as they stood when it last closed on the set it
+    /// shows, else none (the shown set and the brush in use are brought into sight).
+    func opening(_ model: CanvasModel) -> LibraryScroll? {
+        if !startAsked {
+            startAsked = true
+            start = model.libraryStart()
+        }
+        return start
+    }
+
     /// Follows the finger dragging brushes from the window, once their row has begun the drag.
     @ObservationIgnored weak var touches: LibraryTouches.Follower?
     /// Dragged brushes resting on another set's row open it.
@@ -326,6 +343,36 @@ struct BrushLibrary: View {
         }
     }
 
+    /// Where the lists stand as the library closes: the set shown, and the first row in sight of
+    /// each, counted as its list counts them (the Recent row first among the sets); none if they
+    /// don't show.
+    private func listsSpot() -> LibraryScroll? {
+        let top = ui.brushListFrame.minY
+        guard ui.brushListFrame.height > 0 else { return nil }
+        let set = ui.setFrames.filter { $0.value.maxY > top + 1 }.min { $0.value.minY < $1.value.minY }?.key
+        let brush = ui.brushFrames.filter { $0.value.maxY > top + 1 }.min { $0.value.minY < $1.value.minY }?.key
+        let listed: [BrushInfo]
+        if model.shownSet == CanvasModel.recentSet {
+            listed = model.recentBrushes.compactMap { r -> BrushInfo? in
+                guard model.brushSets.indices.contains(Int(r.set)) else { return nil }
+                let brushes = model.brushSets[Int(r.set)].brushes
+                return brushes.indices.contains(Int(r.index)) ? brushes[Int(r.index)] : nil
+            }
+        } else if model.brushSets.indices.contains(model.shownSet) {
+            listed = model.brushSets[model.shownSet].brushes
+        } else {
+            listed = []
+        }
+        let at = brush.flatMap { key in listed.firstIndex { CanvasModel.brushKey($0) == key } } ?? 0
+        return LibraryScroll(
+            shownSet: Int32(clamping: model.shownSet),
+            setsFirst: UInt32(clamping: (set ?? model.shownSet) + 1),
+            setsOffset: 0,
+            brushesFirst: UInt32(clamping: at),
+            brushesOffset: 0
+        )
+    }
+
     /// A word in the plus's place while brushes are picked.
     private func pickedAction(_ label: String, width: CGFloat, perform: @escaping () -> Void) -> some View {
         Text(verbatim: label)
@@ -360,10 +407,10 @@ struct BrushLibrary: View {
                     // with the current brush
                     HStack(spacing: 4) {
                         if model.canCombinePicked {
-                            pickedAction("Combine", width: 80) { model.combinePicked() }
+                            pickedAction(tr("Combine"), width: 80) { model.combinePicked() }
                         }
-                        pickedAction("Delete", width: 63) {
-                            model.question = Question(title: "Delete these brushes?") { model.deletePickedBrushes() }
+                        pickedAction(tr("Delete"), width: 63) {
+                            model.question = Question(title: tr("Delete these brushes?")) { model.deletePickedBrushes() }
                         }
                     }
                     .padding(.top, 16)
@@ -433,14 +480,14 @@ struct BrushLibrary: View {
         .onPreferenceChange(BrushListFrame.self) { ui.brushListFrame = $0 }
         .overlay(alignment: .topLeading) { LibraryMenus(model: model, ui: ui, origin: origin, screen: screen) }
         .overlay(alignment: .topLeading) { DragGhost(model: model, ui: ui) }
-        .fileImporter(isPresented: $ui.importing, allowedContentTypes: [.item]) { result in
-            if case let .success(url) = result {
+        .filePicker(isPresented: $ui.importing, types: [.item]) { urls in
+            if let url = urls.first {
                 model.importBrushes(from: url)
             }
         }
         .onDisappear {
             model.renamingBrush = nil
-            model.libraryClosed()
+            model.libraryClosed(listsSpot())
         }
         #if DEBUG
         .onAppear {
@@ -493,7 +540,7 @@ private struct LibrarySearch: View {
             .frame(width: 41, height: 40)
             ZStack(alignment: .leading) {
                 if ui.query.isEmpty {
-                    Text(verbatim: "Search")
+                    Text(verbatim: tr("Search"))
                         .font(.system(size: 17))
                         .foregroundStyle(searchHint)
                         .lineLimit(1)
@@ -544,7 +591,7 @@ private struct SearchResults: View {
         let wanted = query.trimmingCharacters(in: .whitespaces)
         let found = wanted.isEmpty ? [] : model.brushSets.flatMap(\.brushes).filter { $0.name.localizedCaseInsensitiveContains(wanted) }
         if found.isEmpty {
-            Text(verbatim: "No results")
+            Text(verbatim: tr("No results"))
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(Pc.panelTitle)
                 .padding(.top, 24)
@@ -701,9 +748,8 @@ private struct HeldBrush: ViewModifier {
     let ended: () -> Void
     @GestureState private var touching = false
     @GestureState private var pressed = false
-    /// When the hold was made (its menu showing), and whether a move has had its say since: the
-    /// brush lifted, or the list given the touch.
-    @State private var heldAt = Date.distantPast
+    /// Whether a move has had its say since the hold was made (its menu showing): the brush lifted,
+    /// or (a Recent brush's) the list given the touch.
     @State private var decided = false
     @State private var shrink: CGFloat = 1
 
@@ -719,7 +765,7 @@ private struct HeldBrush: ViewModifier {
             .scaleEffect(shrink * (lifted ? heldLift : 1))
             .animation(.easeOut(duration: heldLiftTime), value: lifted)
             .simultaneousGesture(
-                LongPressGesture(minimumDuration: brushMenuHoldSeconds())
+                LongPressGesture(minimumDuration: brushMenuHoldSeconds(), maximumDistance: heldSlop)
                     .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named(librarySpace)))
                     .updating($touching) { _, state, _ in
                         state = true
@@ -733,14 +779,13 @@ private struct HeldBrush: ViewModifier {
                         guard case let .second(true, drag) = value else { return }
                         if !ui.holding, !ui.dragging {
                             ui.holding = true
-                            heldAt = Date()
                             decided = false
                             held()
                         }
                         guard let drag else { return }
                         if !decided, !ui.dragging {
                             let moved = Float(hypot(drag.translation.width, drag.translation.height))
-                            switch brushHoldMove(moved: moved, slop: Float(heldSlop), sinceMenu: Date().timeIntervalSince(heldAt), movable: movable) {
+                            switch brushHoldMove(moved: moved, slop: Float(heldSlop), movable: movable) {
                             case .stays:
                                 break
                             case .drags:
@@ -750,7 +795,7 @@ private struct HeldBrush: ViewModifier {
                                     ui.touches?.take(near: drag.location)
                                 }
                             case .leaves:
-                                // too late to lift it: the list has the touch, the menu staying
+                                // a Recent brush stays: the list has the touch, the menu staying
                                 decided = true
                             }
                         }
@@ -894,7 +939,15 @@ private struct SetColumn: View {
                     .padding(12)
                 }
             }
-            .onAppear { reader.scrollTo(model.shownSet) }
+            // as the library opens: as it stood when it last closed on this set, else with the shown
+            // set brought into sight
+            .onAppear {
+                if let start = ui.opening(model) {
+                    reader.scrollTo(Int(start.setsFirst) - 1, anchor: .top)
+                } else {
+                    reader.scrollTo(model.shownSet)
+                }
+            }
         }
         .scrollIndicators(.hidden)
         .scrollDisabled(ui.dragging || ui.holding)
@@ -987,7 +1040,7 @@ private struct RecentRow: View {
         HStack(spacing: 0) {
             PcIconView(PcIcons.recentSet, size: 40, color: ink)
                 .padding(.leading, 4)
-            Text(verbatim: "Recent")
+            Text(verbatim: tr("Recent"))
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(ink)
                 .lineLimit(1)
@@ -1121,12 +1174,18 @@ private struct BrushColumn: View {
                     .padding(.bottom, 12)
                 }
             }
-            // a brush found from the Recent set is scrolled to in its own; else the set's lit
-            // brush is brought into sight as little as it takes
+            // a brush found from the Recent set is scrolled to in its own; the set the library opens
+            // on as it stood when it last closed on it; else the set's lit brush is brought into
+            // sight as little as it takes
             .onChange(of: model.foundBrush, initial: true) { _, found in
+                let opening = !ui.brushesStarted
+                ui.brushesStarted = true
                 if let found {
                     reader.scrollTo(found, anchor: .center)
                     model.foundBrush = nil
+                } else if opening, let start = ui.opening(model), start.shownSet == Int32(clamping: model.shownSet),
+                          listed.indices.contains(Int(start.brushesFirst)) {
+                    reader.scrollTo(listed[Int(start.brushesFirst)].id, anchor: .top)
                 } else if let lit = listed.first(where: { litInList($0.brush) }) {
                     reader.scrollTo(lit.id)
                 }
@@ -1202,6 +1261,11 @@ private struct SwipeRow<Content: View>: View {
                         }
                     }
                 }
+                // only the part the brush has slid off shows, the rest under it hidden (they showed
+                // whole through its clear row, but the brush in use's)
+                .mask(alignment: .trailing) {
+                    Rectangle().frame(width: max(0, -offset))
+                }
             }
             content()
                 .offset(x: offset)
@@ -1263,20 +1327,30 @@ private struct BrushRow: View {
         let model = model
         if model.shownSet == CanvasModel.recentSet {
             return [
-                SwipeAction(icon: PcIcons.swipeFind, label: "Find") { model.findBrush(b) },
+                SwipeAction(icon: PcIcons.swipeFind, label: tr("Find")) { model.findBrush(b) },
                 pinned
-                    ? SwipeAction(icon: PcIcons.swipeUnpin, label: "Unpin") { model.pinRecentBrush(b, pinned: false) }
-                    : SwipeAction(icon: PcIcons.swipePin, label: "Pin") { model.pinRecentBrush(b, pinned: true) },
-                SwipeAction(icon: PcIcons.swipeClear, label: "Clear") { model.clearRecentBrush(b) },
+                    ? SwipeAction(icon: PcIcons.swipeUnpin, label: tr("Unpin")) { model.pinRecentBrush(b, pinned: false) }
+                    : SwipeAction(icon: PcIcons.swipePin, label: tr("Pin")) { model.pinRecentBrush(b, pinned: true) },
+                SwipeAction(icon: PcIcons.swipeClear, label: tr("Clear")) { model.clearRecentBrush(b) },
             ]
         }
-        return [
-            SwipeAction(icon: PcIcons.swipeShare, label: "Share") { model.shareBrush(b) },
-            SwipeAction(icon: PcIcons.swipeDuplicate, label: "Duplicate") { model.duplicateBrush(b) },
-            SwipeAction(icon: PcIcons.swipeTrash, label: "Delete", fill: swipeDelete, ink: .white) {
-                model.question = Question(title: "Delete this brush?") { model.deleteBrush(b) }
-            },
+        var list = [
+            SwipeAction(icon: PcIcons.swipeShare, label: tr("Share")) { model.shareBrush(b) },
+            SwipeAction(icon: PcIcons.swipeDuplicate, label: tr("Duplicate")) { model.duplicateBrush(b) },
         ]
+        // changed from how it came with the app: back to that
+        if model.resettableBrushes.contains(b.index) {
+            list.append(SwipeAction(icon: PcIcons.swipeReset, label: tr("Reset")) {
+                model.question = Question(
+                    title: tr("Reset brush?"), message: tr("Its settings go back to how it came. It can't be undone."),
+                    action: tr("Reset"), icon: nil
+                ) { model.resetBrush(b) }
+            })
+        }
+        list.append(SwipeAction(icon: PcIcons.swipeTrash, label: tr("Delete"), fill: swipeDelete, ink: .white) {
+            model.question = Question(title: tr("Delete this brush?")) { model.deleteBrush(b) }
+        })
+        return list
     }
 
     var body: some View {
@@ -1511,7 +1585,7 @@ private struct LibraryMenus: View {
                 MenuDismissal { closeAll() }
                 let at = beside(frame, height: 65)
                 GlassMenu {
-                    MenuRow(icon: PcIcons.menuClear, label: "Clear") {
+                    MenuRow(icon: PcIcons.menuClear, label: tr("Clear")) {
                         closeAll()
                         model.clearRecentBrushes()
                     }
@@ -1554,39 +1628,39 @@ private struct LibraryMenus: View {
         let at = kept(fits ? above : CGPoint(x: frame.minX, y: frame.maxY), CGSize(width: glassMenuWidth, height: height), below: menuTop)
         return GlassMenu(overPanel: true) {
             if ask.recent {
-                MenuRow(icon: PcIcons.swipeFind, label: "Find", iconSize: 26) {
+                MenuRow(icon: PcIcons.swipeFind, label: tr("Find"), iconSize: 26) {
                     closeAll()
                     model.findBrush(b)
                 }
-                MenuRow(icon: ask.pinned ? PcIcons.swipeUnpin : PcIcons.swipePin, label: ask.pinned ? "Unpin" : "Pin", iconSize: 26) {
+                MenuRow(icon: ask.pinned ? PcIcons.swipeUnpin : PcIcons.swipePin, label: ask.pinned ? tr("Unpin") : tr("Pin"), iconSize: 26) {
                     closeAll()
                     model.pinRecentBrush(b, pinned: !ask.pinned)
                 }
             } else {
-                MenuRow(icon: PcIcons.menuRename, label: "Rename") {
+                MenuRow(icon: PcIcons.menuRename, label: tr("Rename")) {
                     closeAll()
                     model.renamingBrush = CanvasModel.brushKey(b)
                 }
-                MenuRow(icon: PcIcons.menuDuplicate, label: "Duplicate") {
+                MenuRow(icon: PcIcons.menuDuplicate, label: tr("Duplicate")) {
                     closeAll()
                     model.duplicateBrush(b)
                 }
             }
             MenuLine()
-            MenuRow(icon: PcIcons.menuShare, label: "Share") {
+            MenuRow(icon: PcIcons.menuShare, label: tr("Share")) {
                 closeAll()
                 model.shareBrush(b)
             }
             MenuLine()
             if ask.recent {
-                MenuRow(icon: PcIcons.menuClear, label: "Clear") {
+                MenuRow(icon: PcIcons.menuClear, label: tr("Clear")) {
                     closeAll()
                     model.clearRecentBrush(b)
                 }
             } else {
-                MenuRow(icon: PcIcons.menuTrash, label: "Delete", ink: Pc.menuDanger) {
+                MenuRow(icon: PcIcons.menuTrash, label: tr("Delete"), ink: Pc.menuDanger) {
                     closeAll()
-                    model.question = Question(title: "Delete this brush?") { model.deleteBrush(b) }
+                    model.question = Question(title: tr("Delete this brush?")) { model.deleteBrush(b) }
                 }
             }
         }
@@ -1605,17 +1679,17 @@ private struct LibraryMenus: View {
         return GlassMenu(overPanel: true) {
             // the Recent set holds no brushes of its own to add one to
             if !recent {
-                MenuRow(icon: PcIcons.menuNewBrush, label: "Create new brush") {
+                MenuRow(icon: PcIcons.menuNewBrush, label: tr("Create new brush")) {
                     closeAll()
                     model.newBrush()
                 }
             }
-            MenuRow(icon: PcIcons.menuNewSet, label: "Create new set") {
+            MenuRow(icon: PcIcons.menuNewSet, label: tr("Create new set")) {
                 closeAll()
                 model.newBrushSet()
             }
             MenuLine(gap: 11)
-            MenuRow(icon: PcIcons.menuFolder, label: "Import from Files") {
+            MenuRow(icon: PcIcons.menuFolder, label: tr("Import from Files")) {
                 closeAll()
                 ui.importing = true
             }
@@ -1632,27 +1706,27 @@ private struct LibraryMenus: View {
         let height: CGFloat = 14 + 160 + 21 + (canDelete ? 61 : 0)
         let at = beside(frame, height: height)
         GlassMenu {
-            MenuRow(icon: PcIcons.menuRename, label: "Rename") {
+            MenuRow(icon: PcIcons.menuRename, label: tr("Rename")) {
                 closeAll()
                 model.renamingSet = i
             }
-            MenuRow(icon: PcIcons.menuDuplicate, label: "Duplicate") {
+            MenuRow(icon: PcIcons.menuDuplicate, label: tr("Duplicate")) {
                 closeAll()
                 model.duplicateBrushSet(i)
             }
-            MenuRow(icon: model.setIcon(set), label: "Customize icon", trailing: PcIcons.menuChevron) {
+            MenuRow(icon: model.setIcon(set), label: tr("Customize icon"), trailing: PcIcons.menuChevron) {
                 withAnimation(Motion.menuOpen) { ui.iconPicker.toggle() }
             }
             MenuLine()
-            MenuRow(icon: PcIcons.menuShare, label: "Share") {
+            MenuRow(icon: PcIcons.menuShare, label: tr("Share")) {
                 closeAll()
                 model.shareBrush(nil)
             }
             if canDelete {
                 MenuLine()
-                MenuRow(icon: PcIcons.menuTrash, label: "Delete", ink: Pc.menuDanger) {
+                MenuRow(icon: PcIcons.menuTrash, label: tr("Delete"), ink: Pc.menuDanger) {
                     closeAll()
-                    model.question = Question(title: "Delete this set and its brushes?") { model.deleteBrushSet(i) }
+                    model.question = Question(title: tr("Delete this set and its brushes?")) { model.deleteBrushSet(i) }
                 }
             }
         }

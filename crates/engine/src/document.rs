@@ -117,33 +117,33 @@ impl BlendMode {
 
     pub fn name(self) -> &'static str {
         match self {
-            BlendMode::Normal => "Normal",
-            BlendMode::Multiply => "Multiply",
-            BlendMode::Darken => "Darken",
-            BlendMode::Shade => "Shade",
-            BlendMode::ColorBurn => "Color Burn",
-            BlendMode::LinearBurn => "Linear Burn",
-            BlendMode::DarkerColor => "Darker Color",
-            BlendMode::Lighten => "Lighten",
-            BlendMode::Screen => "Screen",
-            BlendMode::ColorDodge => "Color Dodge",
-            BlendMode::Add => "Add",
-            BlendMode::LighterColor => "Lighter Color",
-            BlendMode::Overlay => "Overlay",
-            BlendMode::SoftLight => "Soft Light",
-            BlendMode::HardLight => "Hard Light",
-            BlendMode::VividLight => "Vivid Light",
-            BlendMode::LinearLight => "Linear Light",
-            BlendMode::PinLight => "Pin Light",
-            BlendMode::HardMix => "Hard Mix",
-            BlendMode::Difference => "Difference",
-            BlendMode::Exclusion => "Exclusion",
-            BlendMode::Subtract => "Subtract",
-            BlendMode::Divide => "Divide",
-            BlendMode::Hue => "Hue",
-            BlendMode::Saturation => "Saturation",
-            BlendMode::Color => "Color",
-            BlendMode::Luminosity => "Luminosity",
+            BlendMode::Normal => crate::message!("Normal"),
+            BlendMode::Multiply => crate::message!("Multiply"),
+            BlendMode::Darken => crate::message!("Darken"),
+            BlendMode::Shade => crate::message!("Shade"),
+            BlendMode::ColorBurn => crate::message!("Color Burn"),
+            BlendMode::LinearBurn => crate::message!("Linear Burn"),
+            BlendMode::DarkerColor => crate::message!("Darker Color"),
+            BlendMode::Lighten => crate::message!("Lighten"),
+            BlendMode::Screen => crate::message!("Screen"),
+            BlendMode::ColorDodge => crate::message!("Color Dodge"),
+            BlendMode::Add => crate::message!("Add"),
+            BlendMode::LighterColor => crate::message!("Lighter Color"),
+            BlendMode::Overlay => crate::message!("Overlay"),
+            BlendMode::SoftLight => crate::message!("Soft Light"),
+            BlendMode::HardLight => crate::message!("Hard Light"),
+            BlendMode::VividLight => crate::message!("Vivid Light"),
+            BlendMode::LinearLight => crate::message!("Linear Light"),
+            BlendMode::PinLight => crate::message!("Pin Light"),
+            BlendMode::HardMix => crate::message!("Hard Mix"),
+            BlendMode::Difference => crate::message!("Difference"),
+            BlendMode::Exclusion => crate::message!("Exclusion"),
+            BlendMode::Subtract => crate::message!("Subtract"),
+            BlendMode::Divide => crate::message!("Divide"),
+            BlendMode::Hue => crate::message!("Hue"),
+            BlendMode::Saturation => crate::message!("Saturation"),
+            BlendMode::Color => crate::message!("Color"),
+            BlendMode::Luminosity => crate::message!("Luminosity"),
         }
     }
 }
@@ -190,10 +190,11 @@ pub struct LayerText {
     /// Letter height, canvas pixels.
     pub size: f32,
     /// Extra space at the caret between two letters, and between all letters, as a fraction of
-    /// the size (-1..1).
+    /// the size (within [`TEXT_SPACING_MOST`] either way).
     pub kerning: f32,
     pub tracking: f32,
-    /// Extra space between lines, and the letters raised, as a fraction of the size (-1..1).
+    /// Extra space between lines, and the letters raised, as a fraction of the size (within
+    /// [`text_offset_most`] of it either way).
     pub leading: f32,
     pub baseline: f32,
     pub opacity: f32,
@@ -211,6 +212,27 @@ pub struct LayerText {
     /// throughout; then the look above is the first stretch's. One look throughout keeps none
     /// (as text was kept before it could have more), the look above being all of it's.
     pub runs: Vec<TextRun>,
+}
+
+/// The most kerning and tracking either way, in sizes: five (500%, as the phone's sliders reach).
+pub const TEXT_SPACING_MOST: f32 = 5.0;
+
+/// The most leading and raise either way, canvas pixels, for text smaller than it: the phone's
+/// sliders reach 500 pixels at any size (a twice-as-wide margin is kept), and text this big or
+/// bigger keeps the size itself as its most, as the tablet's sliders reach.
+pub const TEXT_OFFSET_MOST_PX: f32 = 1000.0;
+
+/// The most leading or raise either way for text `size` pixels tall, in sizes: a line's extra
+/// room stays within [`TEXT_OFFSET_MOST_PX`] or one size, whichever is more, so a line is never
+/// further from the next than that and the box no taller than its lines' share of it.
+pub fn text_offset_most(size: f32) -> f32 {
+    let size = if size.is_finite() { size.clamp(1.0, 4096.0) } else { 64.0 };
+    (TEXT_OFFSET_MOST_PX / size).max(1.0)
+}
+
+/// `v` within `most` either way; 0 if it is no number.
+fn within(v: f32, most: f32) -> f32 {
+    if v.is_finite() { v.clamp(-most, most) } else { 0.0 }
 }
 
 /// A stretch of a text layer's characters in a look of its own: its typeface and style, size,
@@ -241,12 +263,11 @@ impl Default for TextRun {
 
 impl TextRun {
     /// The same look with every number in range.
-    fn sanitized(mut self) -> TextRun {
-        let unit = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+    pub fn sanitized(mut self) -> TextRun {
         self.size = if self.size.is_finite() { self.size.clamp(1.0, 4096.0) } else { 64.0 };
-        self.kerning = unit(self.kerning);
-        self.tracking = unit(self.tracking);
-        self.baseline = unit(self.baseline);
+        self.kerning = within(self.kerning, TEXT_SPACING_MOST);
+        self.tracking = within(self.tracking, TEXT_SPACING_MOST);
+        self.baseline = within(self.baseline, text_offset_most(self.size));
         self.opacity = if self.opacity.is_finite() { self.opacity.clamp(0.0, 1.0) } else { 1.0 };
         self.color = self.color.map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
         self
@@ -355,12 +376,11 @@ impl LayerText {
 
     /// The same text with every number in range.
     pub fn sanitized(mut self) -> LayerText {
-        let unit = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
         self.size = if self.size.is_finite() { self.size.clamp(1.0, 4096.0) } else { 64.0 };
-        self.kerning = unit(self.kerning);
-        self.tracking = unit(self.tracking);
-        self.leading = unit(self.leading);
-        self.baseline = unit(self.baseline);
+        self.kerning = within(self.kerning, TEXT_SPACING_MOST);
+        self.tracking = within(self.tracking, TEXT_SPACING_MOST);
+        self.leading = within(self.leading, text_offset_most(self.size));
+        self.baseline = within(self.baseline, text_offset_most(self.size));
         self.opacity = if self.opacity.is_finite() { self.opacity.clamp(0.0, 1.0) } else { 1.0 };
         self.color = self.color.map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
         self.origin = self.origin.map(|c| if c.is_finite() { c.clamp(-1.0e6, 1.0e6) } else { 0.0 });
@@ -440,6 +460,10 @@ pub struct Layer {
     /// and undone with it, gone with it, and kept as they are while their plugin is off or gone.
     #[serde(default, deserialize_with = "or_default", skip_serializing_if = "BTreeMap::is_empty")]
     pub marks: BTreeMap<String, i64>,
+    /// Paint a transform moved off the canvas, kept to come back as it is moved in again (with
+    /// the setting on; saved in a file of its own, never exported).
+    #[serde(skip)]
+    pub outside: Option<std::sync::Arc<crate::outside::Paint>>,
 }
 
 /// What makes a layer a filter layer: the filter it runs over what is below it, as
@@ -557,6 +581,7 @@ impl Layer {
             plugin: None,
             filter: None,
             marks: BTreeMap::new(),
+            outside: None,
         }
     }
 
@@ -875,6 +900,10 @@ impl Document {
         d.height = height.clamp(1, MAX_CANVAS_EDGE);
         d.guide.centre = [d.width as f32 / 2.0, d.height as f32 / 2.0];
         d.guide.vanishing.clear();
+        // (paint kept off the canvas is cut off with the rest outside the new canvas)
+        for layer in &mut d.layers {
+            layer.outside = None;
+        }
         d
     }
 
@@ -1065,6 +1094,13 @@ impl Document {
 
     pub fn layer(&self, id: LayerId) -> Option<&Layer> {
         self.layers.iter().find(|l| l.id == id)
+    }
+
+    /// Sets layer `id`'s paint kept off the canvas (none: cut off).
+    pub fn set_outside(&mut self, id: LayerId, paint: Option<std::sync::Arc<crate::outside::Paint>>) {
+        if let Some(layer) = self.layer_mut(id) {
+            layer.outside = paint;
+        }
     }
 
     fn layer_mut(&mut self, id: LayerId) -> Option<&mut Layer> {
@@ -2309,6 +2345,54 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_keeps_the_phones_spacing_and_offsets_and_no_more() {
+        let text = |size: f32, v: f32| LayerText {
+            size,
+            kerning: v,
+            tracking: v,
+            leading: v,
+            baseline: v,
+            ..LayerText::default()
+        };
+        // ±500% kerning and tracking kept, more cut to it
+        let t = text(100.0, -5.0).sanitized();
+        assert_eq!((t.kerning, t.tracking), (-5.0, -5.0));
+        let t = text(100.0, 9.0).sanitized();
+        assert_eq!((t.kerning, t.tracking), (5.0, 5.0));
+        // ±500 pixels of leading and raise at a 1-point size (1.83 px at 132 dpi): 273 sizes
+        let small = 132.0 / 72.0;
+        let t = text(small, -500.0 / small).sanitized();
+        assert!((t.leading * small + 500.0).abs() < 0.01 && (t.baseline * small + 500.0).abs() < 0.01, "{t:?}");
+        // never more than the most in pixels, or one size for big text (the tablet's ±100%)
+        for size in [1.0f32, 1.83, 10.0, 183.0, 999.0, 1000.0, 1500.0, 4096.0] {
+            let t = text(size, 1e9).sanitized();
+            let most = TEXT_OFFSET_MOST_PX.max(size);
+            assert!((t.leading * size - most).abs() <= most * 1e-5, "{size}: {t:?}");
+            assert!((t.baseline * size - most).abs() <= most * 1e-5, "{size}: {t:?}");
+            let t = text(size, -1.0).sanitized();
+            assert_eq!((t.leading, t.baseline), (-1.0, -1.0), "one size always kept");
+        }
+        // a run alike, by its own size
+        let run =
+            TextRun { size: 2.0, kerning: -7.0, tracking: 0.5, baseline: 400.0, ..TextRun::default() }.sanitized();
+        assert_eq!((run.kerning, run.tracking, run.baseline), (-5.0, 0.5, 400.0));
+        let run = TextRun { size: 2.0, baseline: 900.0, ..TextRun::default() }.sanitized();
+        assert_eq!(run.baseline, 500.0);
+        // no numbers are none
+        let t = text(f32::NAN, f32::NAN).sanitized();
+        assert_eq!((t.size, t.kerning, t.tracking, t.leading, t.baseline), (64.0, 0.0, 0.0, 0.0, 0.0));
+        let t = text(f32::INFINITY, f32::NEG_INFINITY).sanitized();
+        assert_eq!((t.size, t.kerning, t.leading), (64.0, 0.0, 0.0));
+        // a size grown after a wide leading was set keeps the leading within its new most
+        let mut t = text(2.0, 400.0).sanitized();
+        assert_eq!(t.leading, 400.0);
+        t.size = 2000.0;
+        let t = t.sanitized();
+        assert_eq!(t.leading, 1.0);
+        assert_eq!(text_offset_most(f32::NAN), TEXT_OFFSET_MOST_PX / 64.0);
+    }
 
     #[test]
     fn a_mask_pixel_counts_by_its_brightness_and_greys_stay_as_they_are() {

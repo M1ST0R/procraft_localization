@@ -4,7 +4,10 @@
 //! two-finger tap (or the other mouse button) turns the image negative; all but the shape can also be made to repeat without
 //! seams. Cancel leaves the brush as it was, the tick keeps the change.
 
-use std::collections::HashSet;
+use procraft_core::tr;
+
+use crate::scroll::ScrollArea;
+use std::collections::{HashMap, HashSet};
 
 use egui::epaint::RectShape;
 use egui::{
@@ -49,10 +52,10 @@ const PICTURES: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "
 
 /// Where Import's pictures come from, in its menu's order.
 const IMPORTS: [(&Icon, &str, f32); 4] = [
-    (&icons::SOURCE_PHOTO_FILL, "Import a photo", 30.0),
-    (&icons::FOLDER_FILL, "Import a file", 30.0),
-    (&icons::SOURCE_BOOKS_FILL, "Source Library", 30.0),
-    (&icons::TEXT_PASTE, "Paste", 40.0),
+    (&icons::SOURCE_PHOTO_FILL, procraft_core::message!("Import a photo"), 30.0),
+    (&icons::FOLDER_FILL, procraft_core::message!("Import a file"), 30.0),
+    (&icons::SOURCE_BOOKS_FILL, procraft_core::message!("Source Library"), 30.0),
+    (&icons::TEXT_PASTE, procraft_core::message!("Paste"), 40.0),
 ];
 
 /// The source library while it shows: the grains (else the shapes), what is searched for, and
@@ -60,8 +63,9 @@ const IMPORTS: [(&Icon, &str, f32); 4] = [
 struct Library {
     grains: bool,
     query: String,
-    shapes: Vec<(String, TextureHandle)>,
-    grain_images: Vec<(String, TextureHandle)>,
+    shapes: Vec<String>,
+    grain_images: Vec<String>,
+    previews: HashMap<(bool, u32), Option<TextureHandle>>,
 }
 
 pub struct SourceEditor {
@@ -157,7 +161,7 @@ impl SourceEditor {
     /// brush changed.
     fn keep(&self, session: &CanvasSession) -> bool {
         match self.shipped.filter(|_| !self.repeating) {
-            Some(index) => session.set_studio_shipped_source(self.kind, index),
+            Some(index) => session.set_studio_library_source(self.kind, index),
             None => {
                 let pixels = self.result();
                 !pixels.is_empty() && session.set_studio_source(self.kind, pixels)
@@ -200,21 +204,21 @@ impl SourceEditor {
                 self.view(ui, page);
             }
             let title = match self.kind {
-                SourceKind::Shape => "Shape Editor",
-                SourceKind::Grain => "Grain Editor",
-                SourceKind::Metallic => "Metallic Editor",
-                SourceKind::Roughness => "Roughness Editor",
+                SourceKind::Shape => tr("Shape Editor"),
+                SourceKind::Grain => tr("Grain Editor"),
+                SourceKind::Metallic => tr("Metallic Editor"),
+                SourceKind::Roughness => tr("Roughness Editor"),
             };
             let at = page.min + vec2(24.0, if wide { 16.0 } else { 26.0 });
             text(ui.painter(), at, Align2::LEFT_TOP, title, 22.0, Weight::Bold, argb(TITLE));
             let top = page.top() + if wide { 10.0 } else { 20.0 };
             let right = page.right() - if wide { 12.0 } else { 20.0 };
             let done = Rect::from_min_size(pos2(right - 44.0, top), vec2(44.0, 45.0));
-            let mut buttons = vec![("Import", 71.0)];
+            let mut buttons = vec![(procraft_core::message!("Import"), 71.0)];
             if self.grain() {
-                buttons.push(("Auto repeat", 107.0));
+                buttons.push((procraft_core::message!("Auto repeat"), 107.0));
             }
-            buttons.push(("Cancel", 73.0));
+            buttons.push((procraft_core::message!("Cancel"), 73.0));
             let width: f32 = buttons.iter().map(|b| b.1).sum();
             let capsule = Rect::from_min_size(pos2(done.left() - 13.0 - width, top + 1.0), vec2(width, 43.0));
             ui.painter().rect_filled(capsule, 21.5, argb(CAPSULE));
@@ -229,7 +233,7 @@ impl SourceEditor {
                     ui.painter().rect_filled(button, 21.5, argb(pc::ACCENT));
                 }
                 let ink = if on { Color32::WHITE } else { argb(CAPSULE_INK) };
-                text(ui.painter(), button.center(), Align2::CENTER_CENTER, label, 17.0, Weight::Regular, ink);
+                text(ui.painter(), button.center(), Align2::CENTER_CENTER, tr(label), 17.0, Weight::Regular, ink);
                 if !ui.interact(button, ui.scope_id().with(("capsule", label)), Sense::click()).clicked() {
                     continue;
                 }
@@ -341,10 +345,15 @@ impl SourceEditor {
         };
         let mut changed = false;
         let sliders = [
-            (cell(0, first, 55.0), "Grain scale", one(1.0 + self.scale * 3.0), &mut self.scale),
-            (cell(1, first, 55.0), "Rotate", format!("{}°", (self.rotate * 360.0).round() as i32), &mut self.rotate),
-            (cell(0, second, 55.0), "Border overlap", named(self.overlap, "None", "Maximal"), &mut self.overlap),
-            (cell(1, second, 55.0), "Mask hardness", named(self.hardness, "Soft", "Hard"), &mut self.hardness),
+            (cell(0, first, 55.0), tr("Grain scale"), one(1.0 + self.scale * 3.0), &mut self.scale),
+            (
+                cell(1, first, 55.0),
+                tr("Rotate"),
+                format!("{}°", (self.rotate * 360.0).round() as i32),
+                &mut self.rotate,
+            ),
+            (cell(0, second, 55.0), tr("Border overlap"), named(self.overlap, "None", "Maximal"), &mut self.overlap),
+            (cell(1, second, 55.0), tr("Mask hardness"), named(self.hardness, "Soft", "Hard"), &mut self.hardness),
         ];
         for (rect, label, value, at) in sliders {
             if let Some(v) = repeat_slider(ui, rect, label, &value, *at) {
@@ -353,8 +362,8 @@ impl SourceEditor {
             }
         }
         for (rect, label, on) in [
-            (cell(0, third, 40.0), "Mirror overlap", &mut self.mirror),
-            (cell(1, third, 40.0), "Pyramid blending", &mut self.pyramid),
+            (cell(0, third, 40.0), tr("Mirror overlap"), &mut self.mirror),
+            (cell(1, third, 40.0), tr("Pyramid blending"), &mut self.pyramid),
         ] {
             let at = pos2(rect.left() + 16.0, rect.center().y);
             text(ui.painter(), at, Align2::LEFT_CENTER, label, 15.0, Weight::Regular, argb(REPEAT_LABEL));
@@ -370,9 +379,11 @@ impl SourceEditor {
     /// Where the image can come from, in a light popover under Import; a press elsewhere (but on
     /// Import, which closes it itself) closes it.
     fn import_menu(&mut self, ui: &Ui, look: &mut Look, import: Rect) {
-        let title = "Image source options";
+        let title = tr("Image source options");
         let title_height =
-            ui.painter().layout_no_wrap(title.to_owned(), Weight::Bold.font(22.0), Color32::WHITE).size().y;
+            crate::look::layout_no_wrap(ui.painter(), title.to_owned(), Weight::Bold.font(22.0), Color32::WHITE)
+                .size()
+                .y;
         let height = panel::ARROW_HEIGHT + 16.0 + title_height + 12.0 + 3.0 * 44.0 + 2.0 + 20.0 + 44.0 + 8.0;
         let rect = Rect::from_min_size(pos2(import.center().x - 160.0, import.top() + 47.0), vec2(320.0, height));
         // nothing under it is touched
@@ -400,7 +411,7 @@ impl SourceEditor {
             }
             look.icon(ui, icon, pos2(row.left() + 18.0 + 12.0, row.center().y), *size, argb(MENU_BLUE));
             let at = pos2(row.left() + 18.0 + 24.0 + 22.0, row.center().y);
-            text(ui.painter(), at, Align2::LEFT_CENTER, label, 17.0, Weight::Regular, argb(LIGHT_TEXT));
+            text(ui.painter(), at, Align2::LEFT_CENTER, tr(label), 17.0, Weight::Regular, argb(LIGHT_TEXT));
             if ui.interact(row, ui.scope_id().with(("import", k)), Sense::click()).clicked() {
                 picked = Some(k);
             }
@@ -417,10 +428,10 @@ impl SourceEditor {
         self.importing = None;
         match k {
             0 | 1 => {
-                let picked = picked_picture(if k == 0 { "Import a photo" } else { "Import a file" });
+                let picked = picked_picture(if k == 0 { tr("Import a photo") } else { tr("Import a file") });
                 self.take(picked);
             }
-            2 => self.library = Some(Library::new(ui.ctx(), self.grain())),
+            2 => self.library = Some(Library::new(self.grain())),
             _ => self.take(pasted()),
         }
     }
@@ -437,12 +448,13 @@ impl SourceEditor {
         ui.painter().rect_filled(sheet, 26, argb(LIBRARY_SHEET));
         let head = Rect::from_min_size(pos2(sheet.left() + 19.0, sheet.top() + 69.0), vec2(sheet.width() - 38.0, 39.0));
         let at = pos2(head.left(), head.center().y);
-        text(ui.painter(), at, Align2::LEFT_CENTER, "Source Library", 32.0, Weight::Bold, argb(LIBRARY_TITLE));
+        text(ui.painter(), at, Align2::LEFT_CENTER, tr("Source Library"), 32.0, Weight::Bold, argb(LIBRARY_TITLE));
         let at = pos2(head.right(), head.center().y);
-        let cancel = text(ui.painter(), at, Align2::RIGHT_CENTER, "Cancel", 17.0, Weight::Regular, argb(LIBRARY_DIM));
+        let cancel =
+            text(ui.painter(), at, Align2::RIGHT_CENTER, tr("Cancel"), 17.0, Weight::Regular, argb(LIBRARY_DIM));
         let mut close = ui.interact(cancel.expand(8.0), ui.scope_id().with("library cancel"), Sense::click()).clicked();
         let tabs = Rect::from_min_size(pos2(sheet.left() + 43.0, head.bottom() + 25.0), vec2(0.0, 45.0));
-        for (k, label) in ["Shape Source", "Grain Source"].into_iter().enumerate() {
+        for (k, label) in [tr("Shape Source"), tr("Grain Source")].into_iter().enumerate() {
             let tab =
                 Rect::from_min_size(pos2(tabs.left() + k as f32 * (115.0 + 11.0), tabs.top() + 2.0), vec2(115.0, 41.0));
             let on = library.grains == (k == 1);
@@ -456,17 +468,17 @@ impl SourceEditor {
         search_field(ui, search, &mut library.query);
         let query = library.query.trim().to_lowercase();
         let all = if library.grains { &library.grain_images } else { &library.shapes };
-        let shown: Vec<(usize, &(String, TextureHandle))> = all
+        let shown: Vec<_> = all
             .iter()
             .enumerate()
-            .filter(|(_, (name, _))| query.is_empty() || name.to_lowercase().contains(&query))
+            .filter(|(_, name)| query.is_empty() || name.to_lowercase().contains(&query))
             .collect();
         let grid =
             Rect::from_min_max(pos2(sheet.left() + 16.0, tabs.bottom()), pos2(sheet.right() - 16.0, sheet.bottom()));
         let step = (grid.width() - 2.0 * CELL_GAP) / 3.0 + CELL_GAP;
         let mut picked = None;
         ui.scope_builder(UiBuilder::new().max_rect(grid), |ui| {
-            egui::ScrollArea::vertical()
+            ScrollArea::vertical()
                 .id_salt(("source library", library.grains))
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
@@ -477,15 +489,26 @@ impl SourceEditor {
                             ui.add_space(CELL_ROW_GAP);
                         }
                         let (line, _) = ui.allocate_exact_size(vec2(grid.width(), CELL_HEIGHT), Sense::hover());
-                        for (c, (index, (name, texture))) in row.iter().enumerate() {
+                        for (c, &(index, name)) in row.iter().enumerate() {
                             let square =
                                 Rect::from_min_size(pos2(line.left() + step * c as f32, line.top()), vec2(CELL, 146.0));
+                            let cell = square.union(Rect::from_min_size(square.left_bottom(), vec2(CELL, 26.0)));
+                            if !ui.is_rect_visible(cell) {
+                                continue;
+                            }
+                            let index = index as u32;
+                            let texture = library.previews.entry((library.grains, index)).or_insert_with(|| {
+                                let pixels = procraft_core::studio_library_image(library.grains, index, false);
+                                picture(ui.ctx(), &pixels, false, false)
+                            });
                             ui.painter().rect_filled(square, 8, Color32::BLACK);
                             // filling the box, cropped
                             let crop = (1.0 - 146.0 / CELL) / 2.0;
                             let uv = Rect::from_min_max(pos2(0.0, crop), pos2(1.0, 1.0 - crop));
-                            ui.painter()
-                                .add(RectShape::filled(square, 8, Color32::WHITE).with_texture(texture.id(), uv));
+                            if let Some(texture) = texture {
+                                ui.painter()
+                                    .add(RectShape::filled(square, 8, Color32::WHITE).with_texture(texture.id(), uv));
+                            }
                             ui.painter().rect_stroke(
                                 square,
                                 8,
@@ -496,12 +519,11 @@ impl SourceEditor {
                             let painter = ui.painter().with_clip_rect(label.intersect(ui.clip_rect()));
                             let at = pos2(square.left() + 3.0, square.bottom() + 5.0);
                             text(&painter, at, Align2::LEFT_TOP, name, 13.0, Weight::Bold, argb(LIBRARY_TITLE));
-                            let cell = square.union(label);
                             // each kind takes its own: a grain picked in the shape editor is not taken
-                            if ui.interact(cell, ui.scope_id().with(("library cell", *index)), Sense::click()).clicked()
+                            if ui.interact(cell, ui.scope_id().with(("library cell", index)), Sense::click()).clicked()
                                 && library.grains == grain
                             {
-                                picked = Some(*index);
+                                picked = Some(index);
                             }
                         }
                     }
@@ -509,12 +531,13 @@ impl SourceEditor {
                 });
         });
         if let Some(index) = picked {
-            let images = procraft_core::source_library(grain);
-            self.image = images.into_iter().nth(index).map(|i| i.pixels).unwrap_or_default();
-            // the grains' Blank isn't a shipped grain
-            self.shipped = if grain { index.checked_sub(1) } else { Some(index) }.map(|i| i as u32);
-            self.stale = true;
-            close = true;
+            let pixels = procraft_core::studio_library_image(grain, index, true);
+            if !pixels.is_empty() {
+                self.image = pixels;
+                self.shipped = Some(index);
+                self.stale = true;
+                close = true;
+            }
         }
         if close {
             self.library = None;
@@ -523,14 +546,14 @@ impl SourceEditor {
 }
 
 impl Library {
-    fn new(ctx: &egui::Context, grains: bool) -> Library {
-        let load = |grain: bool| {
-            procraft_core::source_library(grain)
-                .into_iter()
-                .filter_map(|image| Some((image.name, picture(ctx, &image.pixels, false, false)?)))
-                .collect()
-        };
-        Library { grains, query: String::new(), shapes: load(false), grain_images: load(true) }
+    fn new(grains: bool) -> Library {
+        Library {
+            grains,
+            query: String::new(),
+            shapes: procraft_core::studio_source_library(false),
+            grain_images: procraft_core::studio_source_library(true),
+            previews: HashMap::new(),
+        }
     }
 }
 
@@ -598,7 +621,7 @@ fn search_field(ui: &mut Ui, field: Rect, query: &mut String) {
     let typing = Rect::from_min_max(pos2(glass.right() + 9.0, field.top()), pos2(field.right() - 12.0, field.bottom()));
     if query.is_empty() {
         let at = pos2(typing.left(), typing.center().y);
-        text(ui.painter(), at, Align2::LEFT_CENTER, "Search Library", 17.0, Weight::Regular, hint);
+        text(ui.painter(), at, Align2::LEFT_CENTER, tr("Search Library"), 17.0, Weight::Regular, hint);
     }
     egui::TextEdit::singleline(query)
         .id(Id::unique("source library search"))
@@ -615,10 +638,10 @@ fn search_field(ui: &mut Ui, field: Rect, query: &mut String) {
 
 /// A picture the user picks, as a source image; none if they pick none or it can't be read.
 fn picked_picture(title: &str) -> Option<Vec<u8>> {
-    let path = crate::files::dialog().set_title(title).add_filter("Pictures", PICTURES).pick_file()?;
+    let path = crate::files::dialog().set_title(title).add_filter(tr("Pictures"), PICTURES).pick_file()?;
     let picture = std::fs::read(&path).ok().and_then(|bytes| image::load_from_memory(&bytes).ok());
     let Some(picture) = picture else {
-        crate::files::tell("Can't import it", "This picture can't be opened.");
+        crate::files::tell(tr("Can't import it"), tr("This picture can't be opened."));
         return None;
     };
     // a big picture made smaller first: the source is far smaller still
@@ -639,7 +662,7 @@ fn pasted() -> Option<Vec<u8>> {
     }
     let image = arboard::Clipboard::new().ok().and_then(|mut c| c.get_image().ok());
     let Some(image) = image else {
-        crate::files::tell("Can't paste", "There's no picture to paste.");
+        crate::files::tell(tr("Can't paste"), tr("There's no picture to paste."));
         return None;
     };
     Some(procraft_core::source_from_picture(image.bytes.into_owned(), image.width as u32, image.height as u32))

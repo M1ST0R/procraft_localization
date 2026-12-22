@@ -22,7 +22,7 @@ The Android and Desktop workflows publish test artifacts, not GitHub Releases. A
 - Linux: `ProCraft-LangPack-Linux-x86_64` (AppImage, DEB and tar.gz).
 - iPadOS: `ipados-unsigned-ipa` (unsigned IPA; cannot be installed as-is without signing).
 
-The Android workflow reads `procraft.version` and `procraft.versionCode` from `android/gradle.properties`. For the current `0.0.8-beta` source version, the base code is `801`; the arm64 APK code is `8012`. The workflow verifies the APK's signature, package ID, version name, version code and SHA-256 checksum.
+The Android workflow reads `procraft.version` and `procraft.versionCode` from `android/gradle.properties`. For the current `0.0.9-beta` source version, the base code is `901`; the arm64 APK code is `9012`. The workflow verifies the APK's signature, package ID, version name, version code and SHA-256 checksum.
 
 The iPad workflow runs automatically only when iOS/shared Rust/plugin/assets code changes, or when started manually. It does not publish releases.
 
@@ -63,7 +63,7 @@ The scheduled workflow runs every Monday at 09:00 UTC. It checks:
 
 The report appears in the Actions run summary and as the `ProCraft-upstream-update-report` artifact. Potential fixes/security items are identified from commit-message keywords only; they are review candidates, not verified fixes or confirmed vulnerabilities. The GitHub Compare API returns at most 300 changed paths; when that cap is reached, the report marks its path/category breakdown as partial and links to the full upstream comparison. It is also possible to run the monitor manually from the Actions tab.
 
-The baseline is stored in `.github/upstream.json`. It currently records `v0.0.8-beta` and commit `b5486737a9fe26b6e50b361505b0e838bb05b307`.
+The baseline is stored in `.github/upstream.json`. It currently records `v0.0.9-beta` and commit `00cab1f7d02f193ec36780febdf0f990c05737cb`.
 
 **The monitor is report-only.** It does not merge upstream code, create branches, change the baseline, commit or push. A new upstream release or a series of unreleased commits is a review signal, not permission to import it automatically.
 

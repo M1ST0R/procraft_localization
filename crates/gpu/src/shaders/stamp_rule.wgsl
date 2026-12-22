@@ -5,7 +5,8 @@
 // and is written once. Appended to stamp.wgsl, whose stamp_paint shades each stamp as the
 // fragment shader does; then the pass that runs it (stamp_rule_compute.wgsl, or on a GPU without
 // compute passes stamp_rule_frag.wgsl, which lays every stroke so), with where the stamps and the
-// tiles are read from: `rule_float` and `rule_word`.
+// tiles are read from: `rule_float` and `rule_word`, and the layer as it was before the stroke:
+// `rule_layer_at`.
 
 const RULE_TILE: u32 = 16u;
 const RULE_ROW: u32 = 1024u;
@@ -25,43 +26,49 @@ fn rule_stamp(k: u32, p: vec2<f32>, out: ptr<function, StampOut>) -> bool {
     let c = cos(angle);
     let s = sin(angle);
     let q = vec2<f32>(d.x * c + d.y * s, -d.x * s + d.y * c) / half;
-    // the quad, a pixel to spare past the stamp
-    let reach = (half + 1.0) / half;
-    if (abs(q.x) > reach.x || abs(q.y) > reach.y) {
-        return false;
+    // the quad, a pixel to spare past the stamp (the round tip: its picture's square, as vs_stamp)
+    let apron = select(vec2<f32>(1.0), round_apron(half), su.shape < 0 && su.shape_sharp == 0u);
+    let reach = (half + apron) / half;
+    let inside = !(abs(q.x) > reach.x || abs(q.y) > reach.y);
+    if (inside) {
+        let grain_offset = vec2<f32>(rule_float(b + 6u), rule_float(b + 7u));
+        let flip = vec2<f32>(rule_float(b + 8u), rule_float(b + 9u));
+        let tint = vec4<f32>(rule_float(b + 10u), rule_float(b + 11u), rule_float(b + 12u), rule_float(b + 13u));
+        let look = vec4<f32>(rule_float(b + 14u), rule_float(b + 15u), rule_float(b + 16u), rule_float(b + 17u));
+        let more = vec4<f32>(rule_float(b + 18u), rule_float(b + 19u), rule_float(b + 20u), rule_float(b + 21u));
+        let turn = rule_float(b + 23u);
+        (*out).pos = vec4<f32>(p, 0.0, 1.0);
+        (*out).q = q;
+        (*out).radius = r;
+        (*out).alpha = rule_float(b + 3u);
+        (*out).grain_at = grain_read(grain_offset, d, turn, look.y);
+        (*out).fill = flip * half / (half + QUAD_REACH);
+        (*out).color = mix(tinted(su.color.rgb, tint, rule_float(b + 22u)), su.secondary.rgb, look.z);
+        (*out).look = look;
+        (*out).grain_press = more.x;
+        (*out).grain_bleed = more.y;
+        (*out).transfer = more.z;
+        let tip = rule_float(b + 24u);
+        (*out).layer = su.shape + tip_of(tip);
+        (*out).behind = select(0u, 1u, tip < 0.0);
+        (*out).finish = vec3<f32>(rule_float(b + 25u), rule_float(b + 26u), rule_float(b + 27u));
     }
-    let grain_offset = vec2<f32>(rule_float(b + 6u), rule_float(b + 7u));
-    let flip = vec2<f32>(rule_float(b + 8u), rule_float(b + 9u));
-    let tint = vec4<f32>(rule_float(b + 10u), rule_float(b + 11u), rule_float(b + 12u), rule_float(b + 13u));
-    let look = vec4<f32>(rule_float(b + 14u), rule_float(b + 15u), rule_float(b + 16u), rule_float(b + 17u));
-    let more = vec4<f32>(rule_float(b + 18u), rule_float(b + 19u), rule_float(b + 20u), rule_float(b + 21u));
-    let turn = rule_float(b + 23u);
-    (*out).pos = vec4<f32>(p, 0.0, 1.0);
-    (*out).q = q;
-    (*out).radius = r;
-    (*out).alpha = rule_float(b + 3u);
-    (*out).grain_at = grain_read(grain_offset, d, turn, look.y);
-    (*out).fill = flip * half / (half + QUAD_REACH);
-    (*out).color = mix(tinted(su.color.rgb, tint, rule_float(b + 22u)), su.secondary.rgb, look.z);
-    (*out).look = look;
-    (*out).grain_press = more.x;
-    (*out).grain_bleed = more.y;
-    (*out).transfer = more.z;
-    (*out).layer = su.shape + i32(rule_float(b + 24u));
-    (*out).finish = vec3<f32>(rule_float(b + 25u), rule_float(b + 26u), rule_float(b + 27u));
-    return true;
+    return inside;
 }
 
 // `x` rounded to the nearest half float (ties to even), kept in a float: worked out on its bits,
 // so that no compiler takes a round trip through half floats for one that changes nothing
 fn to_half(x: f32) -> f32 {
+    var h = 0.0;
     if (abs(x) < 6.1035156e-5) {
         // below half floats' normal range: their step there
-        return round(x * 16777216.0) / 16777216.0;
+        h = round(x * 16777216.0) / 16777216.0;
+    } else {
+        let b = bitcast<u32>(x);
+        let kept = b + 4095u + ((b >> 13u) & 1u);
+        h = bitcast<f32>(kept & 0xffffe000u);
     }
-    let b = bitcast<u32>(x);
-    let kept = b + 4095u + ((b >> 13u) & 1u);
-    return bitcast<f32>(kept & 0xffffe000u);
+    return h;
 }
 
 // `c` rounded to half floats
@@ -70,23 +77,30 @@ fn halves(c: vec4<f32>) -> vec4<f32> {
 }
 
 // The paint at canvas pixel `px`, part pixel `at`, once the stamps over its tile are laid on
-// `paint` by the part's rule (1: gradual, 2: towards the transfer; where every stroke is laid so,
-// 0: over, 3: the strongest).
-fn rule_laid(paint_in: vec4<f32>, px: vec2<i32>, at: vec2<u32>) -> vec4<f32> {
+// `paint` by the part's `rule` (1: gradual, 2: towards the transfer; where every stroke is laid
+// so, 0: over, 3: the strongest). A compute pass takes the rule as a constant, one pass made for
+// each (see stamp_rule_compute.wgsl), so that its choice is made as the pass is compiled and not
+// stamp by stamp: read from the part's list inside the loop, the Adreno 750's compiler (Vulkan and
+// OpenGL ES alike) got it wrong, a stroke going towards its transfer laid as the strongest and a
+// gradual one fainter or stronger by turns, in the plain pass and the carried one each its own way.
+fn rule_laid(paint_in: vec4<f32>, px: vec2<i32>, at: vec2<u32>, rule: u32) -> vec4<f32> {
     let tile = at / RULE_TILE;
     let across = rule_word(2u);
-    let rule = rule_word(3u);
     let entry = 4u + 2u * (tile.y * across + tile.x);
     let first = rule_word(entry);
     let count = rule_word(entry + 1u);
     var paint = paint_in;
     let p = vec2<f32>(px) + 0.5;
+    // the layer here as it was before the stroke, which stamps laid behind lay over their colour
+    let before = rule_layer_at(px);
     var stamp: StampOut;
     for (var j = 0u; j < count; j++) {
         if (!rule_stamp(rule_word(first + j), p, &stamp)) {
             continue;
         }
-        let laid = stamp_paint(stamp);
+        let behind = stamp.behind == 1u;
+        let painted = stamp_paint(stamp);
+        let laid = select(painted, laid_behind(painted, before), behind);
         if (rule == 3u) {
             // the strongest of each, as a blend by max keeps it
             paint = max(paint, laid);
@@ -116,7 +130,9 @@ fn rule_laid(paint_in: vec4<f32>, px: vec2<i32>, at: vec2<u32>) -> vec4<f32> {
             w = select(0.0, cover * (t - a) / max(1.0 - a, 1e-6), t > a);
         }
         w = clamp(w, 0.0, 1.0);
-        paint = vec4<f32>(stamp.color * w, w) + paint * (1.0 - w);
+        // (laid behind: what the layer held there before the stroke over its colour)
+        let colour = select(stamp.color, before.rgb + stamp.color * (1.0 - before.a), behind);
+        paint = vec4<f32>(colour * w, w) + paint * (1.0 - w);
     }
     return paint;
 }

@@ -5,7 +5,7 @@ use procraft_engine::document::{BlendMode, Document, LayerId, LayerKind, Place, 
 
 use crate::CanvasSession;
 
-pub(crate) const BLEND_MODE_STEP: &str = "blend mode";
+pub(crate) const BLEND_MODE_STEP: &str = crate::message!("blend mode");
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct LayerInfo {
@@ -77,7 +77,20 @@ pub enum LayerType {
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct BlendModeInfo {
     pub id: u32,
+    /// The name used to look up the mode's glyph and abbreviation.
     pub name: String,
+    pub label: String,
+}
+
+impl BlendModeInfo {
+    fn new(id: u32, name: &str) -> Self {
+        let label = match id {
+            id if id == BlendMode::Screen.id() => crate::i18n::tr_key("Screen (blend mode)", name),
+            id if id == BlendMode::Add.id() => crate::i18n::tr_key("Add (blend mode)", name),
+            _ => crate::tr(name),
+        };
+        Self { id, name: name.to_owned(), label: label.to_owned() }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -172,6 +185,21 @@ pub fn row_hold_seconds() -> f32 {
     ROW_HOLD_SECONDS
 }
 
+/// A layer's row swiped left this far (points the finger went) and let go opens on its buttons
+/// all the way; less springs back. Short of it, a quick flick too.
+pub const ROW_SWIPE_OPENS: f32 = 21.0;
+
+/// An open row swiped back right more than this (points) and let go shuts.
+pub const ROW_SWIPE_SHUTS: f32 = 2.0;
+
+/// Whether a layer's row, open on its buttons (`open`) or shut, is open once let go after the
+/// finger went `moved` points across it (left negative), all told from where it came down: shut,
+/// a slight swipe left past [`ROW_SWIPE_OPENS`] opens it all; open, any swipe back right shuts it.
+#[uniffi::export]
+pub fn layer_row_opens(moved: f32, open: bool) -> bool {
+    if open { moved <= ROW_SWIPE_SHUTS } else { moved < -ROW_SWIPE_OPENS }
+}
+
 impl RowDrop {
     /// The engine's place for it; none for [`RowDrop::Stays`].
     pub(crate) fn engine(self) -> Option<Place> {
@@ -188,11 +216,11 @@ impl RowDrop {
 /// The shown row as [`place_drop`] weighs it: where it is laid out (if it is), whether it is the
 /// last shown of the group it is in, and whether a drag held over it lets go onto it.
 #[derive(Clone, Copy, Debug)]
-struct DropRow {
-    id: u64,
-    span: Option<(f32, f32)>,
-    last_in_group: bool,
-    holdable: bool,
+pub(crate) struct DropRow {
+    pub(crate) id: u64,
+    pub(crate) span: Option<(f32, f32)>,
+    pub(crate) last_in_group: bool,
+    pub(crate) holdable: bool,
 }
 
 /// Where a drag lets go at `y`, by `rows` (the panel's rows shown, top down, without the ones
@@ -201,7 +229,7 @@ struct DropRow {
 /// half of the last row of a group, under it in that group; otherwise just above the first row
 /// whose middle is at or under `y` (out of a group by its row's upper half, into an open one by
 /// its row's lower half), or at the bottom.
-fn place_drop(rows: &[DropRow], y: f32, over_own: bool, held: Option<u64>) -> RowDrop {
+pub(crate) fn place_drop(rows: &[DropRow], y: f32, over_own: bool, held: Option<u64>) -> RowDrop {
     let within = |r: &DropRow| r.span.is_some_and(|(top, bottom)| y >= top && y < bottom);
     if let Some(r) = held.and_then(|h| rows.iter().find(|r| r.id == h)).filter(|r| r.holdable && within(r)) {
         return RowDrop::Onto { target: r.id };
@@ -242,10 +270,10 @@ fn lock_name(d: &Document, id: LayerId, on: bool) -> &'static str {
     let by_group = |l: &procraft_engine::document::Layer| !on && !l.locked && !d.locked_groups(id).is_empty();
     let group = d.layer(id).is_some_and(|l| l.kind == LayerKind::Group || by_group(l));
     match (on, group) {
-        (true, false) => "Lock layer",
-        (false, false) => "Unlock layer",
-        (true, true) => "Lock Layer Group",
-        (false, true) => "Unlock Layer Group",
+        (true, false) => crate::message!("Lock layer"),
+        (false, false) => crate::message!("Unlock layer"),
+        (true, true) => crate::message!("Lock Layer Group"),
+        (false, true) => crate::message!("Unlock Layer Group"),
     }
 }
 
@@ -258,95 +286,95 @@ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRo
     let unlocked = !l.locked;
     let mut rows = Vec::new();
     let mut row = |option, label: &str, switch_on: Option<bool>| {
-        rows.push(LayerOptionRow { option, label: label.to_owned(), enabled: true, switch_on });
+        rows.push(LayerOptionRow { option, label: crate::tr(label).to_owned(), enabled: true, switch_on });
     };
     if unlocked {
-        row(O::Rename, "Rename", None);
+        row(O::Rename, crate::message!("Rename"), None);
     }
     match l.kind {
         LayerType::Group => {
             if unlocked {
-                row(O::Ungroup, "Ungroup", None);
-                row(O::Flatten, "Flatten", None);
+                row(O::Ungroup, crate::message!("Ungroup"), None);
+                row(O::Flatten, crate::message!("Flatten"), None);
             }
         }
         LayerType::Mask => {
             if unlocked {
-                row(O::Select, "Select", None);
-                row(O::Fill, "Fill Layer", None);
-                row(O::Clear, "Clear", None);
-                row(O::Invert, "Invert", None);
+                row(O::Select, crate::message!("Select"), None);
+                row(O::Fill, crate::message!("Fill Layer"), None);
+                row(O::Clear, crate::message!("Clear"), None);
+                row(O::Invert, crate::message!("Invert"), None);
             }
         }
         // a filter layer: its settings; it has no paint to select, copy, fill or invert
         LayerType::Paint if l.filter.is_some() => {
             if unlocked {
-                row(O::FilterSettings, "Filter Settings", None);
+                row(O::FilterSettings, crate::message!("Filter Settings"), None);
             }
             if !masked {
-                row(O::Mask, "Mask", None);
+                row(O::Mask, crate::message!("Mask"), None);
             }
             if l.can_clip {
-                row(O::ClippingMask, "Clipping Mask", Some(l.clipped));
+                row(O::ClippingMask, crate::message!("Clipping Mask"), Some(l.clipped));
             }
         }
         LayerType::Paint => {
-            row(O::Select, "Select", None);
-            row(O::Copy, "Copy", None);
+            row(O::Select, crate::message!("Select"), None);
+            row(O::Copy, crate::message!("Copy"), None);
             // a text layer's pixels come from its text, a plugin's layer's from its items: nothing to
             // fill, clear, lock or invert
             let drawn_from_data = l.text || l.plugin_kind.is_some();
             if !drawn_from_data && unlocked {
-                row(O::Fill, "Fill Layer", None);
-                row(O::Clear, "Clear", None);
-                row(O::AlphaLock, "Alpha Lock", Some(l.alpha_lock));
+                row(O::Fill, crate::message!("Fill Layer"), None);
+                row(O::Clear, crate::message!("Clear"), None);
+                row(O::AlphaLock, crate::message!("Alpha Lock"), Some(l.alpha_lock));
             }
             // one mask each: with one, its Merge Mask comes last instead
             if !masked {
-                row(O::Mask, "Mask", None);
+                row(O::Mask, crate::message!("Mask"), None);
             }
             if l.can_clip {
-                row(O::ClippingMask, "Clipping Mask", Some(l.clipped));
+                row(O::ClippingMask, crate::message!("Clipping Mask"), Some(l.clipped));
             }
             if l.text {
                 if unlocked {
-                    row(O::EditText, "Edit Text", None);
-                    row(O::Rasterize, "Rasterize", None);
+                    row(O::EditText, crate::message!("Edit Text"), None);
+                    row(O::Rasterize, crate::message!("Rasterize"), None);
                 }
             } else if l.plugin_kind.is_some() {
                 if guided || l.assisted {
-                    row(O::DrawingAssist, "Drawing Assist", Some(l.assisted));
+                    row(O::DrawingAssist, crate::message!("Drawing Assist"), Some(l.assisted));
                 }
                 // its strokes cleared, recoloured or restyled as strokes
                 if unlocked {
-                    row(O::Clear, "Clear", None);
-                    row(O::Recolour, "Recolour", None);
-                    row(O::ApplyBrush, "Apply Brush", None);
-                    row(O::Rasterize, "Rasterize", None);
+                    row(O::Clear, crate::message!("Clear"), None);
+                    row(O::Recolour, crate::message!("Recolour"), None);
+                    row(O::ApplyBrush, crate::message!("Apply Brush"), None);
+                    row(O::Rasterize, crate::message!("Rasterize"), None);
                 }
             } else {
                 // offered once the canvas's drawing guide has been on (on or off since), or while
                 // the layer has it
                 if guided || l.assisted {
-                    row(O::DrawingAssist, "Drawing Assist", Some(l.assisted));
+                    row(O::DrawingAssist, crate::message!("Drawing Assist"), Some(l.assisted));
                 }
                 if unlocked {
-                    row(O::Invert, "Invert", None);
+                    row(O::Invert, crate::message!("Invert"), None);
                 }
             }
-            row(O::Reference, "Reference", Some(l.reference));
+            row(O::Reference, crate::message!("Reference layer"), Some(l.reference));
         }
     }
     if l.kind != LayerType::Mask && unlocked {
         if l.can_merge {
-            row(O::MergeDown, "Merge Down", None);
+            row(O::MergeDown, crate::message!("Merge Down"), None);
         }
         if l.can_combine {
-            row(O::CombineDown, "Combine Down", None);
+            row(O::CombineDown, crate::message!("Combine Down"), None);
         }
     }
     if masked && unlocked {
-        row(O::MergeMask, "Merge Mask", None);
+        row(O::MergeMask, crate::message!("Merge Mask"), None);
     }
     rows
 }
@@ -374,8 +402,21 @@ pub fn set_resident_budget(bytes: u64) {
     RESIDENT_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// What the layers' textures may take, bytes: the device's budget (see [`RESIDENT_BUDGET`]) under
+/// the ceiling learnt from how the app's runs ended (see `memory_ceiling`).
 pub(crate) fn resident_budget() -> u64 {
-    RESIDENT_BUDGET.load(std::sync::atomic::Ordering::Relaxed)
+    #[cfg(test)]
+    if let Some(budget) = TEST_RESIDENT_BUDGET.with(std::cell::Cell::get) {
+        return crate::memory_ceiling::capped(budget);
+    }
+    crate::memory_ceiling::capped(RESIDENT_BUDGET.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A test's own [`RESIDENT_BUDGET`] for the canvases made on its thread, tests on other threads
+    /// keeping theirs.
+    pub(crate) static TEST_RESIDENT_BUDGET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// What a canvas holds besides its layers, in layers' worth: its stroke (two), composite and
@@ -389,6 +430,31 @@ pub(crate) fn canvas_budget(width: u32, height: u32) -> u64 {
     let budget = resident_budget();
     let per = u64::from(width) * u64::from(height) * 4;
     if budget == 0 { 0 } else { budget.saturating_sub(CANVAS_LAYERS * per).max(per.max(1)) }
+}
+
+/// [`canvas_budget`] for a canvas being made now: no more than the memory free leaves room for,
+/// the canvas's other textures counted first (a layer's worth at least). A device the system has
+/// left little memory opens a big artwork with fewer of its layers on the GPU, the rest kept
+/// compressed until needed, rather than having the app closed for its memory as it opens (a
+/// tablet of 6 GB with 1.2 GB free was, opening 20 layers of 4000 px square, #551). As it is
+/// where the system doesn't say what it has free. `layers`: how many it opens with (told in the
+/// log when fewer go on the GPU for it).
+pub(crate) fn opening_budget(width: u32, height: u32, layers: usize) -> u64 {
+    let budget = canvas_budget(width, height);
+    let per = (u64::from(width) * u64::from(height) * 4).max(1);
+    let Some(spare) = crate::device::memory_to_spare().filter(|_| budget > 0) else { return budget };
+    let room = spare.saturating_sub(CANVAS_LAYERS * per).max(per);
+    let fit = |b: u64| layers.min(procraft_gpu::most_resident(b, width, height));
+    if fit(room) < fit(budget) {
+        log::info!(
+            "the layers' textures kept to {} MB for the memory free now ({} MB past what is left to \
+             the system; their budget {} MB)",
+            room >> 20,
+            spare >> 20,
+            budget >> 20
+        );
+    }
+    budget.min(room)
 }
 
 /// How many layers a canvas holds, has, and of which kinds.
@@ -415,34 +481,25 @@ pub fn srgb_profile() -> Vec<u8> {
 /// The layer blend modes in the order the panel lists them.
 #[uniffi::export]
 pub fn blend_modes() -> Vec<BlendModeInfo> {
-    BlendMode::ALL.iter().map(|m| BlendModeInfo { id: m.id(), name: m.name().to_owned() }).collect()
+    BlendMode::ALL.iter().map(|m| BlendModeInfo::new(m.id(), m.name())).collect()
 }
 
 /// The modes a brush and its burnt edges blend by, in the order the studio lists them.
 #[uniffi::export]
 pub fn brush_blend_modes() -> Vec<BlendModeInfo> {
-    procraft_engine::brush::brush_blends()
-        .into_iter()
-        .map(|(id, name)| BlendModeInfo { id, name: name.to_owned() })
-        .collect()
+    procraft_engine::brush::brush_blends().into_iter().map(|(id, name)| BlendModeInfo::new(id, name)).collect()
 }
 
 /// The modes a dual brush's two strokes combine by, in the order the studio lists them.
 #[uniffi::export]
 pub fn combine_blend_modes() -> Vec<BlendModeInfo> {
-    procraft_engine::brush::combine_modes()
-        .into_iter()
-        .map(|(id, name)| BlendModeInfo { id, name: name.to_owned() })
-        .collect()
+    procraft_engine::brush::combine_modes().into_iter().map(|(id, name)| BlendModeInfo::new(id, name)).collect()
 }
 
 /// The modes a brush's grain blends by, in the order the studio lists them.
 #[uniffi::export]
 pub fn grain_blend_modes() -> Vec<BlendModeInfo> {
-    procraft_engine::brush::grain_blends()
-        .into_iter()
-        .map(|(id, name)| BlendModeInfo { id, name: name.to_owned() })
-        .collect()
+    procraft_engine::brush::grain_blends().into_iter().map(|(id, name)| BlendModeInfo::new(id, name)).collect()
 }
 
 #[uniffi::export]
@@ -450,18 +507,19 @@ impl CanvasSession {
     /// Lets go of the GPU memory kept only to make later work quicker (spare textures, upload and
     /// readback buffers, the canvas the brushes' sample strokes are drawn on): for when the system
     /// is short of memory or the app is put away. Nothing shown changes; what is let go is made
-    /// again when next wanted.
+    /// again when next wanted. Called on the app's own thread, it never waits on the canvas: held
+    /// a while (a frame on a slow GPU), the next frame lets it go instead. (A tablet short of memory
+    /// had its interface wait seconds here behind a frame, and the system asked whether to close
+    /// the app.)
     pub fn trim_memory(&self) {
-        let mut guard = self.shared.lock();
-        let st = &mut *guard;
-        if let Some(canvas) = st.canvas.as_mut() {
-            canvas.let_go_of_spares();
-        }
-        st.preview = None;
-        if let Some(gpu) = st.gpu.as_ref() {
-            gpu.let_go_of_kept_buffers();
-        }
         crate::big_pictures::let_go();
+        match self.shared.lock_soon(crate::touch::mail::WAIT_MOST) {
+            Some(mut guard) => guard.trim_memory_now(),
+            None => {
+                self.shared.trim_wanted.store(true, std::sync::atomic::Ordering::Release);
+                self.shared.wake.notify_all();
+            }
+        }
     }
 
     /// The visible paint layers with something drawn under window point (`x`, `y`), top first.
@@ -592,7 +650,7 @@ impl CanvasSession {
     /// "Frame N" ("Page N") by the frames there are with it. With a layer inside a group current,
     /// it goes above that group's frame, at the top level, not into the group.
     pub fn add_frame(&self) -> u64 {
-        self.change("new layer", |d| {
+        self.change(crate::message!("new layer"), |d| {
             if !d.has_room(1) {
                 return None;
             }
@@ -625,7 +683,7 @@ impl CanvasSession {
             }
         }
         let ok = self
-            .change("select layer", |d| {
+            .change(crate::message!("select layer"), |d| {
                 d.clear_picks();
                 d.set_current(id).then_some(())
             })
@@ -648,12 +706,12 @@ impl CanvasSession {
 
     /// Picks layer `id` to act on with the current one, or unpicks it: an undo step.
     pub fn pick_layer(&self, id: u64) -> bool {
-        self.change("pick layer", |d| d.toggle_pick(LayerId(id)).then_some(())).is_some()
+        self.change(crate::message!("pick layer"), |d| d.toggle_pick(LayerId(id)).then_some(())).is_some()
     }
 
     /// Picks every layer: an undo step.
     pub fn pick_all_layers(&self) -> bool {
-        self.change("select all layers", |d| d.pick_all().then_some(())).is_some()
+        self.change(crate::message!("select all layers"), |d| d.pick_all().then_some(())).is_some()
     }
 
     /// The current and picked layers, bottom first.
@@ -664,7 +722,7 @@ impl CanvasSession {
     /// Puts the current and picked layers in a new group where the top of them was; returns the
     /// group, or 0.
     pub fn group_picked(&self) -> u64 {
-        self.change("group layers", |d| d.group_chosen().map(|g| g.0)).unwrap_or(0)
+        self.change(crate::message!("group layers"), |d| d.group_chosen().map(|g| g.0)).unwrap_or(0)
     }
 
     /// Copies of the current and picked layers, together above the top of them; the copies are
@@ -681,8 +739,9 @@ impl CanvasSession {
             return false;
         }
         st.doc = trial;
+        note_layers(crate::message!("duplicate layers"), before.layers().len(), &st.doc);
         if let Some(canvas) = st.canvas.as_mut() {
-            canvas.name_next_step("duplicate layers");
+            canvas.name_next_step(crate::message!("duplicate layers"));
             canvas.duplicate_layers(pairs, before);
         }
         st.revision += 1;
@@ -698,7 +757,7 @@ impl CanvasSession {
 
     /// Removes the current and picked layers (the last layer stays); nothing while one is locked.
     pub fn delete_picked(&self) -> bool {
-        self.change("delete layers", |d| d.delete_chosen().then_some(())).is_some()
+        self.change(crate::message!("delete layers"), |d| d.delete_chosen().then_some(())).is_some()
     }
 
     /// Merges the picked layers above the bottom one of what is chosen into it.
@@ -713,10 +772,32 @@ impl CanvasSession {
         self.merge_chosen(Some((LayerId(a), LayerId(b))))
     }
 
+    /// Removes layer `id` with its mask, or a group with everything in it (one undo step); never a
+    /// locked one. The canvas keeps a layer: a group holding every layer goes with an empty layer
+    /// taking its place, and the last layer stays.
     pub fn delete_layer(&self, id: u64) -> bool {
-        self.change("delete layer", |d| {
-            let unlocked = d.layer(LayerId(id)).is_some() && !d.is_locked(LayerId(id));
-            (unlocked && d.delete_layer(LayerId(id))).then_some(())
+        self.change(crate::message!("delete layer"), |d| {
+            let id = LayerId(id);
+            if d.layer(id).is_none() || d.is_locked(id) {
+                return None;
+            }
+            if d.delete_layer(id) {
+                return Some(());
+            }
+            if d.layer(id).is_none_or(|l| l.kind != LayerKind::Group) {
+                return None;
+            }
+            let mut trial = d.clone();
+            trial.set_current(id);
+            // (above the group, in the group holding it)
+            let empty = trial.add_layer();
+            if !trial.delete_layer(id) {
+                return None;
+            }
+            let name = format!("Layer {}", trial.layers().len());
+            trial.rename(empty, &name);
+            *d = trial;
+            Some(())
         })
         .is_some()
     }
@@ -729,12 +810,17 @@ impl CanvasSession {
 
     /// Gives paint layer `id` a mask (white: showing all of it), made current; returns its id.
     pub fn add_mask(&self, id: u64) -> Option<u64> {
-        let mask = self.change("mask", |d| if d.has_room(1) { d.add_mask(LayerId(id)) } else { None })?;
+        let mask =
+            self.change(crate::message!("mask"), |d| if d.has_room(1) { d.add_mask(LayerId(id)) } else { None })?;
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let white = vec![255u8; st.doc.width() as usize * st.doc.height() as usize * 4];
         if let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) {
             let _ = canvas.upload_layer(gpu, mask, &white);
+        } else if st.pixels_waiting() {
+            // an artwork opened, its canvas not made yet: the mask waits for it, white, with the
+            // layers' pixels as opened
+            st.pending_pixels.push((mask, crate::project::Opened::Pixels(white)));
         }
         self.shared.frame(st);
         Some(mask.0)
@@ -743,12 +829,12 @@ impl CanvasSession {
     /// Puts layer or group `id` and what is below it in a new group, or into the group below;
     /// returns the group's id.
     pub fn combine_down(&self, id: u64) -> Option<u64> {
-        self.change("combine down", |d| d.combine_down(LayerId(id))).map(|g| g.0)
+        self.change(crate::message!("combine down"), |d| d.combine_down(LayerId(id))).map(|g| g.0)
     }
 
     /// Takes the layers out of group `id` and removes it.
     pub fn ungroup(&self, id: u64) -> bool {
-        self.change("ungroup", |d| d.ungroup(LayerId(id)).then_some(())).is_some()
+        self.change(crate::message!("ungroup"), |d| d.ungroup(LayerId(id)).then_some(())).is_some()
     }
 
     /// Replaces group `id` with one layer showing the same; returns the layer's id.
@@ -757,11 +843,16 @@ impl CanvasSession {
         let st = &mut *guard;
         st.finish_stroke();
         st.settle();
+        if st.pixels_waiting() {
+            return None;
+        }
         let before = st.doc.clone();
         let layer = st.doc.flatten(LayerId(id))?;
         if let Some(canvas) = st.canvas.as_mut() {
             canvas.flatten_group(LayerId(id), layer, before);
         }
+        // the version last saved kept by the next save (see `previous.rs`)
+        self.shared.previous_due.store(crate::previous::DUE_FLATTEN, std::sync::atomic::Ordering::Relaxed);
         st.revision += 1;
         self.shared.frame(st);
         Some(layer.0)
@@ -780,7 +871,7 @@ impl CanvasSession {
     /// Moves layer or group `id` (with its mask, or everything in it) to `position`, counted from
     /// the bottom without them. Landing in a group, it joins it.
     pub fn move_layer(&self, id: u64, position: u32) -> bool {
-        self.change("move layer", |d| {
+        self.change_noted(crate::message!("move layer"), Some(Some(LayerId(id))), |d| {
             let to = usize::try_from(position).unwrap_or(usize::MAX);
             let before = d.layers().to_vec();
             (d.move_layer(LayerId(id), to) && d.layers() != before.as_slice()).then_some(())
@@ -794,40 +885,22 @@ impl CanvasSession {
     /// left out), `held` the row the drag has been held over for [`ROW_HOLD_SECONDS`], if any.
     /// With no `id`, for layers brought in from elsewhere.
     pub fn row_drop(&self, id: Option<u64>, rows: Vec<ShownRow>, y: f32, held: Option<u64>) -> RowDrop {
-        let layers = self.layers();
-        let unit = id.and_then(|id| moving(&layers, id)).map(|(unit, _)| unit).unwrap_or_default();
-        let by_id: std::collections::HashMap<u64, &LayerInfo> = layers.iter().map(|l| (l.id, l)).collect();
-        let by_id = &by_id;
-        // the groups a row is in, innermost first (a mask's, its layer's)
-        let groups = |l: &LayerInfo| {
-            let mut at =
-                if l.kind == LayerType::Mask { l.parent.and_then(|p| by_id.get(&p)?.parent) } else { l.parent };
-            std::iter::from_fn(move || {
-                let g = at?;
-                at = by_id.get(&g).and_then(|o| o.parent);
-                Some(g)
-            })
-            .take(layers.len())
-        };
-        let closed = |g: u64| by_id.get(&g).is_some_and(|o| o.collapsed);
-        let shown: Vec<&LayerInfo> =
-            layers.iter().filter(|l| !unit.contains(&l.id) && !groups(l).any(closed)).collect();
-        let span = |id: u64| rows.iter().find(|r| r.id == id).map(|r| (r.top, r.bottom));
-        let drop_rows: Vec<DropRow> = shown
-            .iter()
-            .enumerate()
-            .map(|(k, l)| {
-                let next = shown.get(k + 1);
-                DropRow {
-                    id: l.id,
-                    span: span(l.id),
-                    last_in_group: groups(l).next().is_some_and(|g| next.is_none_or(|n| !groups(n).any(|o| o == g))),
-                    holdable: l.kind != LayerType::Mask,
-                }
-            })
-            .collect();
+        let (unit, mut drop_rows) = self.drop_order(id);
+        for r in &mut drop_rows {
+            r.span = rows.iter().find(|s| s.id == r.id).map(|s| (s.top, s.bottom));
+        }
         let over_own = rows.iter().any(|r| unit.contains(&r.id) && y >= r.top && y < r.bottom);
         place_drop(&drop_rows, y, over_own, held)
+    }
+
+    /// Rows dragged in the panel from now on: layer `id` with what goes with it (see
+    /// [`CanvasSession::moving_with`]), or with no `id` layers brought in from elsewhere. It follows
+    /// where they would land as they move, the rows standing aside to show it, and a row held over
+    /// (see [`crate::RowDragging`]).
+    pub fn drag_rows(&self, id: Option<u64>) -> std::sync::Arc<crate::RowDragging> {
+        let (unit, order) = self.drop_order(id);
+        crate::trail::note(crate::trail::Act::RowDrag, [unit.len() as i64, order.len() as i64, 0]);
+        crate::row_drag::RowDragging::new(unit, order)
     }
 
     /// Moves layer `id` to `place` (as [`CanvasSession::row_drop`] gives it) with what goes with
@@ -835,8 +908,16 @@ impl CanvasSession {
     /// picked one) takes them all along, in their order. One undo step; false if nothing moved.
     pub fn drop_row(&self, id: u64, place: RowDrop) -> bool {
         let layers = self.layers();
-        let Some((_, together)) = moving(&layers, id) else { return false };
-        let Some(place) = place.engine() else { return false };
+        let let_go =
+            |why: &str| crate::trail::note_named(crate::trail::Act::RowDropped, crate::trail::Name::of(why), [0; 3]);
+        let Some((_, together)) = moving(&layers, id) else {
+            let_go("no such layer");
+            return false;
+        };
+        let Some(place) = place.engine() else {
+            let_go("where it was");
+            return false;
+        };
         let combined =
             matches!(place, Place::Onto(t) if layers.iter().any(|l| l.id == t.0 && l.kind == LayerType::Paint));
         let name = match (combined, together) {
@@ -844,11 +925,16 @@ impl CanvasSession {
             (false, true) => "move layers",
             (false, false) => "move layer",
         };
-        self.change(name, |d| {
-            let moved = if together { d.move_chosen_to(place) } else { d.move_to(LayerId(id), place) };
-            moved.then_some(())
-        })
-        .is_some()
+        let moved = self
+            .change_noted(name, Some(Some(LayerId(id))), |d| {
+                let moved = if together { d.move_chosen_to(place) } else { d.move_to(LayerId(id), place) };
+                moved.then_some(())
+            })
+            .is_some();
+        if !moved {
+            let_go("nothing moved");
+        }
+        moved
     }
 
     /// Why the current layer takes no change (a stroke, a transform, an adjustment, clearing,
@@ -960,7 +1046,7 @@ impl CanvasSession {
     /// Moves the current and picked layers together to `position` of the stack without them
     /// (0 = bottom), as [`CanvasSession::move_layer`] moves one.
     pub fn move_chosen(&self, position: u32) -> bool {
-        self.change("move layers", |d| {
+        self.change_noted(crate::message!("move layers"), Some(None), |d| {
             let to = usize::try_from(position).unwrap_or(usize::MAX);
             let before = d.layers().to_vec();
             (d.move_chosen(to) && d.layers() != before.as_slice()).then_some(())
@@ -981,6 +1067,9 @@ impl CanvasSession {
         let st = &mut *guard;
         st.finish_stroke();
         st.settle();
+        if st.pixels_waiting() {
+            return false;
+        }
         let id = LayerId(id);
         // a group's takes its top layer into the one under that, in the group or not
         let pair = if st.doc.layer(id).is_some_and(|l| l.kind == LayerKind::Group) {
@@ -1003,10 +1092,12 @@ impl CanvasSession {
             // what it holds (the merge keeps what showed)
             let masks = [upper, lower].into_iter().filter_map(|l| st.doc.mask_of(l).map(|m| (l, m))).collect();
             let drop_lower = st.doc.layer(lower).is_some_and(|l| !l.visible);
-            canvas.name_next_step("merge down");
+            canvas.name_next_step(crate::message!("merge down"));
             canvas.merge_down_with_masks(upper, lower, masks, drop_lower, before, within);
         }
+        let had = st.doc.layers().len();
         st.doc.finish_merge_down(id);
+        note_layers(crate::message!("merge down"), had, &st.doc);
         st.revision += 1;
         self.shared.frame(st);
         true
@@ -1014,7 +1105,7 @@ impl CanvasSession {
 
     /// Shows or hides layer `id`: one step, named as measured ("Undo Toggle visibility").
     pub fn set_layer_visible(&self, id: u64, visible: bool) -> bool {
-        self.change("Toggle visibility", |d| {
+        self.change(crate::message!("Toggle visibility"), |d| {
             changed(d, id, |l| l.visible != visible)
                 .then(|| d.set_visible(LayerId(id), visible))
                 .filter(|ok| *ok)
@@ -1031,7 +1122,7 @@ impl CanvasSession {
         if solo.is_some_and(|s| self.shared.lock().doc.layer(s).is_none()) {
             return false;
         }
-        self.change("Solo visibility", |d| (d.solo != solo).then(|| d.solo = solo));
+        self.change(crate::message!("Solo visibility"), |d| (d.solo != solo).then(|| d.solo = solo));
         true
     }
 
@@ -1065,7 +1156,7 @@ impl CanvasSession {
         // a plugin moving picked layers together: each of them, if this is one
         let hooks = self.shared.lock().hooks.clone();
         let together = hooks.is_some_and(|hooks| hooks.opacity_together());
-        self.change_live("layer opacity", done, |d| {
+        self.change_live_of(crate::message!("layer opacity"), done, Some(LayerId(id)), |d| {
             let chosen = d.chosen();
             if !(together && chosen.len() > 1 && chosen.contains(&LayerId(id))) {
                 return d.set_opacity(LayerId(id), opacity);
@@ -1088,7 +1179,7 @@ impl CanvasSession {
     /// Apply a centered mode immediately, keeping the picker movement as one undo step.
     pub fn preview_layer_blend(&self, id: u64, blend: u32) -> bool {
         let Some(mode) = BlendMode::from_id(blend) else { return false };
-        self.change_live(BLEND_MODE_STEP, false, |d| {
+        self.change_live_of(BLEND_MODE_STEP, false, Some(LayerId(id)), |d| {
             changed(d, id, |l| l.blend != mode) && d.set_blend(LayerId(id), mode)
         })
     }
@@ -1106,7 +1197,8 @@ impl CanvasSession {
 
     /// Turns layer `id`'s alpha lock on or off: one step, named as measured ("Undo Alpha Lock on").
     pub fn set_layer_alpha_lock(&self, id: u64, on: bool) -> bool {
-        self.change(if on { "Alpha Lock on" } else { "Alpha Lock off" }, |d| {
+        let label = if on { crate::message!("Alpha Lock on") } else { crate::message!("Alpha Lock off") };
+        self.change(label, |d| {
             changed(d, id, |l| l.alpha_lock != on)
                 .then(|| d.set_alpha_lock(LayerId(id), on))
                 .filter(|ok| *ok)
@@ -1126,7 +1218,7 @@ impl CanvasSession {
     /// "Lock layer", or "Lock Layer Group" for a group; a layer locked by its group alone unlocks
     /// the group, so "Unlock Layer Group".
     pub fn lock_said(&self, id: u64, on: bool) -> String {
-        lock_name(&self.shared.lock().doc, LayerId(id), on).to_owned()
+        crate::tr(lock_name(&self.shared.lock().doc, LayerId(id), on)).to_owned()
     }
 
     /// Locks layer `id`, or unlocks it: as measured, a layer locked by its group shows locked and
@@ -1135,8 +1227,13 @@ impl CanvasSession {
     /// "Undo lock Layer Group").
     pub fn set_layer_locked(&self, id: u64, on: bool) -> bool {
         let said = lock_name(&self.shared.lock().doc, LayerId(id), on);
-        let name = said[..1].to_lowercase() + &said[1..];
-        self.change(&name, |d| {
+        let name = match said {
+            "Lock layer" => crate::message!("lock layer"),
+            "Unlock layer" => crate::message!("unlock layer"),
+            "Lock Layer Group" => crate::message!("lock Layer Group"),
+            _ => crate::message!("unlock Layer Group"),
+        };
+        self.change(name, |d| {
             let id = LayerId(id);
             let differs = if on { d.layer(id).is_some_and(|l| !l.locked) } else { d.is_locked(id) };
             (differs && d.set_locked(id, on)).then_some(())
@@ -1152,11 +1249,11 @@ impl CanvasSession {
     /// `mark` kept with layer `id` for plugin `owner` (0 takes it off), one step undo takes back;
     /// false if that changed nothing.
     pub(crate) fn set_layer_mark(&self, owner: &str, id: u64, mark: i64) -> bool {
-        self.change("label layer", |d| d.set_mark(LayerId(id), owner, mark).then_some(())).is_some()
+        self.change(crate::message!("label layer"), |d| d.set_mark(LayerId(id), owner, mark).then_some(())).is_some()
     }
 
     pub fn rename_layer(&self, id: u64, name: String) -> bool {
-        self.change("rename layer", |d| {
+        self.change(crate::message!("rename layer"), |d| {
             changed(d, id, |l| l.name != name.trim()).then(|| d.rename(LayerId(id), &name)).filter(|ok| *ok).map(|_| ())
         })
         .is_some()
@@ -1168,7 +1265,7 @@ impl CanvasSession {
         if c.iter().any(|v| !v.is_finite()) {
             return false;
         }
-        self.change_live("change background color", done, |d| {
+        self.change_live(crate::message!("change background color"), done, |d| {
             d.background = c.map(|v| v.clamp(0.0, 1.0));
             true
         })
@@ -1187,13 +1284,25 @@ impl CanvasSession {
     /// window; none before the canvas exists. The copy is started under the lock and waited for
     /// once it is let go: frames and touches go on while the GPU gets through the work before it
     /// (read after each stroke, with a heavy brush's end before it that held them for most of a
-    /// second).
+    /// second). Work the frames, being drawn on another thread, still lay a share at a time is left
+    /// to them: the picture is as it shows, as they keep it until that is laid (the app's own thread
+    /// asks for it as the artwork closes, and laid at once, a heavy stroke's end held it for
+    /// seconds on a phone).
     pub fn canvas_thumbnail(&self, max_side: u32) -> Option<ThumbnailImage> {
         let pending = {
             let mut guard = self.shared.lock();
             let st = &mut *guard;
+            let laying = st.paced_work_waiting() && st.frame_thread != Some(std::thread::current().id());
+            // (none rather than a composite never made: a canvas made anew, its first frame to come)
+            if laying && !st.composite_shown() {
+                return None;
+            }
             let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else { return None };
-            canvas.start_composite_thumbnail_without(gpu, &mut st.doc, max_side, &[])
+            if laying {
+                canvas.start_composite_thumbnail_as_laid(gpu, max_side)
+            } else {
+                canvas.start_composite_thumbnail_without(gpu, &mut st.doc, max_side, &[])
+            }
         };
         let t = pending.pixels().ok()?;
         Some(ThumbnailImage { width: t.width, height: t.height, rgba: t.rgba })
@@ -1216,7 +1325,10 @@ impl CanvasSession {
         let pending = {
             let mut guard = self.shared.lock();
             let st = &mut *guard;
-            let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else { return None };
+            // (a device lost reads back nothing)
+            let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref().filter(|g| !g.is_lost())) else {
+                return None;
+            };
             let private = st.doc.private_layers();
             canvas.start_composite_thumbnail_without(gpu, &mut st.doc, max_side, &private)
         };
@@ -1248,7 +1360,8 @@ impl CanvasSession {
         let keeper = {
             let mut guard = self.shared.lock();
             let st = &mut *guard;
-            if st.canvas.is_none() || st.gpu.is_none() {
+            // (a device lost reads back nothing: no frame, nor an error each change)
+            if st.canvas.is_none() || st.gpu.is_none() || st.lost_device() {
                 return false;
             }
             if st.frames_drawn() {
@@ -1283,12 +1396,26 @@ impl CanvasSession {
     }
 
     /// Each paint layer's and mask's pixels' version, the queued work done first: a thumbnail
-    /// need only be read again when its layer's is new.
+    /// need only be read again when its layer's is new. Read beside the frames (see
+    /// [`crate::Shared::lock_beside_frames`]): once they have laid what they lay a share at a time,
+    /// or, still laying it after a while, as far as they have laid it.
     pub fn layer_versions(&self) -> Vec<LayerVersion> {
-        let mut guard = self.shared.lock();
+        let (mut guard, laid) = self.shared.lock_beside_frames();
         let st = &mut *guard;
-        st.flush();
-        let Some(canvas) = st.canvas.as_ref() else { return Vec::new() };
+        if laid {
+            st.flush();
+        }
+        let Some(canvas) = st.canvas.as_ref() else {
+            // before the canvas is made, those whose thumbnails were kept with the artwork (see
+            // `layer_thumbnail`), at a version no canvas's layer has: read again once it is made
+            return st
+                .doc
+                .layers()
+                .iter()
+                .filter(|l| l.kind != LayerKind::Group && st.opened_thumbnails.contains_key(&l.id))
+                .map(|l| LayerVersion { id: l.id.0, version: 0 })
+                .collect();
+        };
         st.doc
             .layers()
             .iter()
@@ -1297,33 +1424,59 @@ impl CanvasSession {
             .collect()
     }
 
-    /// The layer scaled to fit `max_side` pixels, or none before the canvas exists.
+    /// The layer scaled to fit `max_side` pixels; before the canvas exists, its thumbnail kept with
+    /// the artwork, or none.
     pub fn layer_thumbnail(&self, id: u64, max_side: u32) -> Option<ThumbnailImage> {
+        let id = LayerId(id);
+        // (an artwork of big layers takes a while to make its canvas of: the Layers panel shows
+        // them meanwhile as they were saved)
+        let (kept, queue) = {
+            let st = self.shared.lock();
+            let kept = if st.canvas.is_none() { st.opened_thumbnails.get(&id).cloned() } else { None };
+            (kept, st.gpu.as_ref().map(|gpu| gpu.queue.clone()))
+        };
+        if let Some(path) = kept {
+            return crate::project::read_layer_thumbnail(&path, max_side);
+        }
+        // the GPU's backlog that the read's own submissions would wait for in its hold of the
+        // canvas waited for first, with it let go
+        if let Some(queue) = queue {
+            queue.catch_up();
+        }
         // each read started under the lock and waited for once it is let go, so touches and
         // frames go on meanwhile (thumbnails are read after every change while Layers is open)
-        let id = LayerId(id);
         let no_canvas = || procraft_gpu::GpuError::Readback("no canvas".into());
-        let read = || -> Result<procraft_gpu::Thumbnail, procraft_gpu::GpuError> {
+        let read = || -> Result<Option<procraft_gpu::Thumbnail>, procraft_gpu::GpuError> {
+            // (beside the frames, once they have laid a heavy stroke's end rather than all the rest
+            // of it at once; still laying it after a while, none: the layer is part laid, perhaps
+            // half laid again, a picture that never showed, and the app keeps the one it has)
             let first = {
-                let mut guard = self.shared.lock();
+                let (mut guard, laid) = self.shared.lock_beside_frames();
                 let st = &mut *guard;
                 let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else { return Err(no_canvas()) };
+                if !laid {
+                    return Ok(None);
+                }
                 canvas.start_layer_thumbnail(gpu, &mut st.doc, id, max_side)?
             };
             let (coarse, mask) = match first {
-                procraft_gpu::LayerThumbnailStep::Ready(t) => return Ok(t),
+                procraft_gpu::LayerThumbnailStep::Ready(t) => return Ok(Some(t)),
                 procraft_gpu::LayerThumbnailStep::Coarse { pending, mask } => (pending.pixels()?, mask),
             };
             let fine = {
                 let mut guard = self.shared.lock();
                 let st = &mut *guard;
                 let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else { return Err(no_canvas()) };
+                // (a stroke ended meanwhile being laid again: none, as above)
+                if canvas.relaying() {
+                    return Ok(None);
+                }
                 canvas.start_layer_thumbnail_fine(gpu, id, &coarse, mask, max_side)?
             };
-            fine.pixels()
+            fine.pixels().map(Some)
         };
         match read() {
-            Ok(t) => Some(ThumbnailImage { width: t.width, height: t.height, rgba: t.rgba }),
+            Ok(t) => t.map(|t| ThumbnailImage { width: t.width, height: t.height, rgba: t.rgba }),
             Err(e) => {
                 log::warn!("thumbnail: {e}");
                 None
@@ -1362,6 +1515,15 @@ impl CanvasSession {
         if let Some(canvas) = st.canvas.as_mut() {
             canvas.name_next_step(name);
             canvas.duplicate_layers(pairs, before);
+        } else {
+            // its canvas not made yet: each copy waits for it with its layer's pixels as opened
+            let copies: Vec<_> = pairs
+                .iter()
+                .filter_map(|(from, to)| {
+                    st.pending_pixels.iter().find(|(at, _)| at == from).map(|(_, p)| (*to, p.clone()))
+                })
+                .collect();
+            st.pending_pixels.extend(copies);
         }
         st.revision += 1;
         self.shared.frame(st);
@@ -1374,6 +1536,9 @@ impl CanvasSession {
         let st = &mut *guard;
         st.finish_stroke();
         st.settle();
+        if st.pixels_waiting() {
+            return false;
+        }
         // a mask pinched into its own layer is merged into it
         if let Some((a, b)) = between {
             let mask_of = |m: LayerId, l: LayerId| {
@@ -1386,7 +1551,7 @@ impl CanvasSession {
                 }
                 let before = st.doc.clone();
                 if let Some(canvas) = st.canvas.as_mut() {
-                    canvas.name_next_step("merge mask");
+                    canvas.name_next_step(crate::message!("merge mask"));
                     canvas.apply_mask(layer, mask, before);
                 }
                 st.doc.delete_layer(mask);
@@ -1418,7 +1583,7 @@ impl CanvasSession {
             };
             if let Some(canvas) = st.canvas.as_mut() {
                 canvas.mark_steps();
-                canvas.name_next_step("merge layers");
+                canvas.name_next_step(crate::message!("merge layers"));
                 canvas.flatten_group(base, flat, before.clone());
             }
             if uppers.is_empty() {
@@ -1465,13 +1630,15 @@ impl CanvasSession {
             .collect();
         let drop_lower = st.doc.layer(lower).is_some_and(|l| !l.visible);
         if let Some(canvas) = st.canvas.as_mut() {
-            canvas.name_next_step("merge layers");
+            canvas.name_next_step(crate::message!("merge layers"));
             canvas.merge_layers_with_masks(uppers.clone(), lower, masks, drop_lower, before, within);
             if flattened {
                 canvas.collapse_steps();
             }
         }
+        let had = st.doc.layers().len();
         st.doc.finish_merge_chosen(lower, &uppers);
+        note_layers(crate::message!("merge layers"), had, &st.doc);
         st.revision += 1;
         self.shared.frame(st);
         true
@@ -1480,15 +1647,32 @@ impl CanvasSession {
     /// An undoable change to the document, called `name` by undo and redo; `f` returns `Some`
     /// when it changed something (and must leave the document alone otherwise).
     pub(crate) fn change<T>(&self, name: &str, f: impl FnOnce(&mut Document) -> Option<T>) -> Option<T> {
+        self.change_noted(name, None, f)
+    }
+
+    /// [`CanvasSession::change`], noted in the actions trail: as a layer `moved` (or the current
+    /// one, `Some(None)`) from its place to its new one, or as a change to the layers.
+    fn change_noted<T>(
+        &self,
+        name: &str,
+        moved: Option<Option<LayerId>>,
+        f: impl FnOnce(&mut Document) -> Option<T>,
+    ) -> Option<T> {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
         st.settle();
         let before = st.doc.clone();
         let out = f(&mut st.doc)?;
+        note_change(name, moved, &before, &st.doc);
         if let Some(canvas) = st.canvas.as_mut() {
             canvas.name_next_step(name);
-            canvas.record_document(before);
+            // (another layer chosen, nothing else: the composite's caches kept, #484)
+            if only_chosen(&before, &st.doc) {
+                canvas.record_chosen(before);
+            } else {
+                canvas.record_document(before);
+            }
         }
         st.revision += 1;
         self.shared.frame(st);
@@ -1498,6 +1682,19 @@ impl CanvasSession {
     /// A change made continuously, called `name` by undo and redo: shown at once, recorded as one
     /// step when `done`.
     pub(crate) fn change_live(&self, name: &str, done: bool, f: impl FnOnce(&mut Document) -> bool) -> bool {
+        self.change_live_of(name, done, None, f)
+    }
+
+    /// [`CanvasSession::change_live`] of the settings of layer `dragged`, if one: it composites
+    /// live with the layers worked on until the change is done, the composite's caches kept as
+    /// they are meanwhile (see `Canvas::settings_dragged`).
+    pub(crate) fn change_live_of(
+        &self,
+        name: &str,
+        done: bool,
+        dragged: Option<LayerId>,
+        f: impl FnOnce(&mut Document) -> bool,
+    ) -> bool {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
@@ -1511,15 +1708,52 @@ impl CanvasSession {
         st.pending_doc.get_or_insert(before);
         st.pending_name = Some(name.to_owned());
         if let Some(canvas) = st.canvas.as_mut() {
-            canvas.invalidate();
+            canvas.settings_dragged(dragged);
         }
         if done {
             st.settle();
+            note_layers(name, st.doc.layers().len(), &st.doc);
         }
         st.revision += 1;
         self.shared.frame(st);
         true
     }
+}
+
+/// Whether `after` differs from `before` only in which layers are chosen (the current one, those
+/// picked).
+fn only_chosen(before: &Document, after: &Document) -> bool {
+    let mut chosen = before.clone();
+    chosen.clear_picks();
+    chosen.set_current(after.current());
+    for id in after.picked() {
+        chosen.toggle_pick(id);
+    }
+    chosen == *after
+}
+
+/// The change `name` from `before` to `after` noted in the actions trail: a layer moved (`moved`:
+/// which, or the current one) from its place to its new one (counted from the bottom), or else
+/// as a change to the layers (see [`note_layers`]).
+fn note_change(name: &str, moved: Option<Option<LayerId>>, before: &Document, after: &Document) {
+    use crate::trail::{Act, Name, note_named};
+    let place = |doc: &Document, id: LayerId| doc.layers().iter().position(|l| l.id == id).map_or(-1, |i| i as i64);
+    match moved {
+        Some(which) => {
+            let id = which.unwrap_or_else(|| before.current());
+            let to = [place(before, id), place(after, id), after.layers().len() as i64];
+            note_named(Act::LayerMoved, Name::step(name), to);
+        }
+        None => note_layers(name, before.layers().len(), after),
+    }
+}
+
+/// The change `name` to the layers, `before` of them before it, noted in the actions trail: how
+/// many there are now, and where the current one is (from the bottom).
+pub(crate) fn note_layers(name: &str, before: usize, after: &Document) {
+    use crate::trail::{Act, Name, note_named};
+    let current = after.layers().iter().position(|l| l.id == after.current()).map_or(-1, |i| i as i64);
+    note_named(Act::Layers, Name::step(name), [before as i64, after.layers().len() as i64, current]);
 }
 
 impl crate::State {
@@ -1637,27 +1871,91 @@ fn unit_of(layers: &[LayerInfo], l: &LayerInfo) -> std::collections::HashSet<u64
 }
 
 impl CanvasSession {
+    /// What a drop of layer `id` (none: layers brought in) is weighed by: the rows it takes along,
+    /// and the panel's other rows shown (a closed group's layers left out), top down, without
+    /// their spans.
+    fn drop_order(&self, id: Option<u64>) -> (std::collections::HashSet<u64>, Vec<DropRow>) {
+        let layers = self.layers();
+        let unit = id.and_then(|id| moving(&layers, id)).map(|(unit, _)| unit).unwrap_or_default();
+        let by_id: std::collections::HashMap<u64, &LayerInfo> = layers.iter().map(|l| (l.id, l)).collect();
+        let by_id = &by_id;
+        // the groups a row is in, innermost first (a mask's, its layer's)
+        let groups = |l: &LayerInfo| {
+            let mut at =
+                if l.kind == LayerType::Mask { l.parent.and_then(|p| by_id.get(&p)?.parent) } else { l.parent };
+            std::iter::from_fn(move || {
+                let g = at?;
+                at = by_id.get(&g).and_then(|o| o.parent);
+                Some(g)
+            })
+            .take(layers.len())
+        };
+        let closed = |g: u64| by_id.get(&g).is_some_and(|o| o.collapsed);
+        let shown: Vec<&LayerInfo> =
+            layers.iter().filter(|l| !unit.contains(&l.id) && !groups(l).any(closed)).collect();
+        let order = shown
+            .iter()
+            .enumerate()
+            .map(|(k, l)| {
+                let next = shown.get(k + 1);
+                DropRow {
+                    id: l.id,
+                    span: None,
+                    last_in_group: groups(l).next().is_some_and(|g| next.is_none_or(|n| !groups(n).any(|o| o == g))),
+                    holdable: l.kind != LayerType::Mask,
+                }
+            })
+            .collect();
+        (unit, order)
+    }
+
     /// A new empty layer above the current one, as [`CanvasSession::add_layer`] adds, telling no
     /// plugin: for the core's own work that makes one (a picture of a model, a selection copied to a
     /// layer, a plugin's own).
     pub(crate) fn add_layer_quietly(&self) -> u64 {
-        self.change("new layer", |d| d.has_room(1).then(|| d.add_layer().0)).unwrap_or(0)
+        self.change(crate::message!("new layer"), |d| d.has_room(1).then(|| d.add_layer().0)).unwrap_or(0)
     }
 }
 
 impl crate::State {
+    /// Whether layers' pixels as opened are still waiting for the canvas (an artwork opened and
+    /// not shown yet, its canvas still being made, or one that couldn't be made): a change that
+    /// needs them (a merge, a group flattened) waits for it, as made without them it would take
+    /// away layers whose paint was never on it, lost at the next save.
+    pub(crate) fn pixels_waiting(&self) -> bool {
+        self.canvas.is_none() && !self.pending_pixels.is_empty()
+    }
+
     /// Takes the time-lapse frame asked for (see [`CanvasSession::record_time_lapse`]), if there
     /// is one: in a frame (`at_once` false) once the frames have laid what they lay a share at a
-    /// time and the caches are whole (else a frame after this one does, more asked for until
-    /// then); otherwise now, laying that at once. Its picture (private layers left out, so a
-    /// private insert never shows in the replay or its video) is only started on the GPU here and
-    /// handed to the keeper, never waited for.
+    /// time, an open shape's stroke among it (not the stroke the pen is drawing), and the caches are
+    /// whole (else a frame after this one does, more asked for until then), and once a change made
+    /// continuously (a slider dragged) is done, as it is one step (the frame after it takes it: the
+    /// apps ask for one at each of its moves, and each frame of the drag took one); otherwise now,
+    /// laying that at once. Its picture
+    /// (private layers left out, so a private insert never shows in the replay or its video) is
+    /// only started on the GPU here and handed to the keeper, never waited for. (Taken while a big
+    /// shape's stroke was still being laid a share a frame, the render it is read with laid all
+    /// that was left at once: the app asks for a frame as the pen lifts, and the frame after a big
+    /// shape of a heavy brush was dragged about held the canvas for a minute and more.)
     pub(crate) fn take_lapse_picture(&mut self, at_once: bool) {
         if self.lapse_wanted.is_none() {
             return;
         }
+        // a device lost reads back nothing: the frame asked for is let go
+        if self.lost_device() {
+            self.lapse_wanted = None;
+            return;
+        }
         let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) else { return };
-        if !at_once && (canvas.busy() || canvas.lays_over_frames()) {
+        // (and an open shape's stroke still being laid: not the pen's own stroke, whose work comes as
+        // it moves)
+        let laying_shape = self.shape.is_some() && (canvas.catching_up() || canvas.relaying());
+        // (a change still being made: its end asks for a frame, which takes it)
+        if !at_once && self.pending_doc.is_some() {
+            return;
+        }
+        if !at_once && (canvas.busy() || canvas.lays_over_frames() || laying_shape) {
             self.needs_frame = true;
             return;
         }
@@ -1675,8 +1973,50 @@ impl crate::State {
 #[cfg(test)]
 mod tests {
     use super::RowDrop::{Above, Below, Bottom, Onto, Stays};
-    use super::{DropRow, LayerType, ShownRow, place_drop};
+    use super::{DropRow, LayerType, ShownRow, layer_row_opens, only_chosen, place_drop};
     use crate::CanvasSession;
+    use procraft_engine::document::Document;
+
+    /// Another layer chosen, or one picked, is a change of what is chosen alone (the composite's
+    /// caches are kept: #484); one hidden, renamed or added is not, nor one chosen with it.
+    #[test]
+    fn only_another_layer_chosen_keeps_to_what_is_chosen() {
+        let mut before = Document::new(64, 64);
+        let a = before.add_layer();
+        let b = before.add_layer();
+        assert!(before.set_current(a));
+        let mut after = before.clone();
+        assert!(after.set_current(b));
+        assert!(only_chosen(&before, &after), "another layer chosen");
+        assert!(after.toggle_pick(a));
+        assert!(only_chosen(&before, &after), "and one picked");
+        assert!(only_chosen(&before, &before.clone()), "nothing changed");
+        let mut hidden = after.clone();
+        assert!(hidden.set_visible(a, false));
+        assert!(!only_chosen(&before, &hidden), "one hidden as well");
+        let mut added = before.clone();
+        added.add_layer();
+        assert!(!only_chosen(&before, &added), "one added (and chosen)");
+    }
+
+    /// As measured on the iPad, slow swipes across a shut row: 21.5 points or more opened it all,
+    /// 20 or less sprang back, and so did a quick 15-point flick; an open row swiped back shut at
+    /// 4 points already. Before, a shut row took a quarter of its buttons' reach (64 points).
+    #[test]
+    fn a_layer_s_row_opens_past_a_slight_swipe_and_shuts_at_any_swipe_back() {
+        for moved in [-21.5f32, -23.0, -30.0, -60.0, -200.0] {
+            assert!(layer_row_opens(moved, false), "shut, {moved} points");
+        }
+        for moved in [-20.0f32, -18.0, -15.0, -8.0, 0.0, 10.0] {
+            assert!(!layer_row_opens(moved, false), "shut, {moved} points");
+        }
+        for moved in [4.0f32, 9.0, 15.0, 30.0] {
+            assert!(!layer_row_opens(moved, true), "open, {moved} points back");
+        }
+        for moved in [0.0f32, 1.0, -20.0] {
+            assert!(layer_row_opens(moved, true), "open, {moved} points");
+        }
+    }
 
     #[test]
     fn a_row_dropped_by_another_goes_above_or_below_it_with_its_mask() {
@@ -1861,6 +2201,50 @@ mod tests {
         // layers brought in from elsewhere: nothing of theirs to stay by
         let rows = laid_out(&s, &[]);
         assert_eq!(s.row_drop(None, rows, 30.0, None), Above { target: x });
+    }
+
+    #[test]
+    fn a_group_made_by_a_drop_offers_ungroup_and_is_ungrouped_or_deleted_whole() {
+        let (s, [x, a, g, c1, c2, b]) = grouped();
+        // x held onto a: a new group of the two
+        assert!(s.drop_row(x, Onto { target: a }));
+        let made = parent(&s, a).unwrap();
+        let options: Vec<_> = s.layer_options(made).into_iter().map(|o| o.option).collect();
+        assert!(options.contains(&super::LayerOption::Ungroup), "{options:?}");
+        assert!(s.ungroup(made));
+        assert_eq!((parent(&s, x), parent(&s, a)), (None, None));
+        assert_eq!(order(&s), [x, a, g, c1, c2, b]);
+        // a locked group stays; unlocked, it goes with what is in it, other layers beside it
+        s.set_layer_locked(g, true);
+        assert!(!s.delete_layer(g));
+        s.set_layer_locked(g, false);
+        assert!(s.delete_layer(g));
+        assert_eq!(order(&s), [x, a, b]);
+    }
+
+    #[test]
+    fn a_group_holding_every_layer_is_deleted_an_empty_layer_taking_its_place() {
+        // (on a GPU, for the step to undo)
+        let Some(s) = crate::tests::session(64, 64) else { return };
+        // two layers dragged one onto the other: the group holds every layer
+        let bottom = s.layers().first().map(|l| l.id).unwrap_or_default();
+        let top = s.add_layer();
+        assert!(s.drop_row(top, Onto { target: bottom }));
+        let g = parent(&s, top).unwrap();
+        assert!(s.delete_layer(g));
+        let layers = s.layers();
+        assert_eq!(layers.len(), 1, "{layers:?}");
+        let left = &layers[0];
+        assert!(left.kind == LayerType::Paint && left.parent.is_none() && left.current, "{left:?}");
+        assert!(![g, top, bottom].contains(&left.id));
+        assert_eq!(left.name, "Layer 1");
+        // one step: undone, the group is back with both
+        assert!(s.undo().is_some());
+        assert_eq!(order(&s), [g, top, bottom]);
+        // the last layer itself still stays
+        let s = CanvasSession::new(64, 64);
+        let only = s.layers().first().map(|l| l.id).unwrap_or_default();
+        assert!(!s.delete_layer(only));
     }
 
     #[test]

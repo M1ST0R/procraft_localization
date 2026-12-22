@@ -2,6 +2,8 @@
 //! action buttons, the tools, Layers and the colour) and the side bar (brush size, the modify
 //! button, opacity, undo and redo, and a slider's panel).
 
+use procraft_core::tr;
+
 use std::sync::Arc;
 
 use egui::emath::TSTransform;
@@ -9,7 +11,8 @@ use egui::layers::{PaintList, ShapeIdx};
 use egui::{Align2, Color32, Id, LayerId, Order, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use procraft_core::{
     CanvasInfo, CanvasSession, InterfacePart, SideBarDrag, SideBarDragState, SideBarShown, SideSliderTap, ToolKind,
-    side_slider_drag_share, side_slider_shown_percent, side_slider_tap, side_thumb_shadow,
+    side_slider_drag_share, side_slider_drags, side_slider_land, side_slider_lift, side_slider_shown_percent,
+    side_thumb_shadow,
 };
 use resvg::tiny_skia;
 
@@ -62,6 +65,12 @@ impl Bar {
 /// The colour button's brightness under which it is ringed on the dark bar.
 const DARK_RING_BELOW: f32 = 0.35;
 
+fn gallery_text_size(painter: &egui::Painter, label: &str) -> f32 {
+    let size = 18.0;
+    let width = crate::look::text_width(painter, label, size, Weight::Medium);
+    size * pc::GALLERY_WIDTH / width.max(pc::GALLERY_WIDTH)
+}
+
 /// Adds `rect` (points, its corners `corner`) to `glass`: frost, or a window (window pixels: left,
 /// top, right, bottom, corner, how much shows).
 pub fn frost(glass: &mut Vec<f32>, rect: Rect, corner: f32, ppp: f32) {
@@ -108,12 +117,13 @@ pub fn top_bar(ui: &mut Ui, look: &mut Look, tool: ToolKind, colour: Color32, br
         let mut x = r.left() + pc::BAR_MARGIN;
         let gallery = button(x, pc::GALLERY_WIDTH);
         tap(ui, BarButton::Gallery, gallery);
+        let label = tr("Gallery");
         text(
             ui.painter(),
             pos2(gallery.left(), cy - 1.0),
             Align2::LEFT_CENTER,
-            "Gallery",
-            18.0,
+            label,
+            gallery_text_size(ui.painter(), label),
             Weight::Medium,
             argb(pc::BAR_TEXT),
         );
@@ -308,22 +318,21 @@ pub fn top_bar_halves(
                 let gallery = next(pc::GALLERY_WIDTH);
                 tap(ui, BarButton::Gallery, gallery);
                 let ink = argb(pc::BAR_TEXT);
+                let label = tr("Gallery");
+                let size = gallery_text_size(ui.painter(), label);
                 if place.vertical {
                     // reading up the column
-                    let galley =
-                        crate::look::wrapped(ui.painter(), "Gallery", 18.0, Weight::Medium, ink, f32::INFINITY);
+                    let galley = crate::look::wrapped(ui.painter(), label, size, Weight::Medium, ink, f32::INFINITY);
                     let size = galley.size();
                     let corner = pos2(gallery.center().x - size.y / 2.0, gallery.center().y + size.x / 2.0);
-                    let shape =
-                        egui::epaint::TextShape::new(corner, galley, ink).with_angle(-std::f32::consts::FRAC_PI_2);
-                    ui.painter().add(shape);
+                    crate::look::draw_layout_rotated(ui.painter(), corner, galley, ink, -std::f32::consts::FRAC_PI_2);
                 } else {
                     text(
                         ui.painter(),
                         pos2(gallery.left(), gallery.center().y - 1.0),
                         Align2::LEFT_CENTER,
-                        "Gallery",
-                        18.0,
+                        label,
+                        size,
                         Weight::Medium,
                         ink,
                     );
@@ -430,11 +439,12 @@ pub enum Slider {
     Opacity,
 }
 
-/// What the side bar's buttons were asked: undo, redo, and the modify button tapped or held.
+/// What the side bar's buttons were asked: undo and redo (how many times this frame: held, they
+/// go on), and the modify button tapped or held.
 #[derive(Default)]
 pub struct SideTaps {
-    pub undo: bool,
-    pub redo: bool,
+    pub undo: u32,
+    pub redo: u32,
     pub modify_tapped: bool,
     pub modify_down: bool,
     /// A slider was let go or a notch saved or taken away: the brush's settings changed.
@@ -452,6 +462,8 @@ pub struct SideTaps {
 pub struct SideBar {
     pressed: Option<Press>,
     panel: Option<Slider>,
+    /// Let go after a drag, the panel shrinks and fades away: since when (the interface's time, s).
+    fading: Option<f64>,
     changed: bool,
     /// How its slider tracks look as a plugin says (interface 11).
     pub slider_look: procraft_core::SliderLook,
@@ -489,13 +501,27 @@ struct Press {
     which: Slider,
     raw: f32,
     since: std::time::Instant,
-    moved: bool,
+    /// Where it landed (the window's points), when (the interface's time, seconds), the slider's
+    /// value then, and whether its panel was up.
+    origin: Pos2,
+    at: f64,
+    from: f32,
+    panel_was_up: bool,
+    /// Whether the thumb jumped under it as it landed, whether it has gone far enough along to
+    /// drag the thumb, and where it was last (the window's points).
+    jumped: bool,
+    dragged: bool,
+    last: Pos2,
     /// Held still long enough to bring up the panel: let go, it is no tap.
     held: bool,
 }
 
 /// A slider held still this long brings up its panel.
 const HOLD: std::time::Duration = std::time::Duration::from_millis(400);
+/// Let go after a drag, a slider's panel shrinks to this (toward the slider) as it fades away, in
+/// this long (s), easing out (#546).
+const SLIDER_PANEL_GONE_SCALE: f32 = 0.9;
+const SLIDER_PANEL_FADE_S: f64 = 0.1;
 const NOTCH_WIDTH: f32 = 20.0;
 const NOTCH_HEIGHT: f32 = 4.0;
 
@@ -624,10 +650,11 @@ impl SideBar {
                 self.slider(ui, look, session, which, rect, value);
             }
             // a slider held still brings up its panel too
-            if let Some(press) = self.pressed.as_mut().filter(|p| !p.moved && !p.held) {
+            if let Some(press) = self.pressed.as_mut().filter(|p| !p.dragged && !p.held) {
                 if press.since.elapsed() >= HOLD {
                     press.held = true;
                     self.panel = Some(press.which);
+                    self.fading = None;
                 } else {
                     ui.ctx().request_repaint_after(HOLD - press.since.elapsed());
                 }
@@ -654,12 +681,13 @@ impl SideBar {
                 [(&icons::UNDO, info.can_undo, 430.5, true), (&icons::REDO, info.can_redo, 472.5, false)]
             {
                 let rect = at(5.0, y - shorter * 2.0, 40.0, 41.0);
-                let tapped = ui.interact(rect, ui.scope_id().with(("side", undo)), Sense::click()).clicked();
-                if tapped && enabled {
+                // held, each goes on undoing or redoing until let go
+                let times = repeating(ui, rect, ui.scope_id().with(("side", undo)));
+                if times > 0 && enabled {
                     if undo {
-                        taps.undo = true;
+                        taps.undo = times;
                     } else {
-                        taps.redo = true;
+                        taps.redo = times;
                     }
                 }
                 // a 50 frame shown 36 across; turning on or off (a stroke kept, the last step
@@ -674,14 +702,27 @@ impl SideBar {
                 }
             }
         });
+        // let go after a drag, the panel shrinks toward the slider and fades away, then goes
+        let fade = self.fading.map(|since| ((now - since) / SLIDER_PANEL_FADE_S) as f32);
+        if fade.is_some_and(|t| t >= 1.0 || !t.is_finite()) {
+            self.panel = None;
+            self.fading = None;
+        }
         if let Some(which) = self.panel {
+            let gone = fade.map_or(0.0, |t| {
+                ctx.request_repaint();
+                crate::look::cubic_bezier(0.0, 0.0, 0.58, 1.0, t.clamp(0.0, 1.0))
+            });
             let y = if which == Slider::Size { SIZE_TRACK_TOP } else { opacity_top };
             let left = x(SLIDER_LEFT + pc::SLIDER_WIDTH + SLIDER_PANEL_GAP, SLIDER_PANEL_SIDE);
             let min = bar.min + vec2(left, y - SLIDER_PANEL_RISE);
             let rect = Rect::from_min_size(min, vec2(SLIDER_PANEL_SIDE, SLIDER_PANEL_SIDE));
-            self.changed |= slider_panel(&ctx, look, session, which, rect, info, to_window, backdrops);
-            // it stays up after the slider is let go, for its + to be pressed, and goes at the next
-            // press anywhere but on it and the side bar (which goes on to do what it does there)
+            let side = pos2(if right { rect.right() } else { rect.left() }, rect.center().y);
+            let to_window = to_window * scaled_from(side, 1.0 - (1.0 - SLIDER_PANEL_GONE_SCALE) * gone);
+            self.changed |= slider_panel(&ctx, look, session, which, rect, info, to_window, 1.0 - gone, backdrops);
+            // held, or brought up by a tap on the thumb, it stays up after the slider is let go,
+            // for its + to be pressed, and goes at the next press anywhere but on it and the side
+            // bar (which goes on to do what it does there)
             let panel = to_window.mul_rect(rect);
             let pressed_elsewhere = ctx.input(|i| {
                 i.pointer.any_pressed()
@@ -689,6 +730,7 @@ impl SideBar {
             });
             if pressed_elsewhere {
                 self.panel = None;
+                self.fading = None;
             }
         }
         taps.brush_changed = std::mem::take(&mut self.changed);
@@ -772,12 +814,14 @@ impl SideBar {
         self.modify.as_ref().is_some_and(|m| m.shown.state == SideBarDragState::Moving)
     }
 
-    /// An upright slider moved by dragging anywhere on it: the thumb follows the pointer (not
-    /// jumping to it), finer the farther out to the side the pointer goes, 1 at the top. Moved or
-    /// held still, its panel comes up and stays up when it is let go; its thumb tapped brings the
-    /// panel up or takes it away; a tap elsewhere on the track takes the thumb there (and the
-    /// panel away). Its notches (saved values) show as marks on the track; a value dragged near
-    /// one is pulled onto it, and a tap on one goes there. On a notch, the thumb shows a blue bar.
+    /// An upright slider, 1 at the top, as the core's side slider rules say: a press landing well
+    /// off the thumb takes it there at once (and a panel up away), a tablet pen's from closer by
+    /// than a finger's or the mouse's; one gone a few points along drags it from there, finer the
+    /// farther out to the side the pointer goes, and so does one that lands on or near the thumb,
+    /// from where the thumb is. Dragged or held still, its panel comes up and stays up when it is
+    /// let go; its thumb tapped quickly brings the panel up or takes it away. Its notches (saved
+    /// values) show as marks on the track; a value dragged near one is pulled onto it, and a press
+    /// landing on one goes there. On a notch, the thumb shows a blue bar.
     fn slider(&mut self, ui: &Ui, look: &mut Look, session: &CanvasSession, which: Slider, rect: Rect, value: f32) {
         let size = which == Slider::Size;
         let travel = rect.height() - pc::THUMB_HEIGHT - pc::THUMB_INSET * 2.0;
@@ -786,44 +830,95 @@ impl SideBar {
             Slider::Size => session.set_brush_size(v),
             Slider::Opacity => session.set_brush_opacity(v),
         };
+        // the thumb's reach either side of its middle, in the slider's values, and what a point on
+        // the track stands for (the thumb's middle there)
+        let reach = pc::THUMB_HEIGHT / 2.0 / travel;
+        let value_at = |y: f32| 1.0 - (y - rect.top() - pc::THUMB_INSET - pc::THUMB_HEIGHT / 2.0) / travel;
+        let now = ui.input(|i| i.time);
+        let pointer = ui.input(|i| i.pointer.latest_pos());
         if response.is_pointer_button_down_on() && self.pressed.is_none_or(|p| p.which != which) {
-            self.pressed =
-                Some(Press { which, raw: value, since: std::time::Instant::now(), moved: false, held: false });
+            let origin = ui.input(|i| i.pointer.press_origin()).or(pointer).unwrap_or(rect.center());
+            let mut press = Press {
+                which,
+                raw: value,
+                since: std::time::Instant::now(),
+                origin,
+                at: now,
+                from: value,
+                // (one fading away isn't)
+                panel_was_up: self.panel == Some(which) && self.fading.is_none(),
+                jumped: false,
+                dragged: false,
+                last: origin,
+                held: false,
+            };
+            // landing well off the thumb (points from its middle; a tablet pen's reach is shorter,
+            // landing where it points), the thumb goes there at once, onto a notch it lands on, and
+            // a panel up goes
+            let thumb_y = rect.top() + pc::THUMB_INSET + pc::THUMB_HEIGHT / 2.0 + travel * (1.0 - value);
+            let off = (origin.x - rect.center().x).hypot(origin.y - thumb_y);
+            let pen = crate::pen::mouse_pen().is_some();
+            if let Some(to) = side_slider_land(value_at(origin.y), off, pen, reach, session.slider_notches(size)) {
+                set(to);
+                press.raw = to;
+                press.jumped = true;
+                self.panel = None;
+                self.fading = None;
+            }
+            self.pressed = Some(press);
         }
-        if let Some(press) = self.pressed.as_mut().filter(|p| p.which == which) {
-            let dy = response.drag_delta().y;
-            if dy != 0.0 {
-                if !press.moved {
-                    self.panel = Some(which);
-                }
-                press.moved = true;
+        if let Some(press) = self.pressed.as_mut().filter(|p| p.which == which)
+            && let Some(at) = pointer
+        {
+            // gone a few points along, it drags the thumb: the whole way from where it landed (a
+            // wobble as it taps moves nothing)
+            if !press.dragged && side_slider_drags(at.y - press.origin.y) {
+                press.dragged = true;
+                self.panel = Some(which);
+                self.fading = None;
+            }
+            let dy = at.y - press.last.y;
+            if press.dragged && dy != 0.0 {
                 // the farther out to the side the pointer is, the finer the thumb follows it
-                let across = response.interact_pointer_pos().map_or(0.0, |p| p.x - rect.center().x);
+                let across = at.x - rect.center().x;
                 press.raw = (press.raw - dy / travel * side_slider_drag_share(across)).clamp(0.0, 1.0);
                 set(session.slider_notch_at(size, press.raw).unwrap_or(press.raw));
+                press.last = at;
+            } else if !press.dragged {
+                press.last.x = at.x;
             }
         }
-        // a tap on the thumb brings up the panel (or takes it away); elsewhere the thumb goes
-        // there (or onto a notch's mark there)
-        if response.clicked()
-            && !self.pressed.is_some_and(|p| p.held)
-            && let Some(p) = response.interact_pointer_pos()
+        // let go after a hold, the panel stays up; after a drag it fades away (#546), and a quick tap
+        // on the thumb brings it up or takes it away (a jump was done as it landed)
+        if !response.is_pointer_button_down_on()
+            && let Some(press) = self.pressed.filter(|p| p.which == which)
         {
-            let at = 1.0 - (p.y - rect.top() - pc::THUMB_INSET - pc::THUMB_HEIGHT / 2.0) / travel;
-            let reach = pc::THUMB_HEIGHT / 2.0 / travel;
-            match side_slider_tap(at, value, reach, session.slider_notches(size), self.panel.is_some()) {
-                SideSliderTap::Panel => self.panel = Some(which),
-                SideSliderTap::ClosePanel => self.panel = None,
-                SideSliderTap::Jump { value } => {
-                    set(value);
-                    self.panel = None;
-                }
-            }
-        }
-        // let go, the panel stays up
-        if !response.is_pointer_button_down_on() && self.pressed.is_some_and(|p| p.which == which) {
             self.pressed = None;
             self.changed = true;
+            if !press.held {
+                let at = pointer.map_or(press.origin.y, |p| p.y);
+                let seconds = now - press.at;
+                match side_slider_lift(
+                    value_at(at),
+                    press.from,
+                    reach,
+                    press.jumped,
+                    press.dragged,
+                    seconds,
+                    press.panel_was_up,
+                ) {
+                    Some(SideSliderTap::Panel) => {
+                        self.panel = Some(which);
+                        self.fading = None;
+                    }
+                    Some(SideSliderTap::ClosePanel) => {
+                        self.panel = None;
+                        self.fading = None;
+                    }
+                    Some(SideSliderTap::FadePanel) if self.panel.is_some() => self.fading = Some(now),
+                    _ => {}
+                }
+            }
         }
         let notches = session.slider_notches(size);
         let on_notch = notches.iter().any(|n| (n - value).abs() < 1e-4);
@@ -890,7 +985,7 @@ impl SideBar {
 /// A slider's panel: its name and value ("Size 8%"), a button saving the value as a notch on the
 /// slider ("+"; "-" takes away the notch it is on), and in the middle the brush's shape (a dot for
 /// a round tip) as it would paint now, its size on the screen (and at its opacity). It shows as
-/// the side bar does, through `to_window`.
+/// the side bar does, through `to_window`, as much as `shown` (fading away, less).
 #[allow(clippy::too_many_arguments)]
 fn slider_panel(
     ctx: &egui::Context,
@@ -900,25 +995,30 @@ fn slider_panel(
     rect: Rect,
     info: &CanvasInfo,
     to_window: TSTransform,
+    shown: f32,
     backdrops: &mut Vec<f32>,
 ) -> bool {
     let mut toggled = false;
     let (ppp, scale) = (ctx.pixels_per_point(), to_window.scaling);
     let corner = 22.0;
-    frost(backdrops, to_window.mul_rect(rect), corner * scale, ppp);
+    // its blur, fading with it
+    let blur = to_window.mul_rect(rect);
+    backdrops.extend([blur.left(), blur.top(), blur.right(), blur.bottom(), corner * scale].map(|v| v * ppp));
+    backdrops.push(shown);
     let area = Id::unique("slider panel");
     ctx.set_transform_layer(LayerId::new(Order::Foreground, area), to_window);
     look.set_zoom(LayerId::new(Order::Foreground, area), scale);
     let measured = to_window.inverse().mul_rect(ctx.content_rect());
     egui::Area::new(area).fixed_pos(rect.min).order(Order::Foreground).constrain_to(measured).show(ctx, |ui| {
+        ui.multiply_opacity(shown);
         ui.allocate_rect(rect, Sense::hover());
         let painter = ui.painter();
         painter.rect_filled(rect, corner, argb(SLIDER_PANEL_FILL));
         // a hairline rim
         painter.rect_stroke(rect, corner, Stroke::new(1.0, argb(pc::GLASS_MENU_EDGE)), egui::StrokeKind::Inside);
         let (name, value) = match which {
-            Slider::Size => ("Size", info.size),
-            Slider::Opacity => ("Opacity", info.opacity),
+            Slider::Size => (tr("Size"), info.size),
+            Slider::Opacity => (tr("Opacity"), info.opacity),
         };
         let shown = format!(" {}%", side_slider_shown_percent(which == Slider::Size, value));
         let line = pos2(rect.left() + 16.0, rect.top() + 6.0 + 16.0);
@@ -974,6 +1074,64 @@ pub fn stamp_key(stamp: &[u8], side: usize) -> u64 {
     side.hash(&mut h);
     stamp.hash(&mut h);
     h.finish()
+}
+
+/// A button at `rect` pressed and let go over it: a tap, however far the press slid on it and
+/// however long it was held, as a touch screen's buttons take one. A tablet's pen slides a few
+/// points as it taps (a small tablet makes each of its millimetres several of the screen's points),
+/// past what a click allows (6 points, and 0.8 s; held that long by touch, a click is a press and
+/// hold), so its taps on the side bar's undo and redo were lost.
+/// A button at `rect` that goes on while held (the side bar's Undo and Redo): how many times it is
+/// done this frame. A press let go soon inside it is done once as it is let go; held, it is done
+/// again as often as the shared core times it ([`procraft_core::button_repeats`]) until let go.
+fn repeating(ui: &Ui, rect: Rect, id: Id) -> u32 {
+    // (a drag too, so a press that slides stays down until it is let go: a pen's tap may slide a
+    // few points, and one slid off is none)
+    let response = ui.interact(rect, id, Sense::click_and_drag());
+    let (now, at) = ui.input(|i| (i.time, i.pointer.interact_pos()));
+    let key = id.with("held since");
+    let held = ui.data(|d| d.get_temp::<(f64, u32)>(key));
+    let down = response.is_pointer_button_down_on();
+    match held {
+        Some((since, done)) if down => {
+            let due = procraft_core::button_repeats(now - since);
+            ui.data_mut(|d| d.insert_temp(key, (since, due)));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            due.saturating_sub(done)
+        }
+        None if down => {
+            ui.data_mut(|d| d.insert_temp(key, (now, 0u32)));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            0
+        }
+        Some((since, _)) => {
+            ui.data_mut(|d| d.remove::<(f64, u32)>(key));
+            let to_local = ui.ctx().layer_transform_from_global(ui.layer_id()).unwrap_or_default();
+            let inside = at.is_some_and(|at| rect.contains(to_local * at));
+            u32::from(inside && procraft_core::button_tapped(now - since))
+        }
+        // pressed and let go between two frames
+        None => u32::from(response.clicked()),
+    }
+}
+
+pub(crate) fn tapped_inside(ui: &Ui, rect: Rect, id: Id) -> bool {
+    let response = ui.interact(rect, id, Sense::click());
+    let (pressed, released, at) =
+        ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.interact_pos()));
+    let key = id.with("pressed on");
+    let mut down = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    if pressed {
+        down = response.is_pointer_button_down_on() || response.clicked();
+    }
+    let mut tapped = false;
+    if released {
+        let to_local = ui.ctx().layer_transform_from_global(ui.layer_id()).unwrap_or_default();
+        tapped = down && at.is_some_and(|at| rect.contains(to_local * at));
+        down = false;
+    }
+    ui.data_mut(|d| d.insert_temp(key, down));
+    tapped || response.clicked()
 }
 
 /// The side bar's body laid out at `bar` (its own points, placed out from its edge by `stretch`
@@ -1133,11 +1291,6 @@ mod tests {
         }
     }
 
-    /// The size slider dragged and let go: its panel stays up, and its "+" saves the size as a mark
-    /// on the track. A press on the canvas takes the panel away (and goes on to the canvas); a tap
-    /// on the mark goes back to the size; on it, the thumb tapped brings up the panel, whose "-"
-    /// takes the saved size away; the thumb tapped again takes the panel away. Held still, the
-    /// slider brings the panel up too, and let go it stays.
     #[test]
     fn a_plugin_s_slider_look_frosts_the_tracks_and_lets_them_show_through() {
         let mut hand = Hand::new();
@@ -1160,15 +1313,126 @@ mod tests {
         assert_eq!(super::track_colour(Some(f32::NAN)), crate::look::argb(pc::SLIDER_TRACK));
     }
 
+    /// The side sliders go by the core's rules, as the tablet apps do: a press landing well off the
+    /// thumb takes it there as it lands (not as it lifts), and brings no panel; a wobble under five
+    /// points moves nothing, and lifted quickly on the thumb brings the panel up, a second quick tap
+    /// taking it away; a slow tap does neither; a press beside the thumb within its reach stays
+    /// where it is, and dragged from there moves the thumb the whole way from where it landed.
     #[test]
-    fn a_size_is_saved_from_the_panel_left_up_after_a_drag_gone_back_to_and_taken_away() {
+    fn a_slider_jumps_to_a_press_landing_off_its_thumb_and_drags_only_past_five_points() {
+        let mut h = Hand::new();
+        h.session.set_brush_size(0.7);
+        h.frame(Vec::new());
+        // 60 points below the thumb, on the track
+        let far = h.on_size(0.7) + vec2(0.0, 60.0);
+        h.down(far);
+        let jumped = h.size();
+        assert!(jumped < 0.4 && jumped > 0.1, "{jumped}");
+        assert_eq!(h.side.panel, None);
+        h.up(far);
+        assert!((h.size() - jumped).abs() < 1e-6);
+        assert_eq!(h.side.panel, None, "a jump brings no panel");
+        // on the thumb, a 4 point wobble: nothing moves, and lifted quickly the panel comes up
+        let on = h.on_size(jumped);
+        h.down(on);
+        h.frame(vec![Event::PointerMoved(on + vec2(0.0, 4.0))]);
+        assert!((h.size() - jumped).abs() < 1e-6, "a wobble moved it to {}", h.size());
+        h.up(on + vec2(0.0, 4.0));
+        assert_eq!(h.side.panel, Some(Slider::Size));
+        h.tap(on);
+        assert_eq!(h.side.panel, None);
+        // a slow tap on the thumb (a fifth of a second): nothing
+        h.down(on);
+        for _ in 0..12 {
+            h.frame(Vec::new());
+        }
+        h.up(on);
+        assert_eq!(h.side.panel, None);
+        // beside the thumb within a finger's reach (20 points): it stays, then dragged 30 up from
+        // there, it moves as far as the press went
+        let beside = on + vec2(0.0, 20.0);
+        h.down(beside);
+        assert!((h.size() - jumped).abs() < 1e-6, "jumped to {}", h.size());
+        for k in 1..=6 {
+            h.frame(vec![Event::PointerMoved(beside - vec2(0.0, 5.0 * k as f32))]);
+        }
+        h.up(beside - vec2(0.0, 30.0));
+        let fit = fit_side_bar(Rect::from_min_size(Pos2::ZERO, WINDOW), false, 1.0, pc::BAR_HEIGHT, h.centre);
+        let travel = fit.track - pc::THUMB_HEIGHT - pc::THUMB_INSET * 2.0;
+        let moved = h.size() - jumped;
+        assert!(
+            moved > 0.0 && (moved * travel - 30.0 * procraft_core::side_slider_drag_share(0.0)).abs() < 1.0,
+            "{moved}"
+        );
+        // let go after the drag, its panel fades away (#546)
+        assert!(h.side.panel == Some(Slider::Size) && h.side.fading.is_some());
+        for _ in 0..6 {
+            h.frame(Vec::new());
+        }
+        assert_eq!(h.side.panel, None);
+    }
+
+    /// #546: let go after a drag, the slider's panel stayed up until a press elsewhere. It shrinks
+    /// and fades away in a tenth of a second, as measured; held still, or brought up by a tap on the
+    /// thumb, it stays up for its "+".
+    #[test]
+    fn a_slider_s_panel_fades_away_when_a_drag_is_let_go_and_stays_after_a_hold() {
         let mut h = Hand::new();
         h.session.set_brush_size(0.5);
         h.frame(Vec::new());
-        // dragged down and let go: a smaller size, and the panel still up
+        h.drag(h.on_size(0.5), h.on_size(0.5) + vec2(0.0, 40.0));
+        assert!(h.size() < 0.45, "the drag left the size at {}", h.size());
+        // frames (60 a second) from the lift until it is gone, and how much of it shows on each
+        let (mut frames, mut shown) = (1, Vec::new());
+        while h.side.panel.is_some() && frames < 120 {
+            let since = h.side.fading.expect("fading away");
+            shown.push(1.0 - ((h.time - since) / super::SLIDER_PANEL_FADE_S).min(1.0));
+            h.frame(Vec::new());
+            frames += 1;
+        }
+        eprintln!("let go after a drag: gone in {frames} frames ({:.3} s), shown {shown:.2?}", frames as f64 / 60.0);
+        // gone within a tenth of a second and a frame, fading over the frames between (not at once)
+        assert!((6..=7).contains(&frames), "{frames} frames");
+        assert!(shown.windows(2).all(|w| w[1] < w[0]), "{shown:?}");
+        // held still, then let go: up two seconds later, for its "+"
+        h.down(h.on_size(h.size()));
+        std::thread::sleep(HOLD + std::time::Duration::from_millis(50));
+        h.frame(Vec::new());
+        h.up(h.on_size(h.size()));
+        for _ in 0..120 {
+            h.frame(Vec::new());
+        }
+        assert_eq!((h.side.panel, h.side.fading), (Some(Slider::Size), None));
+        // a quick tap on the thumb takes it away at once; another brings it up, and it stays
+        h.tap(h.on_size(h.size()));
+        assert_eq!(h.side.panel, None);
+        h.tap(h.on_size(h.size()));
+        for _ in 0..120 {
+            h.frame(Vec::new());
+        }
+        assert_eq!((h.side.panel, h.side.fading), (Some(Slider::Size), None));
+    }
+
+    /// The size slider dragged and let go: its panel fades away; the thumb tapped brings it up, and
+    /// its "+" saves the size as a mark on the track. A press on the canvas takes the panel away
+    /// (and goes on to the canvas); a tap on the mark goes back to the size; on it, the thumb
+    /// tapped brings up the panel, whose "-" takes the saved size away; the thumb tapped again
+    /// takes the panel away. Held still, the slider brings the panel up too, and let go it stays.
+    #[test]
+    fn a_size_is_saved_from_the_panel_a_tap_on_the_thumb_brings_up_gone_back_to_and_taken_away() {
+        let mut h = Hand::new();
+        h.session.set_brush_size(0.5);
+        h.frame(Vec::new());
+        // dragged down and let go: a smaller size, and the panel fading away
         h.drag(h.on_size(0.5), h.on_size(0.5) + vec2(0.0, 40.0));
         let saved = h.size();
         assert!(saved < 0.45, "the drag left the size at {saved}");
+        for _ in 0..6 {
+            h.frame(Vec::new());
+        }
+        assert_eq!(h.side.panel, None);
+        // the thumb tapped: the panel up
+        h.tap(h.on_size(saved));
         assert_eq!(h.side.panel, Some(Slider::Size));
         // its "+" pressed: the size saved, and the panel stays
         h.tap(h.panel_button());
@@ -1177,10 +1441,11 @@ mod tests {
         // a press on the canvas takes it away
         h.tap(pos2(700.0, 500.0));
         assert_eq!(h.side.panel, None);
-        // dragged back up, then a tap on the saved size's mark: back on it, and no panel
+        // dragged back up (its panel up as it goes, fading away let go), then a tap on the saved
+        // size's mark: back on it, and no panel
         h.drag(h.on_size(saved), h.on_size(saved) - vec2(0.0, 60.0));
         assert!(h.size() > saved + 0.1);
-        assert_eq!(h.side.panel, Some(Slider::Size));
+        assert!(h.side.panel == Some(Slider::Size) && h.side.fading.is_some());
         h.tap(h.on_size(saved));
         assert!((h.size() - saved).abs() < 1e-6, "{} against {saved}", h.size());
         assert_eq!(h.side.panel, None);
