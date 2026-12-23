@@ -466,6 +466,7 @@ internal object LanguagePacks {
         refreshTemplates()
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putString(ACTIVE, id).apply()
+        io.github.artcraftandroid.procraft.updateLanguage(context, context.resources.configuration)
         revisionState.intValue++
     }
 
