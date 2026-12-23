@@ -385,14 +385,8 @@ impl State {
             self.settle();
             let before = self.doc.clone();
             self.doc.set_assisted(owner, on);
-            if let Some(canvas) = self.canvas.as_mut() {
-                canvas.name_next_step(if on {
-                    crate::message!("Drawing Assist on")
-                } else {
-                    crate::message!("Drawing Assist off")
-                });
-                canvas.record_document(before);
-            }
+            let name = if on { crate::message!("Drawing Assist on") } else { crate::message!("Drawing Assist off") };
+            self.record_guide(before, name);
         }
     }
 }
@@ -408,6 +402,7 @@ impl CanvasSession {
 
     /// The guide shown or hidden: an undo step of the artwork.
     pub fn set_guide_on(&self, on: bool) -> GuideInfo {
+        self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         // (something being transformed or adjusted goes on: no step can be made in the middle of it)
@@ -534,6 +529,7 @@ impl CanvasSession {
     /// guide. One step, named as measured ("Undo Drawing Assist on"). In the guide editor, its
     /// switch: the layer gets it at Done.
     pub fn set_guide_assisted(&self, assisted: bool) -> GuideInfo {
+        self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let before = st.guide_step();

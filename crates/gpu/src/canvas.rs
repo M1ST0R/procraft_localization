@@ -5430,6 +5430,8 @@ pub struct Canvas {
     /// How many times a layer shown was left out of the composite, having no texture (see
     /// [`Canvas::layers_left_out`]), and how many of those the log has been told of.
     left_out: AtomicU64,
+    /// How many layers have been drawn into a composite or a cache, all told.
+    layers_composited: AtomicU64,
     left_out_told: AtomicU64,
     /// The part of the composite last redrawn.
     last_composited: IRect,
@@ -6064,6 +6066,7 @@ impl Canvas {
             composites: 0,
             composited: 0,
             left_out: AtomicU64::new(0),
+            layers_composited: AtomicU64::new(0),
             left_out_told: AtomicU64::new(0),
             last_composited: IRect::EMPTY,
             active: None,
@@ -6804,6 +6807,13 @@ impl Canvas {
     #[doc(hidden)]
     pub fn composited_pixels(&self) -> u64 {
         self.composited
+    }
+
+    /// The layers drawn into the composite and the pictures it is made around, each time one is, all
+    /// told: for tests of how many a change draws again.
+    #[doc(hidden)]
+    pub fn layers_composited(&self) -> u64 {
+        self.layers_composited.load(Ordering::Relaxed)
     }
 
     /// How many times a layer shown was left out of a composite because it had no texture (kept off
@@ -11423,7 +11433,7 @@ impl Canvas {
                 Op::Commit(_) | Op::Cancel => relay_until = None,
                 _ => {}
             }
-            if live.as_ref().is_some_and(|live| !self.keeps_caches(&op, live)) {
+            if live.as_ref().is_some_and(|live| !self.keeps_caches(&op, live, doc)) {
                 self.let_go_caches(true);
             }
             // on OpenGL (ES) a stroke painting in place, which starts by copying its layer, waits
@@ -16629,10 +16639,15 @@ impl Canvas {
     /// second cleared, let the caches go: on an artwork of more layers than fit on the GPU each such
     /// stroke remade them a part at a time, bringing back the layers kept compressed off it, a
     /// tablet's frames stalling for a second after every stroke.)
-    fn keeps_caches(&self, op: &Op, live: &HashSet<LayerId>) -> bool {
+    ///
+    /// Undoing or redoing a change of the guide or of the layers' Drawing Assist keeps them too:
+    /// `doc` as it is and as the step has it show the same.
+    fn keeps_caches(&self, op: &Op, live: &HashSet<LayerId>, doc: &Document) -> bool {
         let only_live = |step: Option<&Step>| {
             step.is_some_and(|s| {
-                s.doc.is_none() && s.flip.is_none() && s.pixels.iter().all(|p| live.contains(&p.layer))
+                s.doc.as_ref().is_none_or(|d| d.differs_only_in_guide(doc))
+                    && s.flip.is_none()
+                    && s.pixels.iter().all(|p| live.contains(&p.layer))
             })
         };
         let transformed_live = || self.transforming.iter().chain(&self.transform_more).all(|t| live.contains(&t.layer));
@@ -16948,6 +16963,7 @@ impl Canvas {
             self.left_out(layer.id);
             return;
         };
+        self.layers_composited.fetch_add(1, Ordering::Relaxed);
         let clip_view = clip.and_then(|id| self.layers.get(&id)).map_or(&self.stroke_view, |c| &c.view);
         // clipping follows the base as its mask shows it
         let clip_mask_view = clip
@@ -20783,6 +20799,11 @@ impl ReadyToPark {
     pub fn bytes(&self) -> usize {
         self.parked.lz4.len()
     }
+
+    /// Where the layer is painted (any alpha), found as it was made: none if nowhere.
+    pub fn painted(&self) -> Option<IRect> {
+        self.pictures.bounds
+    }
 }
 
 /// A parked layer's pixels: the rectangle painted (none if nothing), its rows compressed, so a
@@ -20849,9 +20870,11 @@ impl Pictures {
     /// Of a layer's pixels (premultiplied RGBA, `width` x `height`).
     fn of(rgba: &[u8], width: u32, height: u32) -> Pictures {
         // read where they are, the layer neither copied nor cut out first (a large one is many
-        // megabytes, and an undo brings one back and parks another)
-        let whole = shrink_part(rgba, width, [0, 0, width, height], PARKED_PICTURE_SIDE);
+        // megabytes, and an undo brings one back and parks another); where it is painted found
+        // first, so the whole picture reads only that (the rest is clear, and kept so: see
+        // `Parked::of`)
         let painted = painted_bounds_of(rgba, width, |[_, _, _, alpha]| alpha > 0);
+        let whole = shrink_painted(rgba, width, [0, 0, width, height], PARKED_PICTURE_SIDE, painted);
         let drawn = painted.map(|b| shrink_part(rgba, width, b, PARKED_PICTURE_SIDE));
         let bounds =
             painted.map(|[x0, y0, x1, y1]| IRect { x0: x0 as i32, y0: y0 as i32, x1: x1 as i32, y1: y1 as i32 });
@@ -20868,7 +20891,29 @@ fn shrink(t: &Thumbnail, side: u32) -> Thumbnail {
 /// pixels (never enlarged): each pixel the rounded mean of those that fall in it, as [`shrink`]
 /// was before, but which column each source column goes to worked out once, the counts by row
 /// and column, and clear pixels (nothing to add) passed over.
-fn shrink_part(rgba: &[u8], width: u32, [x0, y0, x1, y1]: [u32; 4], side: u32) -> Thumbnail {
+fn shrink_part(rgba: &[u8], width: u32, part: [u32; 4], side: u32) -> Thumbnail {
+    // (painted all over: every pixel read, as many as the picture has)
+    let [x0, y0, x1, y1] = part;
+    let all =
+        [x0, y0, x0.saturating_add(x1.saturating_sub(x0).max(1)), y0.saturating_add(y1.saturating_sub(y0).max(1))];
+    shrink_painted(rgba, width, part, side, Some(all))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// How many rows [`shrink_painted`] read on this thread, to shrink them: for tests.
+    static ROWS_SHRUNK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`shrink_part`] of a part [x0, y0, x1, y1) painted only within `painted` (none: nowhere), the
+/// rest of it clear: only the pixels within are read (a layer painted in a band was read whole).
+fn shrink_painted(
+    rgba: &[u8],
+    width: u32,
+    [x0, y0, x1, y1]: [u32; 4],
+    side: u32,
+    painted: Option<[u32; 4]>,
+) -> Thumbnail {
     let (pw, ph) = ((x1.saturating_sub(x0)).max(1), (y1.saturating_sub(y0)).max(1));
     let scale = (side.max(1) as f32 / pw.max(ph) as f32).min(1.0);
     let w = ((pw as f32 * scale).round() as u32).clamp(1, pw);
@@ -20892,6 +20937,13 @@ fn shrink_part(rgba: &[u8], width: u32, [x0, y0, x1, y1]: [u32; 4], side: u32) -
             *n += 1;
         }
     }
+    // the rows and columns of the part painted, counted from its corner: the rest adds nothing
+    let within = |v: u32, from: u32, along: u32| v.clamp(from, from.saturating_add(along)) - from;
+    let (rows, across) = painted.map_or((0..0, 0..0), |[px0, py0, px1, py1]| {
+        let (r0, c0) = (within(py0, y0, ph), within(px0, x0, pw));
+        (r0..within(py1, y0, ph).max(r0), c0 as usize..within(px1, x0, pw).max(c0) as usize)
+    });
+    let columns_across = columns.get(across.clone()).unwrap_or_default();
     let mut per_row = vec![0u32; h as usize];
     let mut sums = vec![0u32; w as usize * h as usize * 4];
     let line = w as usize * 4;
@@ -20900,8 +20952,14 @@ fn shrink_part(rgba: &[u8], width: u32, [x0, y0, x1, y1]: [u32; 4], side: u32) -
         if let Some(n) = per_row.get_mut(ty) {
             *n += 1;
         }
+        if !rows.contains(&y) {
+            continue;
+        }
+        #[cfg(test)]
+        ROWS_SHRUNK.with(|n| n.set(n.get() + 1));
         let Some(out) = sums.get_mut(ty * line..(ty + 1) * line) else { continue };
-        for (px, &tx) in row_of(y).as_chunks::<4>().0.iter().zip(&columns) {
+        let row = row_of(y).as_chunks::<4>().0;
+        for (px, &tx) in row.get(across.clone()).unwrap_or_default().iter().zip(columns_across) {
             if u32::from_ne_bytes(*px) == 0 {
                 continue;
             }
@@ -23243,6 +23301,88 @@ mod tests {
                 assert!(fast.rgba == slow.rgba && fast.width == slow.width, "{w}x{h} part");
             }
         }
+    }
+
+    /// A parked layer's whole picture reads only the rows it is painted on (with any alpha), and
+    /// comes out as the old pixel-at-a-time ways give it: on layers painted in a band, a dot, a
+    /// column, all over and nowhere. Before, the whole layer was read for it, and once more to find
+    /// where it is painted. Timed on a 3000 x 4000 layer painted in a third of its height (as
+    /// artwork layers are in the opening tests), against the whole read as before.
+    #[test]
+    fn a_parked_layers_whole_picture_reads_only_its_painted_rows() {
+        let mut seed = 4242u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) as u8
+        };
+        // premultiplied, painted (some alpha) at every pixel of `rect` and nowhere else
+        let mut painted = |w: u32, h: u32, rect: Option<IRect>| {
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            if let Some(r) = rect {
+                for y in r.y0..r.y1 {
+                    for x in r.x0..r.x1 {
+                        let i = ((y as u32 * w + x as u32) * 4) as usize;
+                        let a = next() | 1;
+                        rgba[i..i + 4].copy_from_slice(&[next().min(a), next().min(a), next().min(a), a]);
+                    }
+                }
+            }
+            rgba
+        };
+        let (w, h) = (500u32, 300u32);
+        for rect in [
+            Some(IRect { x0: 0, y0: 100, x1: 500, y1: 160 }),
+            Some(IRect { x0: 240, y0: 10, x1: 241, y1: 11 }),
+            Some(IRect { x0: 30, y0: 0, x1: 200, y1: 300 }),
+            Some(IRect::from_size(w, h)),
+            None,
+        ] {
+            let rgba = painted(w, h, rect);
+            let t = Thumbnail { width: w, height: h, rgba: rgba.clone() };
+            ROWS_SHRUNK.set(0);
+            let pictures = Pictures::of(&rgba, w, h);
+            let rows = ROWS_SHRUNK.get();
+            let bounds = painted_bounds_slowly(&t, |p| p[3] > 0);
+            let as_rect =
+                bounds.map(|[x0, y0, x1, y1]| IRect { x0: x0 as i32, y0: y0 as i32, x1: x1 as i32, y1: y1 as i32 });
+            assert_eq!((pictures.bounds, as_rect), (rect, rect), "where it is painted");
+            assert_eq!(pictures.whole, shrink_slowly(&t, PARKED_PICTURE_SIDE), "{rect:?}: its whole picture");
+            assert_eq!(pictures.drawn, bounds.map(|b| shrink_slowly(&crop(&t, b), PARKED_PICTURE_SIDE)), "{rect:?}");
+            // its painted rows, for the whole picture, and for what is drawn where that is shrunk
+            let painted_rows = rect.map_or(0, |r| r.height() as u64);
+            let drawn_shrunk = rect.is_some_and(|r| r.width().max(r.height()) > PARKED_PICTURE_SIDE);
+            let expected = painted_rows + if drawn_shrunk { painted_rows } else { 0 };
+            assert_eq!(rows, expected, "{rect:?}: rows read, of {h}");
+        }
+        // timed: a big layer painted in a third of its height
+        let (w, h) = (3000u32, 4000u32);
+        let rgba = painted(w, h, Some(IRect { x0: 0, y0: 1300, x1: 3000, y1: 2633 }));
+        let best = |f: &dyn Fn()| {
+            (0..3)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    f();
+                    t.elapsed().as_secs_f64() * 1000.0
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let now = best(&|| drop(std::hint::black_box(Pictures::of(&rgba, w, h))));
+        let before = best(&|| {
+            let whole = shrink_part(&rgba, w, [0, 0, w, h], PARKED_PICTURE_SIDE);
+            let b = painted_bounds_of(&rgba, w, |[_, _, _, alpha]| alpha > 0);
+            let drawn = b.map(|b| shrink_part(&rgba, w, b, PARKED_PICTURE_SIDE));
+            drop(std::hint::black_box((whole, drawn)));
+        });
+        let lz4 = best(&|| {
+            drop(std::hint::black_box(Parked::of(&rgba, w, Some(IRect { x0: 0, y0: 1300, x1: 3000, y1: 2633 }))))
+        });
+        println!(
+            "a {w}x{h} layer painted in a third: its pictures {now:.0} ms, {before:.0} ms with the whole read as before; \
+             its rows compressed {lz4:.0} ms"
+        );
+        // (the rows read are what tells it: clear rows were passed over quickly, so it is a tenth
+        // or so less here, never more)
+        assert!(now <= before * 1.25, "{now:.0} ms, before {before:.0} ms");
     }
 
     /// A parked layer's pixels come back as they were: painted edge to edge (its rows the whole
