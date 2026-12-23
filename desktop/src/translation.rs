@@ -1593,7 +1593,7 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         Cow::Borrowed(translated)
     } else {
         let upstream = procraft_core::tr(source);
-        if upstream != source { Cow::Borrowed(upstream) } else { translate_dynamic(source) }
+        if upstream != source { Cow::Borrowed(upstream) } else { translate_dynamic(source, app_language) }
     }
 }
 
@@ -1621,9 +1621,9 @@ fn tab_label_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
     }
 }
 
-fn translate_dynamic<'a>(source: &'a str) -> Cow<'a, str> {
+fn translate_dynamic<'a>(source: &'a str, app_language: &str) -> Cow<'a, str> {
     if let Some(rest) = source.strip_prefix("Share ") {
-        return Cow::Owned(format!("Поделиться {}", translate(rest).as_ref()));
+        return Cow::Owned(format!("Поделиться {}", translate_for_language(rest, app_language).as_ref()));
     }
     if let Some(rest) = source.strip_prefix("Version ") {
         return Cow::Owned(format!("Версия {rest}"));
