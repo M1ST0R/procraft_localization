@@ -130,10 +130,8 @@ internal fun forgetLanguage() {
     messages = emptyMap()
 }
 
-internal fun tr(source: String): String {
-    val override = LanguagePacks.override(source)
-    return override?.takeIf { it != source } ?: messages[source] ?: source
-}
+internal fun tr(source: String): String =
+    LanguagePacks.override(source) ?: messages[source] ?: source
 
 internal fun message(source: String): String = source
 
