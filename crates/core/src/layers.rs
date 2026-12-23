@@ -405,11 +405,16 @@ pub fn set_resident_budget(bytes: u64) {
 /// What the layers' textures may take, bytes: the device's budget (see [`RESIDENT_BUDGET`]) under
 /// the ceiling learnt from how the app's runs ended (see `memory_ceiling`).
 pub(crate) fn resident_budget() -> u64 {
+    crate::memory_ceiling::capped(device_budget())
+}
+
+/// The device's whole budget for the layers' textures, bytes (see [`RESIDENT_BUDGET`]).
+pub(crate) fn device_budget() -> u64 {
     #[cfg(test)]
     if let Some(budget) = TEST_RESIDENT_BUDGET.with(std::cell::Cell::get) {
-        return crate::memory_ceiling::capped(budget);
+        return budget;
     }
-    crate::memory_ceiling::capped(RESIDENT_BUDGET.load(std::sync::atomic::Ordering::Relaxed))
+    RESIDENT_BUDGET.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -1371,11 +1376,12 @@ impl CanvasSession {
             }
             st.lapse_keeper.clone()
         };
-        // none drawn: taken now, those taken before kept first, so the count tells of this one
+        // none drawn: taken now, those taken before kept first, so the count tells of this one; the
+        // work the frames left laid first a share at a time (see `keep_time_lapse`)
         keeper.settle(crate::timelapse::KEEP_MOST);
         let before = lapse.count();
         {
-            let mut st = self.shared.lock();
+            let mut st = self.shared.lock_finished();
             st.lapse_wanted = Some(std::sync::Arc::clone(&lapse));
             st.take_lapse_picture(true);
         }
@@ -1384,11 +1390,17 @@ impl CanvasSession {
     }
 
     /// Takes a time-lapse frame asked for and not taken yet (the frames stopped before laying what
-    /// it waited for), laying that at once, and waits until every frame taken is kept (at most
-    /// [`crate::timelapse::KEEP_MOST`]): the app may make a video of them next.
+    /// it waited for), and waits until every frame taken is kept (at most
+    /// [`crate::timelapse::KEEP_MOST`]): the app may make a video of them next. What the frames
+    /// left is laid first a share at a time, the canvas let go between and while the GPU gets
+    /// through each (see [`crate::Shared::lock_finished`]): laid at once in the frame's hold, a wet
+    /// brush's strokes the frames were still laying as the app went away held the canvas 6.6 and
+    /// 10.4 s on a phone's PowerVR on OpenGL ES, the app's thread, the autosave and the brush
+    /// library waiting on it.
     pub(crate) fn keep_time_lapse(&self) {
+        let wanted = self.shared.lock().lapse_wanted.is_some();
         let keeper = {
-            let mut st = self.shared.lock();
+            let mut st = if wanted { self.shared.lock_finished() } else { self.shared.lock() };
             st.take_lapse_picture(true);
             st.lapse_keeper.clone()
         };

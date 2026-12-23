@@ -252,11 +252,20 @@ pub fn install_fonts(ctx: &egui::Context) {
     });
 }
 
-/// The app's fonts, with `system`'s `(name, font)` after egui's own.
+/// Whether the app's language going from `was` to `now` changes which system fonts lead (Chinese,
+/// Japanese and Korean have faces of their own for the characters they share): the fonts are
+/// installed again for it.
+pub fn fonts_follow_language(was: &str, now: &str) -> bool {
+    let own_faces = |language: &str| matches!(language, "ja" | "ko" | "zh-Hans" | "zh-Hant");
+    was != now && (own_faces(was) || own_faces(now))
+}
+
+/// The app's fonts, with `system`'s `(name, font)` after egui's own, each set on Inter's baseline.
 fn fonts(system: Vec<(String, egui::FontData)>) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     let mut fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    for (name, font) in system {
+    for (name, mut font) in system {
+        font.tweak.y_offset_factor = on_inter_s_baseline((*font.font).as_ref(), font.index);
         fonts.font_data.insert(name.clone(), Arc::new(font));
         if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
             mono.push(name.clone());
@@ -274,6 +283,53 @@ fn fonts(system: Vec<(String, egui::FontData)>) -> egui::FontDefinitions {
         .families
         .insert(FontFamily::Proportional, [Weight::Regular.name().to_owned()].into_iter().chain(fallback).collect());
     fonts
+}
+
+/// A face's line metrics as its text is laid out (parts of its size): its ascent, and its height
+/// (ascent and descent and the gap between lines): OS/2's typographic ones where it says to use
+/// them, else hhea's. Read from `bytes`, face `index` of a collection; none where they can't be.
+fn line_metrics(bytes: &[u8], index: u32) -> Option<(f32, f32)> {
+    let u16_at = |at: usize| bytes.get(at..at + 2).and_then(|b| b.try_into().ok()).map(u16::from_be_bytes);
+    let i16_at = |at: usize| bytes.get(at..at + 2).and_then(|b| b.try_into().ok()).map(i16::from_be_bytes);
+    let u32_at = |at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
+    let face = if bytes.starts_with(b"ttcf") {
+        if index >= u32_at(8)? {
+            return None;
+        }
+        u32_at(12 + 4 * index as usize)? as usize
+    } else {
+        0
+    };
+    let tables = usize::from(u16_at(face + 4)?);
+    let table = |tag: &[u8; 4]| {
+        (0..tables).find_map(|i| {
+            let record = face + 12 + 16 * i;
+            (bytes.get(record..record + 4)? == tag).then(|| u32_at(record + 8).map(|at| at as usize)).flatten()
+        })
+    };
+    let units = f32::from(u16_at(table(b"head")? + 18)?.max(1));
+    let hhea = table(b"hhea")?;
+    let os2 = table(b"OS/2");
+    let typo = os2.and_then(|at| u16_at(at + 62)).is_some_and(|selection| selection & 0x80 != 0);
+    let (ascent, descent, gap) = match os2.filter(|_| typo) {
+        Some(at) => (i16_at(at + 68)?, i16_at(at + 70)?, i16_at(at + 72)?),
+        None => (i16_at(hhea + 4)?, i16_at(hhea + 6)?, i16_at(hhea + 8)?),
+    };
+    let [ascent, descent, gap] = [ascent, descent, gap].map(|v| f32::from(v) / units);
+    Some((ascent, ascent - descent + gap))
+}
+
+/// How far down (a part of its size) a fallback face's glyphs go to sit on Inter's baseline: text
+/// sets a face of other line metrics in the middle of Inter's line, which lifts one with a tall
+/// line (Japanese's Yu Gothic, a third of its size) or drops one with a short line.
+fn on_inter_s_baseline(bytes: &[u8], index: u32) -> f32 {
+    let inter = INTER_FACES.first().and_then(|(_, bytes)| line_metrics(bytes, 0));
+    match (inter, line_metrics(bytes, index)) {
+        (Some((ascent, height)), Some((face_ascent, face_height))) => {
+            ascent - (face_ascent + (height - face_height) / 2.0)
+        }
+        _ => 0.0,
+    }
 }
 
 /// A Mac's fonts for the scripts Inter and egui's own lack (as the other systems' below), found by
@@ -310,7 +366,7 @@ fn system_fonts(language: &str) -> Vec<(String, egui::FontData)> {
                 return None;
             }
             let bytes = std::fs::read(&file).ok()?;
-            let index = font_face_index(&bytes, &face);
+            let index = font_face_index(&bytes, |name| name == face);
             read.push((file, face));
             let mut font = egui::FontData::from_owned(bytes);
             font.index = index;
@@ -319,13 +375,15 @@ fn system_fonts(language: &str) -> Vec<(String, egui::FontData)> {
         .collect()
 }
 
-#[cfg(unix)]
-fn font_face_index(bytes: &[u8], face: &str) -> u32 {
+/// Which face of the collection in `bytes` has a PostScript name that `is` the one wanted: the first
+/// where none has.
+#[cfg(any(unix, test))]
+fn font_face_index(bytes: &[u8], is: impl Fn(&str) -> bool) -> u32 {
     swash::FontDataRef::new(bytes)
         .and_then(|data| {
             data.fonts().position(|font| {
                 let name = font.localized_strings().find_by_id(swash::StringId::PostScript, None);
-                name.is_some_and(|name| name.to_string() == face)
+                name.is_some_and(|name| is(&name.to_string()))
             })
         })
         .and_then(|i| u32::try_from(i).ok())
@@ -359,71 +417,103 @@ mod core_text {
 /// The system's fonts for the scripts Inter and egui's own lack (Chinese, Japanese, Korean,
 /// Arabic, Hebrew, Indic, Thai, ...), those of them it has: names (a brush's from another app,
 /// an artwork's typed in any language) shown as written. `(name, font)` each.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(unix))]
 fn system_fonts(language: &str) -> Vec<(String, egui::FontData)> {
-    #[cfg(windows)]
-    let (dir, files): (std::path::PathBuf, &[&str]) = (
-        std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts"),
-        &[
-            "msyh.ttc",
-            "malgun.ttf",
-            "segoeui.ttf",
-            "Nirmala.ttc",
-            "LeelawUI.ttf",
-            "ebrima.ttf",
-            "gadugi.ttf",
-            "seguisym.ttf",
-        ],
-    );
-    #[cfg(unix)]
-    let (dir, files): (std::path::PathBuf, &[&str]) = (
-        std::path::PathBuf::from("/usr/share/fonts"),
-        &[
-            "opentype/noto/NotoSansCJK-Regular.ttc",
-            "noto-cjk/NotoSansCJK-Regular.ttc",
-            "google-noto-cjk/NotoSansCJK-Regular.ttc",
-            "truetype/droid/DroidSansFallbackFull.ttf",
-            "truetype/noto/NotoSansArabic-Regular.ttf",
-            "truetype/noto/NotoSansHebrew-Regular.ttf",
-            "truetype/noto/NotoSansDevanagari-Regular.ttf",
-            "truetype/noto/NotoSansGurmukhi-Regular.ttf",
-            "truetype/noto/NotoSansTamil-Regular.ttf",
-            "truetype/noto/NotoSansTelugu-Regular.ttf",
-            "truetype/noto/NotoSansThai-Regular.ttf",
-            "truetype/dejavu/DejaVuSans.ttf",
-        ],
-    );
-    #[cfg(not(any(windows, unix)))]
-    let (dir, files): (std::path::PathBuf, &[&str]) = (std::path::PathBuf::new(), &[]);
-    let preferred: &[&str] = match (cfg!(windows), language) {
-        (true, "ja") => &["YuGothR.ttc", "msgothic.ttc"],
-        (true, "ko") => &["malgun.ttf"],
-        (true, "zh-Hant") => &["msjh.ttc"],
+    let dir =
+        std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
+    let files = [
+        "msyh.ttc",
+        "malgun.ttf",
+        "segoeui.ttf",
+        "Nirmala.ttc",
+        "LeelawUI.ttf",
+        "ebrima.ttf",
+        "gadugi.ttf",
+        "seguisym.ttf",
+    ];
+    let preferred: &[&str] = match language {
+        "ja" => &["YuGothR.ttc", "msgothic.ttc"],
+        "ko" => &["malgun.ttf"],
+        "zh-Hant" => &["msjh.ttc"],
         _ => &[],
     };
     preferred
         .iter()
         .copied()
-        .chain(files.iter().copied().filter(|file| !preferred.contains(file)))
+        .chain(files.into_iter().filter(|file| !preferred.contains(file)))
         .filter_map(|file| {
             let bytes = std::fs::read(dir.join(file)).ok()?;
-            #[cfg(unix)]
-            let face = match language {
-                "ja" if file.ends_with("NotoSansCJK-Regular.ttc") => Some("NotoSansCJKjp-Regular"),
-                "ko" if file.ends_with("NotoSansCJK-Regular.ttc") => Some("NotoSansCJKkr-Regular"),
-                "zh-Hans" if file.ends_with("NotoSansCJK-Regular.ttc") => Some("NotoSansCJKsc-Regular"),
-                "zh-Hant" if file.ends_with("NotoSansCJK-Regular.ttc") => Some("NotoSansCJKtc-Regular"),
-                _ => None,
-            };
-            #[cfg(unix)]
-            let index = face.map_or(0, |face| font_face_index(&bytes, face));
-            #[cfg(not(unix))]
-            let index = 0;
-            let mut font = egui::FontData::from_owned(bytes);
-            font.index = index;
-            Some((format!("system {file}"), font))
+            Some((format!("system {file}"), egui::FontData::from_owned(bytes)))
         })
         .collect()
+}
+
+/// As above on Linux, from wherever the system keeps its fonts.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn system_fonts(language: &str) -> Vec<(String, egui::FontData)> {
+    linux_fonts(&procraft_core::linux_font_files(), language)
+}
+
+/// Those of `files`, a Linux system's fonts, that are for the scripts Inter and egui's own lack:
+/// `(name, font)` each, its face for `language` where it has several.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn linux_fonts(files: &[std::path::PathBuf], language: &str) -> Vec<(String, egui::FontData)> {
+    const WANTED: [&str; 10] = [
+        "NotoSansCJK-Regular.ttc",
+        "DroidSansFallbackFull.ttf",
+        "NotoSansArabic-Regular.ttf",
+        "NotoSansHebrew-Regular.ttf",
+        "NotoSansDevanagari-Regular.ttf",
+        "NotoSansGurmukhi-Regular.ttf",
+        "NotoSansTamil-Regular.ttf",
+        "NotoSansTelugu-Regular.ttf",
+        "NotoSansThai-Regular.ttf",
+        "DejaVuSans.ttf",
+    ];
+    WANTED
+        .iter()
+        .filter_map(|&wanted| {
+            let bytes = std::fs::read(font_named(files, wanted)?).ok()?;
+            let face = match language {
+                "ja" => Some("NotoSansCJKjp"),
+                "ko" => Some("NotoSansCJKkr"),
+                "zh-Hans" => Some("NotoSansCJKsc"),
+                "zh-Hant" => Some("NotoSansCJKtc"),
+                _ => None,
+            }
+            .filter(|_| wanted.starts_with("NotoSansCJK"));
+            // (a file of every weight names its faces by the lightest)
+            let index = face.map_or(0, |face| {
+                font_face_index(&bytes, |name| {
+                    name.strip_prefix(face).is_some_and(|weight| matches!(weight, "-Regular" | "-Thin"))
+                })
+            });
+            let mut font = egui::FontData::from_owned(bytes);
+            font.index = index;
+            // a file of every weight starts at its lightest, or at whichever it likes
+            if font.variation_axes().iter().any(|axis| axis.tag == "wght") {
+                font.tweak.coords.push(b"wght", 400.0);
+            }
+            Some((format!("system {wanted}"), font))
+        })
+        .collect()
+}
+
+/// The one of `files` that is the font `wanted`, whatever its folder; else the font's file of every
+/// weight, as systems name those (`NotoSansThai[wdth,wght].ttf`, `NotoSansThai.ttf`,
+/// `NotoSansCJK-VF.ttc`, `NotoSansCJK-VF.otf.ttc`).
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn font_named<'a>(files: &'a [std::path::PathBuf], wanted: &str) -> Option<&'a std::path::PathBuf> {
+    let find = |is: &dyn Fn(&str) -> bool| {
+        files.iter().find(|file| file.file_name().and_then(|name| name.to_str()).is_some_and(is))
+    };
+    find(&|name| name == wanted).or_else(|| {
+        let (family, kind) = wanted.split_once("-Regular")?;
+        find(&|name| {
+            let weights = name.strip_prefix(family).and_then(|rest| rest.strip_suffix(kind));
+            weights.is_some_and(|w| matches!(w, "" | "-VF" | "-VF.otf") || (w.starts_with('[') && w.ends_with(']')))
+        })
+    })
 }
 
 /// Text in runs of weights, `size` points, placed by `align` at `at`; returns where it went.
@@ -476,6 +566,66 @@ fn tracked_runs(
     colour: Color32,
     tracking: f32,
 ) -> Rect {
+    let galley = layout_job(painter, runs_job(runs, size, colour, tracking));
+    let rect = align.anchor_size(at, galley.size());
+    draw_layout(painter, rect.min, galley, colour);
+    rect
+}
+
+/// How small text that doesn't fit its room may be drawn, a part of its size: under it, the words
+/// are cut short (or wrapped, where their row can grow).
+pub const FIT_LEAST: f32 = 0.8;
+
+/// Text of one weight given `room` points across: as [`text`] draws it where it fits; else smaller
+/// in half-point steps, down to [`FIT_LEAST`] of `size`; else, at that, cut short with an
+/// ellipsis, the whole of it in a tip while the pointer rests on it. Smaller, it keeps the middle
+/// line the whole would have had. Returns where it went.
+#[allow(clippy::too_many_arguments)]
+pub fn text_in(
+    painter: &Painter,
+    at: Pos2,
+    align: Align2,
+    text: &str,
+    size: f32,
+    weight: Weight,
+    colour: Color32,
+    room: f32,
+) -> Rect {
+    let (layout, cut, natural) = fit_layout(painter, &[(text, weight)], size, colour, TRACKING, room);
+    // where the whole would have gone across, its middle line kept
+    let shown = layout.size();
+    let across = align.anchor_size(at, vec2(shown.x, natural.y));
+    let rect = Rect::from_min_size(pos2(across.left(), across.center().y - shown.y / 2.0), shown);
+    draw_layout(painter, rect.min, layout, colour);
+    if cut {
+        whole_in_a_tip(painter, rect, text);
+    }
+    rect
+}
+
+/// Text of one weight, its letters `tracking` em apart (0: as the face has them), laid out for
+/// `room` points across as [`text_in`] lays it out, for a caller that places it itself; and whether
+/// it is cut short (see [`whole_in_a_tip`]).
+pub fn fitted(
+    painter: &Painter,
+    text: &str,
+    (size, weight, tracking): (f32, Weight, f32),
+    colour: Color32,
+    room: f32,
+) -> (TextLayout, bool) {
+    let (layout, cut, _) = fit_layout(painter, &[(text, weight)], size, colour, tracking, room);
+    (layout, cut)
+}
+
+/// The size (points) text of `size` is drawn at in `room`, as [`text_in`] draws it: `size` where it
+/// fits, else the largest half-point step down to [`FIT_LEAST`] of it where it fits; none where it
+/// doesn't fit even then (it is cut short).
+#[cfg(test)]
+pub fn fitted_size(painter: &Painter, text: &str, size: f32, weight: Weight, room: f32) -> Option<f32> {
+    fit_size(painter, &[(text, weight)], size, TRACKING, room)
+}
+
+fn runs_job(runs: &[(&str, Weight)], size: f32, colour: Color32, tracking: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
     for (text, weight) in runs {
         let format = TextFormat {
@@ -486,10 +636,116 @@ fn tracked_runs(
         };
         job.append(text, 0.0, format);
     }
-    let galley = layout_job(painter, job);
-    let rect = align.anchor_size(at, galley.size());
-    draw_layout(painter, rect.min, galley, colour);
-    rect
+    job
+}
+
+/// Slack for measuring against a room: a width this much over it still fits.
+const FIT_SLACK: f32 = 0.01;
+/// How much smaller at a time text is tried at to fit its room (points).
+const FIT_STEP: f32 = 0.5;
+
+fn fit_size(painter: &Painter, runs: &[(&str, Weight)], size: f32, tracking: f32, room: f32) -> Option<f32> {
+    #[cfg(test)]
+    FIT_TRIALS.with(|trials| trials.set(trials.get() + 1));
+    let width = |s: f32| layout_job(painter, runs_job(runs, s, Color32::WHITE, tracking)).size().x;
+    let least = size * FIT_LEAST;
+    let mut s = size;
+    while s >= least - FIT_SLACK {
+        if width(s) <= room + FIT_SLACK {
+            return Some(s);
+        }
+        s -= FIT_STEP;
+    }
+    None
+}
+
+/// `runs` laid out for `room`: whole, smaller, or cut short at [`FIT_LEAST`] (true); and the size
+/// the whole has.
+fn fit_layout(
+    painter: &Painter,
+    runs: &[(&str, Weight)],
+    size: f32,
+    colour: Color32,
+    tracking: f32,
+    room: f32,
+) -> (TextLayout, bool, egui::Vec2) {
+    let whole = layout_job(painter, runs_job(runs, size, colour, tracking));
+    let natural = whole.size();
+    if natural.x <= room + FIT_SLACK {
+        return (whole, false, natural);
+    }
+    // the size it fits at, worked out once for these words in this room (each size tried is a
+    // layout, and in other scripts a picture drawn)
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (text, weight) in runs {
+        (text, weight.name()).hash(&mut hasher);
+    }
+    (size.to_bits(), tracking.to_bits(), room.to_bits(), painter.ctx().pixels_per_point().to_bits()).hash(&mut hasher);
+    let key = hasher.finish();
+    let id = egui::Id::unique("sizes text fits at");
+    type Sizes = HashMap<u64, Option<f32>>;
+    let known = painter.ctx().data_mut(|data| data.get_temp_mut_or_default::<Sizes>(id).get(&key).copied());
+    let fits = known.unwrap_or_else(|| {
+        let fits = fit_size(painter, runs, size, tracking, room);
+        painter.ctx().data_mut(|data| {
+            let sizes = data.get_temp_mut_or_default::<Sizes>(id);
+            if sizes.len() >= 4096 {
+                sizes.clear();
+            }
+            sizes.insert(key, fits);
+        });
+        fits
+    });
+    let (layout, cut) = match fits {
+        Some(s) => (layout_job(painter, runs_job(runs, s, colour, tracking)), false),
+        None => {
+            let mut job = runs_job(runs, size * FIT_LEAST, colour, tracking);
+            job.wrap = egui::text::TextWrapping {
+                max_width: room.max(1.0),
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('\u{2026}'),
+            };
+            (layout_job(painter, job), true)
+        }
+    };
+    #[cfg(test)]
+    FITTED.with(|fitted| fitted.borrow_mut().push((runs.iter().map(|(text, _)| *text).collect(), cut)));
+    (layout, cut, natural)
+}
+
+/// `words`, cut short where they show at `rect`, shown whole in a tip while the pointer rests on
+/// them.
+pub fn whole_in_a_tip(painter: &Painter, rect: Rect, words: &str) {
+    let ctx = painter.ctx();
+    let Some(at) = ctx.pointer_hover_pos() else { return };
+    // (not where something else lies over them)
+    let over = ctx.layer_id_at(at).is_some_and(|layer| layer != painter.layer_id());
+    if !rect.contains(at) || !painter.clip_rect().contains(at) || over {
+        return;
+    }
+    let id = egui::Id::unique(("words cut short", words));
+    let tip = egui::Tooltip::always_open(ctx.clone(), painter.layer_id(), id, egui::PopupAnchor::Pointer);
+    let _ = tip.show(|ui| ui.label(words));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests' record of the text [`text_in`] drew smaller or cut short (true), since it was last
+    /// taken.
+    static FITTED: std::cell::RefCell<Vec<(String, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests' count of the times a text's size for its room was worked out.
+    static FIT_TRIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests: the text drawn smaller or cut short (true) since this was last asked.
+#[cfg(test)]
+pub fn take_fitted() -> Vec<(String, bool)> {
+    FITTED.with(|fitted| std::mem::take(&mut *fitted.borrow_mut()))
 }
 
 /// Text of one weight, `size` points, wrapped `width` wide, laid out to be drawn.
@@ -647,6 +903,8 @@ pub fn layout_job(painter: &Painter, job: LayoutJob) -> TextLayout {
     };
     let image = egui::ColorImage::from_rgba_premultiplied(drawn.pixels, &drawn.rgba);
     let texture = painter.ctx().load_texture("shaped_interface_text", image, TextureOptions::LINEAR);
+    #[cfg(test)]
+    SHAPED_WORDS.with(|words| words.borrow_mut().insert(texture.id(), (job.text.clone(), shaped_ink(&drawn, scale))));
     let shaped = TextLayout::Shaped { texture, size: drawn.size.into(), scale, centered };
     painter.ctx().data_mut(|data| {
         let cache = data.get_temp_mut_or_default::<Cache>(id);
@@ -656,6 +914,41 @@ pub fn layout_job(painter: &Painter, job: LayoutJob) -> TextLayout {
         cache.insert(key, shaped.clone());
     });
     shaped
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests' record of the words each texture of text drawn by the system's shaping holds, and
+    /// where their ink is in it (points from its corner).
+    static SHAPED_WORDS: std::cell::RefCell<HashMap<egui::TextureId, (String, Rect)>> = Default::default();
+}
+
+/// Where the ink of shaped text `drawn` at `scale` pixels a point is in its picture (points from
+/// its corner).
+#[cfg(test)]
+fn shaped_ink(drawn: &procraft_core::InterfaceText, scale: f32) -> Rect {
+    let [w, _] = drawn.pixels;
+    let mut ink = Rect::NOTHING;
+    for (i, px) in drawn.rgba.as_chunks::<4>().0.iter().enumerate() {
+        if px[3] > 0 {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            ink = ink.union(Rect::from_min_max(pos2(x, y), pos2(x + 1.0, y + 1.0)));
+        }
+    }
+    Rect::from_min_max(ink.min / scale, ink.max / scale)
+}
+
+/// The words a texture of shaped text holds, and where their ink is in it (points from its corner).
+#[cfg(test)]
+pub fn shaped_words(texture: egui::TextureId) -> Option<(String, Rect)> {
+    SHAPED_WORDS.with(|words| words.borrow().get(&texture).cloned())
+}
+
+/// The fonts for the app's language put in at once, the system's with them (tests: what
+/// [`install_fonts`] puts in on a thread of its own).
+#[cfg(test)]
+pub fn install_fonts_now(ctx: &egui::Context) {
+    ctx.set_fonts(fonts(system_fonts(procraft_core::app_language())));
 }
 
 pub fn draw_layout(painter: &Painter, at: Pos2, words: TextLayout, ink: Color32) {
@@ -732,7 +1025,7 @@ impl Look {
         let texture = self
             .icons
             .entry((icon.name, px))
-            .or_insert_with(|| ui.ctx().load_texture(icon.name, raster_icon(icon, px), TextureOptions::LINEAR));
+            .or_insert_with(|| icon_texture(ui.ctx(), icon.name, raster_icon(icon, px)));
         let height = width * icon.height / icon.width;
         painter.image(texture.id(), Rect::from_center_size(centre, vec2(width, height)), ALL, colour);
     }
@@ -758,7 +1051,7 @@ impl Look {
         let texture = self
             .icons
             .entry((icon.name, px))
-            .or_insert_with(|| ui.ctx().load_texture(icon.name, raster_icon(icon, px), TextureOptions::LINEAR));
+            .or_insert_with(|| icon_texture(ui.ctx(), icon.name, raster_icon(icon, px)));
         ui.painter().image(texture.id(), rect, ALL, colour);
     }
 
@@ -801,6 +1094,43 @@ impl Look {
 }
 
 /// `icon` drawn white `px` pixels across.
+/// An icon's picture made a texture (tests note where its ink is).
+fn icon_texture(ctx: &egui::Context, name: &str, image: egui::ColorImage) -> TextureHandle {
+    #[cfg(test)]
+    let ink = picture_ink(&image);
+    let texture = ctx.load_texture(name, image, TextureOptions::LINEAR);
+    #[cfg(test)]
+    ICON_INK.with(|icons| icons.borrow_mut().insert(texture.id(), ink));
+    texture
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests' record of where each icon texture's ink is (parts of its width and height).
+    static ICON_INK: std::cell::RefCell<HashMap<egui::TextureId, Rect>> = Default::default();
+}
+
+/// Where an icon texture's ink is, in parts of its width and height.
+#[cfg(test)]
+pub fn icon_ink(texture: egui::TextureId) -> Option<Rect> {
+    ICON_INK.with(|icons| icons.borrow().get(&texture).copied())
+}
+
+/// Where a picture's ink is, in parts of its width and height.
+#[cfg(test)]
+fn picture_ink(image: &egui::ColorImage) -> Rect {
+    let [w, h] = image.size;
+    let mut ink = Rect::NOTHING;
+    for (i, px) in image.pixels.iter().enumerate() {
+        if px.a() > 0 {
+            let (x, y) = ((i % w.max(1)) as f32, (i / w.max(1)) as f32);
+            ink = ink.union(Rect::from_min_max(pos2(x, y), pos2(x + 1.0, y + 1.0)));
+        }
+    }
+    let size = vec2(w.max(1) as f32, h.max(1) as f32);
+    Rect::from_min_max((ink.min.to_vec2() / size).to_pos2(), (ink.max.to_vec2() / size).to_pos2())
+}
+
 fn raster_icon(icon: &Icon, px: u32) -> egui::ColorImage {
     let mut svg = String::new();
     for part in icon.parts {
@@ -944,9 +1274,144 @@ pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
     curve(y1, y2, s)
 }
 
+/// What a press on something that can be held turned out to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Press {
+    Tap,
+    Hold,
+}
+
+/// How long a button is pressed to be held, seconds.
+const HOLD_S: f64 = 0.5;
+
+/// A press on `rect`: tapped as it is let go, or held as soon as it has been down long enough (let
+/// go then, it is no tap). `id` tells it from the others shown.
+pub(crate) fn tap_or_hold(ui: &egui::Ui, rect: egui::Rect, id: egui::Id) -> Option<Press> {
+    let response = ui.interact(rect, id, egui::Sense::click());
+    let since = id.with("pressed");
+    let now = ui.input(|i| i.time);
+    // when it went down, and whether the hold has been told
+    let (down, held) = ui.data(|d| d.get_temp::<(f64, bool)>(since)).unwrap_or((now, false));
+    if response.is_pointer_button_down_on() {
+        let holds = !held && now - down >= HOLD_S;
+        ui.data_mut(|d| d.insert_temp(since, (down, held || holds)));
+        if !held && !holds {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(HOLD_S - (now - down)));
+        }
+        return holds.then_some(Press::Hold);
+    }
+    ui.data_mut(|d| d.remove_temp::<(f64, bool)>(since));
+    (response.clicked() && !held).then_some(Press::Tap)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{pc, recolour, spring};
+    use std::path::PathBuf;
+
+    use super::{font_named, fonts_follow_language, linux_fonts, pc, recolour, spring};
+
+    /// A language picked in Advanced settings installs the fonts again only where its characters
+    /// want another system font first: to or from Chinese, Japanese or Korean.
+    #[test]
+    fn the_fonts_follow_a_language_picked_only_between_scripts_of_their_own() {
+        assert!(fonts_follow_language("en", "ja"));
+        assert!(fonts_follow_language("ko", "en"));
+        assert!(fonts_follow_language("zh-Hans", "zh-Hant"));
+        assert!(!fonts_follow_language("en", "fr"));
+        assert!(!fonts_follow_language("de", "ar"));
+        assert!(!fonts_follow_language("ja", "ja"));
+    }
+
+    /// Each system's folders for the same fonts, and its names for a font's file of every weight.
+    #[test]
+    fn a_linux_font_is_known_by_its_name_whatever_folder_it_is_in() {
+        let found = |files: &[&str], wanted: &str| {
+            let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+            font_named(&files, wanted).map(|file| file.to_string_lossy().into_owned())
+        };
+        let (cjk, thai) = ("NotoSansCJK-Regular.ttc", "NotoSansThai-Regular.ttf");
+        // another font of a like name, then the one wanted: as Debian, Arch, Fedora and NixOS have them
+        for (files, wanted) in [
+            (
+                [
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                ],
+                cjk,
+            ),
+            (
+                [
+                    "/usr/share/fonts/noto/NotoSansThaiLooped-Regular.ttf",
+                    "/usr/share/fonts/noto/NotoSansThai-Regular.ttf",
+                ],
+                thai,
+            ),
+            (["/usr/share/fonts/cjk/NotoSansMonoCJK-VF.ttc", "/usr/share/fonts/cjk/NotoSansCJK-VF.ttc"], cjk),
+            (
+                [
+                    "/usr/share/fonts/a/NotoSansThaiLooped[wdth,wght].ttf",
+                    "/usr/share/fonts/a/NotoSansThai[wdth,wght].ttf",
+                ],
+                thai,
+            ),
+            (["/nix/store/a/NotoSansMonoCJK-VF.otf.ttc", "/nix/store/a/NotoSansCJK-VF.otf.ttc"], cjk),
+            (["/nix/store/a/NotoSansThaiLooped.ttf", "/nix/store/a/NotoSansThai.ttf"], thai),
+            // the regular weight's own file, where there is one, before that of every weight
+            (["/a/NotoSansThai.ttf", "/b/NotoSansThai-Regular.ttf"], thai),
+            (["/a/DejaVuSansMono.ttf", "/b/DejaVuSans.ttf"], "DejaVuSans.ttf"),
+        ] {
+            assert_eq!(found(&files, wanted).as_deref(), Some(files[1]));
+        }
+        assert_eq!(found(&["/a/NotoSansThai-Bold.ttf", "/a/NotoSansThaiUI.ttf"], thai), None);
+    }
+
+    #[test]
+    fn the_linux_fonts_there_are_read_in_their_order_and_the_others_left_out() {
+        let dir = std::env::temp_dir().join(format!("procraft-linux-fonts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut files: Vec<PathBuf> = Vec::new();
+        for name in ["DejaVuSans.ttf", "NotoSansThai[wdth,wght].ttf", "NotoSansCJK-VF.otf.ttc", "Other.ttf"] {
+            files.push(dir.join(name));
+            std::fs::write(dir.join(name), super::INTER_FACES[0].1).unwrap();
+        }
+        // gone since the folders were read
+        files.push(dir.join("NotoSansTamil-Regular.ttf"));
+        let names: Vec<String> = linux_fonts(&files, "ja").into_iter().map(|(name, _)| name).collect();
+        assert_eq!(
+            names,
+            ["system NotoSansCJK-Regular.ttc", "system NotoSansThai-Regular.ttf", "system DejaVuSans.ttf"]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With NixOS's own font files in the folder PROCRAFT_NIXOS_FONTS (each of every weight): the
+    /// interface has the characters Inter lacks, each language its own face of those they share,
+    /// all at the regular weight.
+    #[test]
+    fn nixos_s_fonts_show_the_scripts_inter_lacks() {
+        let Some(dir) = std::env::var_os("PROCRAFT_NIXOS_FONTS") else { return };
+        let files: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
+        let letters = ['\u{65e5}', '\u{d55c}', '\u{5d0}', '\u{e01}', '\u{905}'];
+        let shown = |system: Vec<(String, egui::FontData)>| {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(super::fonts(system));
+            ctx.clone().run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+            let font = super::Weight::Regular.font(16.0);
+            letters.map(|c| ctx.fonts_mut(|fonts| fonts.has_glyph(&font, c)))
+        };
+        assert_eq!(shown(Vec::new()), [false; 5]);
+        for (language, face) in [("ja", 0), ("ko", 1), ("zh-Hans", 2), ("zh-Hant", 3), ("en", 0)] {
+            let system = linux_fonts(&files, language);
+            assert_eq!(system[0].0, "system NotoSansCJK-Regular.ttc");
+            assert_eq!(system[0].1.index, face, "{language}");
+            for (name, font) in &system {
+                let of_every_weight = font.variation_axes().iter().any(|axis| axis.tag == "wght");
+                let set: Vec<f32> = font.tweak.coords.as_ref().iter().map(|(_, value)| *value).collect();
+                assert_eq!(set, if of_every_weight { vec![400.0] } else { vec![] }, "{name}");
+            }
+            assert_eq!(shown(system), [true; 5], "{language}");
+        }
+    }
 
     #[test]
     fn a_plugin_s_accent_takes_the_place_of_the_blues_only() {
@@ -1054,6 +1519,208 @@ mod tests {
         assert!((over(0xFFC5_C5C5, over(pc::MODE_BAR.1, 255.0)) - over(pc::MODE_BAR.1, 255.0)).abs() < 100.0);
     }
 
+    /// The shapes `draw` paints, in a frame of a context with the app's fonts.
+    fn painted(draw: impl Fn(&egui::Painter)) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = egui::Context::default();
+        super::install_fonts_now(&ctx);
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.clone().run_ui(egui::RawInput::default(), |ui| draw(ui.painter()));
+            output.textures_delta.clear();
+            shapes = output.shapes;
+        }
+        shapes
+    }
+
+    fn galleys(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::Pos2, std::sync::Arc<egui::Galley>)> {
+        shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((t.pos, t.galley.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Text given room it fits in is drawn as [`super::text`] draws it, to the point: the same
+    /// shapes in the same place, at any alignment.
+    #[test]
+    fn text_with_room_to_spare_is_drawn_as_it_always_was() {
+        use super::{Weight, text, text_in};
+        use egui::{Align2, Color32, pos2};
+        let at = pos2(200.0, 100.0);
+        for align in [Align2::LEFT_CENTER, Align2::CENTER_TOP, Align2::RIGHT_CENTER, Align2::LEFT_TOP] {
+            for (words, size) in [("Canvas", 12.0), ("Gaussian Blur", 17.0), ("Brush Studio", 23.0)] {
+                let plain = painted(|p| {
+                    text(p, at, align, words, size, Weight::Regular, Color32::WHITE);
+                });
+                let roomy = painted(|p| {
+                    let width = super::text_width(p, words, size, Weight::Regular);
+                    text_in(p, at, align, words, size, Weight::Regular, Color32::WHITE, width);
+                });
+                assert_eq!(plain, roomy, "{words} at {size}, {align:?}");
+            }
+        }
+        assert!(super::take_fitted().is_empty(), "nothing was drawn smaller");
+    }
+
+    /// Text a little too wide for its room is drawn smaller to fit, no smaller than four fifths of
+    /// its size, its middle where the whole one's would be; too wide even then, it is cut short
+    /// with an ellipsis at four fifths, inside its room.
+    #[test]
+    fn text_too_wide_is_drawn_smaller_then_cut_short_never_past_its_room() {
+        use super::{FIT_LEAST, Weight, text_in, text_width};
+        use egui::{Align2, Color32, pos2};
+        let at = pos2(10.0, 50.0);
+        let size = 17.0;
+        for (words, short) in [("Gaußscher Weichzeichner", 0.9), ("Gaußscher Weichzeichner", 0.5)] {
+            let shapes = painted(|p| {
+                let room = text_width(p, words, size, Weight::Regular) * short;
+                let drawn = text_in(p, at, Align2::LEFT_CENTER, words, size, Weight::Regular, Color32::WHITE, room);
+                println!("{words} in {room:.1}: drawn {:.1} wide, {:.1} tall", drawn.width(), drawn.height());
+                assert!(drawn.width() <= room + 0.01, "{} over {room}", drawn.width());
+                assert!((drawn.center().y - at.y).abs() < 0.01);
+            });
+            let (_, galley) = galleys(&shapes).pop().unwrap();
+            let shown = galley.job.sections[0].format.font_id.size;
+            assert!(shown >= size * FIT_LEAST - 0.001 && shown < size, "{shown}");
+            let fitted = super::take_fitted();
+            let cut = short < FIT_LEAST;
+            assert_eq!(galley.elided, cut);
+            assert!(!fitted.is_empty() && fitted.iter().all(|f| *f == (words.to_owned(), cut)), "{fitted:?}");
+        }
+    }
+
+    /// A font of `units` to the em with hhea's `(ascent, descent, gap)` and OS/2's typographic
+    /// ones, `typo` saying to use those: its head, hhea and OS/2 tables, nothing else.
+    fn face(units: u16, hhea: [i16; 3], os2: [i16; 3], typo: bool) -> Vec<u8> {
+        let mut head = vec![0u8; 54];
+        head[18..20].copy_from_slice(&units.to_be_bytes());
+        let mut hh = vec![0u8; 36];
+        for (i, v) in hhea.iter().enumerate() {
+            hh[4 + 2 * i..6 + 2 * i].copy_from_slice(&v.to_be_bytes());
+        }
+        let mut o = vec![0u8; 96];
+        o[62..64].copy_from_slice(&(if typo { 0x80u16 } else { 0 }).to_be_bytes());
+        for (i, v) in os2.iter().enumerate() {
+            o[68 + 2 * i..70 + 2 * i].copy_from_slice(&v.to_be_bytes());
+        }
+        let tables: [(&[u8; 4], Vec<u8>); 3] = [(b"OS/2", o), (b"head", head), (b"hhea", hh)];
+        let mut out = vec![0, 1, 0, 0];
+        out.extend_from_slice(&3u16.to_be_bytes());
+        out.extend_from_slice(&[0; 6]);
+        let mut at = 12 + 16 * tables.len();
+        let mut body = Vec::new();
+        for (tag, data) in &tables {
+            out.extend_from_slice(*tag);
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&(at as u32).to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            at += data.len();
+            body.extend_from_slice(data);
+        }
+        out.extend(body);
+        out
+    }
+
+    /// A fallback face is moved down by what lifts it off Inter's baseline: none for one of
+    /// Inter's line, a third of its size for one of Japanese's Yu Gothic's tall line (hhea 0.88,
+    /// -0.22, gap 0.5), its typographic metrics read where it says to use them; nothing for a file
+    /// that can't be read.
+    #[test]
+    fn a_fallback_face_sits_on_inter_s_baseline() {
+        use super::{INTER_FACES, line_metrics, on_inter_s_baseline};
+        let (ascent, height) = line_metrics(INTER_FACES[0].1, 0).unwrap();
+        println!("Inter: ascent {ascent:.4}, height {height:.4}");
+        assert!((ascent - 0.96875).abs() < 1e-4 && (height - 1.20996).abs() < 1e-4);
+        assert!(on_inter_s_baseline(INTER_FACES[0].1, 0).abs() < 1e-6);
+        let tall = face(2048, [1802, -455, 1024], [1802, -246, 1024], false);
+        let shift = on_inter_s_baseline(&tall, 0);
+        println!("a face of Yu Gothic's line goes down {shift:.4} of its size");
+        assert!((shift - 0.2852).abs() < 1e-3, "{shift}");
+        // its typographic metrics where it says so: Inter's own, nothing to move
+        let typo = face(2048, [3000, -1000, 500], [1984, -494, 0], true);
+        assert!(on_inter_s_baseline(&typo, 0).abs() < 1e-3);
+        // the second face of a collection
+        let mut ttc = b"ttcf".to_vec();
+        ttc.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 2]);
+        let first = 20;
+        let second = first + typo.len();
+        ttc.extend_from_slice(&(first as u32).to_be_bytes());
+        ttc.extend_from_slice(&(second as u32).to_be_bytes());
+        // (the tables' places are from the file's start)
+        let shifted = |f: &[u8], by: usize| {
+            let mut f = f.to_vec();
+            for i in 0..3 {
+                let at = 12 + 16 * i + 8;
+                let place = u32::from_be_bytes(f[at..at + 4].try_into().unwrap()) as usize + by;
+                f[at..at + 4].copy_from_slice(&(place as u32).to_be_bytes());
+            }
+            f
+        };
+        ttc.extend(shifted(&typo, first));
+        ttc.extend(shifted(&tall, second));
+        assert!(on_inter_s_baseline(&ttc, 0).abs() < 1e-3);
+        assert!((on_inter_s_baseline(&ttc, 1) - 0.2852).abs() < 1e-3);
+        // cut short or nothing at all: left where it is
+        assert_eq!(on_inter_s_baseline(&tall[..40], 0), 0.0);
+        assert_eq!(on_inter_s_baseline(&[], 0), 0.0);
+        assert_eq!(on_inter_s_baseline(&ttc, 7), 0.0);
+    }
+
+    /// The size text fits its room at is worked out once, not each frame: 60 frames of 20 labels
+    /// too wide, in Tamil (whose every size tried is a picture drawn), work out 20 sizes.
+    #[test]
+    fn the_size_text_fits_at_is_worked_out_once() {
+        use super::{FIT_TRIALS, Weight, text_in};
+        use egui::{Align2, Color32, pos2};
+        let ctx = egui::Context::default();
+        super::install_fonts_now(&ctx);
+        let words: Vec<String> = (0..20).map(|i| format!("தூரிகையின் மேற்பரப்பு அமைப்பு {i}")).collect();
+        FIT_TRIALS.with(|t| t.set(0));
+        let started = std::time::Instant::now();
+        for _ in 0..60 {
+            let mut output = ctx.clone().run_ui(egui::RawInput::default(), |ui| {
+                for (i, w) in words.iter().enumerate() {
+                    let at = pos2(10.0, 20.0 + 24.0 * i as f32);
+                    text_in(ui.painter(), at, Align2::LEFT_CENTER, w, 15.5, Weight::Regular, Color32::WHITE, 120.0);
+                }
+            });
+            output.textures_delta.clear();
+        }
+        let trials = FIT_TRIALS.with(std::cell::Cell::get);
+        println!("60 frames of 20 labels: {trials} sizes worked out in {:?}", started.elapsed());
+        assert_eq!(trials, 20);
+    }
+
+    /// Words cut short show whole in a tip while the pointer rests on them, and only then.
+    #[test]
+    fn words_cut_short_show_whole_in_a_tip_under_the_pointer() {
+        use super::{Weight, text_in};
+        use egui::{Align2, Color32, Event, RawInput, pos2};
+        let words = "Gaußscher Weichzeichner";
+        let whole_shown = |pointer: egui::Pos2| {
+            let ctx = egui::Context::default();
+            super::install_fonts_now(&ctx);
+            let mut shown = false;
+            for _ in 0..4 {
+                let raw = RawInput { events: vec![Event::PointerMoved(pointer)], ..RawInput::default() };
+                let mut output = ctx.clone().run_ui(raw, |ui| {
+                    let at = pos2(10.0, 50.0);
+                    text_in(ui.painter(), at, Align2::LEFT_CENTER, words, 17.0, Weight::Regular, Color32::WHITE, 60.0);
+                });
+                output.textures_delta.clear();
+                shown = output.shapes.iter().any(|s| match &s.shape {
+                    egui::Shape::Text(t) => t.galley.job.text == words && !t.galley.elided,
+                    _ => false,
+                });
+            }
+            shown
+        };
+        assert!(whole_shown(pos2(30.0, 50.0)), "the whole words in a tip");
+        assert!(!whole_shown(pos2(300.0, 300.0)), "no tip away from them");
+    }
+
     #[test]
     fn a_spring_starts_still_overshoots_and_settles() {
         assert!(spring(0.3, 0.75, 0.0, 0.0).abs() < 1e-3);
@@ -1063,5 +1730,39 @@ mod tests {
         assert!((0..100).any(|i| spring(0.3, 0.75, 0.0, i as f32 / 100.0) > 1.0));
         // damped enough, it doesn't
         assert!((0..100).all(|i| spring(0.3, 1.2, 0.0, i as f32 / 100.0) <= 1.0));
+    }
+
+    /// A press let go early is a tap; one kept down is held once, told while it is down, and no tap
+    /// as it lifts; the next press starts over.
+    #[test]
+    fn a_press_is_a_tap_or_a_hold() {
+        use crate::look::{Press, tap_or_hold};
+        use egui::{Event, PointerButton, RawInput, Rect, pos2, vec2};
+        let ctx = egui::Context::default();
+        let button = Rect::from_min_size(pos2(10.0, 10.0), vec2(40.0, 40.0));
+        let mut told = Vec::new();
+        for step in 0..160 {
+            let press = |pressed| Event::PointerButton {
+                pos: button.center(),
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let events = match step {
+                1 => vec![Event::PointerMoved(button.center())],
+                10 | 40 | 120 => vec![press(true)],
+                20 | 90 | 130 => vec![press(false)],
+                _ => Vec::new(),
+            };
+            let time = Some(f64::from(step) / 60.0);
+            let raw = RawInput { screen_rect: Some(Rect::EVERYTHING), time, events, ..RawInput::default() };
+            let mut output = ctx.run_ui(raw, |ui| {
+                if let Some(p) = tap_or_hold(ui, button, egui::Id::unique("button under test")) {
+                    told.push((step, p));
+                }
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(told, [(20, Press::Tap), (70, Press::Hold), (130, Press::Tap)]);
     }
 }

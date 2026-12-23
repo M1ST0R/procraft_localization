@@ -3,6 +3,9 @@
 
 // no console window behind the app on Windows (a debug build keeps it, for the log)
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// (whether the core's plugin store may go to a thread of its own is a deep question for the
+// compiler: the core's plugins reach the GPU's types, as in the core itself)
+#![recursion_limit = "256"]
 
 use procraft_core::tr;
 
@@ -31,6 +34,8 @@ mod files;
 mod filter_list;
 #[cfg(target_os = "macos")]
 mod finder;
+#[cfg(test)]
+mod fit_audit;
 mod floating_panels;
 mod frame_pace;
 mod frame_parts;
@@ -39,10 +44,12 @@ mod gesture_controls;
 mod gpus;
 mod gradient_map;
 mod guide_editor;
+mod held_artwork;
 mod held_layers;
 mod icons;
 mod input;
 mod interface_pass;
+mod last_save;
 mod layer_choice;
 mod layers;
 mod library;
@@ -58,6 +65,7 @@ mod overlays;
 mod panel;
 mod pdf;
 mod pen;
+mod plugin_files;
 mod plugin_platform;
 mod prefs;
 mod projection;
@@ -73,6 +81,7 @@ mod shortcuts;
 mod sound;
 mod source_editor;
 mod startup;
+mod store_net;
 mod stroke_sound;
 mod studio;
 mod system_clipboard;
@@ -363,7 +372,8 @@ fn getting_ready_note(ctx: &egui::Context) {
 }
 
 fn main() {
-    locale::configure();
+    // the language picked in Advanced settings, else the system's, before anything shows words
+    locale::configure(prefs::kept_language().as_deref());
     // the log, to the app folder's file too, and a crash's message into it
     startup::init();
     // artworks being opened, noted until they show: one the app ended while opening is asked about
@@ -415,6 +425,7 @@ fn main() {
         screen: None,
         session: None,
         artwork: None,
+        held: held_artwork::Held::default(),
         gallery: gallery::Gallery::new(),
         ui: Interface::default(),
         input: input::Input::default(),
@@ -448,6 +459,8 @@ fn main() {
             if let Some(screen) = &app.screen {
                 screen.window.set_visible(false);
             }
+            // what was painted since the last autosave, or in a tool still open, kept
+            last_save::save(last_save::AFTER_PANIC);
             startup::stopped(procraft_gpu::panic_message(panic.as_ref()));
             // what the app held is let go by the system: a driver that panicked may not take it back
             std::process::exit(101);
@@ -496,6 +509,8 @@ struct App {
     /// The artwork open and its folder in the gallery; none while the gallery shows.
     session: Option<Arc<CanvasSession>>,
     artwork: Option<String>,
+    /// The artworks open here (or being read), held so that no other run of the app opens them.
+    held: held_artwork::Held,
     gallery: gallery::Gallery,
     ui: Interface,
     input: input::Input,
@@ -902,6 +917,12 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // the artwork open, for a last save should the app end; and the only ones held from another run
+        let open = self.session.as_ref().zip(self.artwork.as_deref());
+        last_save::follow(open.filter(|_| self.opening.is_none()));
+        let reading = self.reading_artwork.as_ref().map(|(_, dir, ..)| dir.as_str());
+        let held: Vec<&str> = self.artwork.as_deref().into_iter().chain(reading).collect();
+        self.held.keep_only(&held);
         // files opened from the Finder meanwhile come in as files dropped on the window do
         #[cfg(target_os = "macos")]
         {
@@ -946,6 +967,8 @@ impl ApplicationHandler for App {
                     "the interface's frames couldn't go up to the GPU {} times in a row",
                     interface_pass::MISSES_MOST
                 );
+                // (the device may be fine: the artwork is saved while it can be)
+                last_save::save(last_save::AFTER_PANIC);
                 self.gpu_lost(event_loop);
                 return;
             }
@@ -1572,6 +1595,8 @@ impl App {
         files::keep_new_artwork(&session, &dir);
         // kept saved as it changes, as the tablet's
         Arc::clone(&session).start_autosave(dir.clone());
+        // (one just made is no other run's; one read is held already)
+        self.held.take(&dir, &held_artwork::locks());
         self.artwork = Some(dir);
         self.ui.path = None;
         self.ui.saved_edits = session.edits();
@@ -1687,6 +1712,14 @@ impl App {
     /// Starts reading the artwork in gallery folder `dir` as [`Self::read_artwork`] does, however
     /// its opening went last time.
     fn read_artwork_anyway(&mut self, dir: String, shared_as: Option<animated_export::Animated>) {
+        // open in another ProCraft: the two would save over each other
+        if !self.held.take(&dir, &held_artwork::locks()) {
+            files::tell(
+                tr("Can't open the artwork"),
+                tr("It is open in another ProCraft window. Close it there first."),
+            );
+            return;
+        }
         let folder = dir.clone();
         let reading = std::thread::spawn(move || CanvasSession::open(folder).map_err(|e| e.to_string()));
         self.reading_artwork = Some((Instant::now(), dir, shared_as, reading));

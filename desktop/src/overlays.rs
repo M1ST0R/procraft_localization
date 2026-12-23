@@ -7,7 +7,9 @@ use procraft_core::tr;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, pos2, vec2};
-use procraft_core::{CanvasSession, LOUPE_LIFT, Pick, QuickShapeAnchor, QuickShapeInfo, QuickShapeKind};
+use procraft_core::{
+    CanvasSession, GesturePurpose, LOUPE_LIFT, Pick, QuickShapeAnchor, QuickShapeInfo, QuickShapeKind,
+};
 
 use crate::icons;
 use crate::look::{Look, Themed, Weight, argb, modes_ink, pc, text};
@@ -15,9 +17,15 @@ use crate::prefs::CursorStyle;
 
 const NOTICE_FILL: u32 = 0xC2424242;
 const NOTICE_INK: u32 = 0xFFD7D7D7;
+/// The eyedropper's band's height.
+const PICKING_BAR: f32 = 24.0;
 const NOTICE_IN: f32 = 0.3;
 const NOTICE_SHOWN: Duration = Duration::from_millis(750);
 const NOTICE_WARNING_SHOWN: Duration = Duration::from_millis(1500);
+/// One with a way to a page of Gesture controls: long enough to read it and go there.
+const NOTICE_PAGE_SHOWN: Duration = Duration::from_millis(5000);
+/// Between what it says and the page's name.
+const NOTICE_PAGE_GAP: f32 = 14.0;
 const MESSAGE_BAR: Themed = Themed(0xFF606060, 0xFFD0D0D0);
 const MESSAGE_TEXT: Themed = Themed(0xFFB5B5B5, 0xFF3B3B3B);
 const LOUPE_OUTER: f32 = 69.0;
@@ -30,11 +38,13 @@ const CURSOR_FILL_FAINTEST: u8 = 8;
 /// A hover fill drawn at least this strong (the brush's opacity) shows by itself.
 const CURSOR_FILL_SEEN: f32 = 0.1;
 
-/// A passing message under the top bar; a warning stays longer.
+/// A passing message under the top bar; a warning stays longer, and one with a way to a page of
+/// Gesture controls (its name beside it, to click) longer still.
 struct Notice {
     text: String,
     since: Instant,
     warning: bool,
+    page: Option<GesturePurpose>,
 }
 
 /// The eyedropper: where it is (window pixels), what it shows there, and the colour under it.
@@ -44,12 +54,18 @@ pub struct Picking {
     pub rgb: Option<u32>,
     /// On the reference window's picture, not the canvas.
     from_reference: bool,
+    /// Reading the current layer alone, not the canvas as shown (a second finger's tap).
+    pub from_layer: bool,
+    /// When that was last switched while it is open, if it was: the loupe swells and settles back.
+    switched: Option<Instant>,
     /// How far above `at` the loupe is centred (points): none on a pen's tip.
     lift: f32,
 }
 
 pub struct Overlays {
     notice: Option<Notice>,
+    /// The page of Gesture controls a notice's way there was clicked to.
+    pub page_wanted: Option<GesturePurpose>,
     /// Whether the notices of something done go by unseen, as the plugins said at their generation
     /// (asked again when it changes).
     hide_done: bool,
@@ -97,6 +113,7 @@ impl Default for Overlays {
     fn default() -> Overlays {
         Overlays {
             notice: None,
+            page_wanted: None,
             hide_done: false,
             notices_for: None,
             frost: None,
@@ -123,7 +140,12 @@ impl Overlays {
     /// Shows `text` in the band under the top bar, in place of any message there: a notice of
     /// something gone wrong, which always shows.
     pub fn notice(&mut self, text: impl Into<String>, warning: bool) {
-        self.notice = Some(Notice { text: text.into(), since: Instant::now(), warning });
+        self.notice = Some(Notice { text: text.into(), since: Instant::now(), warning, page: None });
+    }
+
+    /// Shows `text` there with a way to `page` of Gesture controls beside it.
+    pub fn notice_to_page(&mut self, text: impl Into<String>, page: GesturePurpose) {
+        self.notice = Some(Notice { text: text.into(), since: Instant::now(), warning: true, page: Some(page) });
     }
 
     /// Shows `text`, the notice of something done (copied, cleared, applied, switched on), unless
@@ -257,6 +279,11 @@ impl Overlays {
             Some(p) => Some(loupe_texture(ctx, kept.as_ref(), p.side as usize, &p.pixels)),
             None => kept.as_ref().and_then(|k| k.image.clone()),
         };
+        let from_layer = seen.as_ref().map_or_else(|| kept.as_ref().is_some_and(|k| k.from_layer), |p| p.from_layer);
+        let switched = match &kept {
+            Some(k) if k.image.is_some() && k.from_layer != from_layer => Some(Instant::now()),
+            _ => kept.as_ref().and_then(|k| k.switched),
+        };
         let rgb = seen.and_then(|p| p.rgb);
         let ppp = ctx.pixels_per_point();
         // on a pen's tip, or clear above a mouse, as the touches say it was opened
@@ -266,6 +293,8 @@ impl Overlays {
             image,
             rgb: rgb.or_else(|| kept.and_then(|k| k.rgb)),
             from_reference: false,
+            from_layer,
+            switched,
             lift,
         });
     }
@@ -274,7 +303,15 @@ impl Overlays {
     /// `rgb`, the `side` x `side` pixels (RGBA) around it shown.
     pub fn pick_reference(&mut self, ctx: &egui::Context, at: Pos2, side: usize, rgba: &[u8], rgb: u32) {
         let image = Some(loupe_texture(ctx, self.picking.as_ref(), side, rgba));
-        self.picking = Some(Picking { at, image, rgb: Some(rgb), from_reference: true, lift: LOUPE_LIFT });
+        self.picking = Some(Picking {
+            at,
+            image,
+            rgb: Some(rgb),
+            from_reference: true,
+            from_layer: false,
+            switched: None,
+            lift: LOUPE_LIFT,
+        });
     }
 
     /// Draws them; `bar_shown` when the interface shows (the bands hang under the top bar).
@@ -284,6 +321,7 @@ impl Overlays {
         let window = ctx.content_rect();
         let under_bar = window.top() + if bar_shown { crate::panel::bar_shown(&ctx) } else { 0.0 };
         let mut chosen = None;
+        let mut way = None;
         self.spent = None;
         self.frost = None;
         // the brush's outline (and its fill) on the canvas, under the bars and panels over it, as
@@ -307,7 +345,8 @@ impl Overlays {
                 if let Some(p) = &self.picking {
                     loupe(ui, p, current);
                     if bar_shown {
-                        let band = Rect::from_min_size(pos2(window.left(), under_bar), vec2(window.width(), 24.0));
+                        let band =
+                            Rect::from_min_size(pos2(window.left(), under_bar), vec2(window.width(), PICKING_BAR));
                         ui.painter().rect_filled(band, 0, argb(MESSAGE_BAR));
                         let ink = argb(MESSAGE_TEXT);
                         text(
@@ -316,6 +355,8 @@ impl Overlays {
                             Align2::CENTER_CENTER,
                             if p.from_reference {
                                 tr("Picking color from reference")
+                            } else if p.from_layer {
+                                tr("Picking color from active layer")
                             } else {
                                 tr("Picking color from canvas")
                             },
@@ -325,7 +366,9 @@ impl Overlays {
                         );
                     }
                 }
-                self.notice_band(ui, under_bar, window);
+                // (under the eyedropper's own band while that shows)
+                let picking_bar = if bar_shown && self.picking.is_some() { PICKING_BAR } else { 0.0 };
+                way = self.notice_band(ui, under_bar + picking_bar, window);
                 if self.shape_editing
                     && let Some(info) = &self.shape
                 {
@@ -336,6 +379,18 @@ impl Overlays {
                     shape_handles(ui, &points, info);
                 }
             });
+        // the way to a page: an area of its own, no bigger than its name, so that the canvas takes
+        // every press beside it
+        if let Some((at, page)) = way {
+            // i18n: literal
+            strip_area("notice way", at, &ctx, |ui| {
+                let pressed = ui.allocate_rect(at, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if pressed.clicked() {
+                    self.notice = None;
+                    self.page_wanted = Some(page);
+                }
+            });
+        }
         if let (Some(info), true, true) = (self.shape.clone(), bar_shown, self.picking.is_none()) {
             chosen = self.shape_bar(&ctx, look, info, under_bar, window);
         }
@@ -392,30 +447,15 @@ impl Overlays {
         if let Some((at, r, outline)) = self.outline() {
             // it stands in for the system's pointer (none drawn over it)
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-            // the light edge just outside the line, so the two read as one line on any colour
-            let (under, over) = crate::brush_pointer::strokes(outline, current);
-            let out = (over.width + under.width) / 2.0;
-            let edges = procraft_core::outline_edges(self.cursor_shape.clone());
-            for (stroke, by) in [(under, out), (over, 0.0)] {
-                if self.cursor_shape.is_empty() {
-                    ui.painter().circle_stroke(at, r + by, stroke);
-                }
-                // the brush's own shape, across its diameter, turned as the stamps are
-                let (sin, cos) = self.cursor_turn.sin_cos();
-                for (ring, edge) in self.cursor_shape.iter().zip(&edges) {
-                    let points: Vec<Pos2> = ring
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .zip(edge.as_chunks::<2>().0)
-                        .map(|(&[x, y], &[ex, ey])| {
-                            let (x, y) = (x * 2.0 * r + ex * by, y * 2.0 * r + ey * by);
-                            at + egui::vec2(x * cos - y * sin, x * sin + y * cos)
-                        })
-                        .collect();
-                    ui.painter().add(egui::Shape::closed_line(points, stroke));
-                }
+            if self.cursor_shape.is_empty() {
+                // the light edge just outside the line, so the two read as one line on any colour
+                let (under, over) = crate::brush_pointer::strokes(outline, current);
+                ui.painter().circle_stroke(at, r + (over.width + under.width) / 2.0, under);
+                ui.painter().circle_stroke(at, r, over);
             }
+            // the brush's own shape, across its diameter, turned as the stamps are
+            let shape = &self.cursor_shape;
+            ui.painter().extend(crate::brush_pointer::frame_lines(shape, at, r, self.cursor_turn, outline, current));
         }
     }
 
@@ -479,11 +519,17 @@ impl Overlays {
         shown
     }
 
-    /// The notice band: it slides down from under the bar, stays a moment, and slides back.
-    fn notice_band(&mut self, ui: &Ui, top: f32, window: Rect) {
-        let Some(n) = &self.notice else { return };
+    /// The notice band: it slides down from under the bar, stays a moment, and slides back. Where the
+    /// way to its page is, and the page, if it has one.
+    fn notice_band(&mut self, ui: &Ui, top: f32, window: Rect) -> Option<(Rect, GesturePurpose)> {
+        let n = self.notice.as_ref()?;
         let t = n.since.elapsed().as_secs_f32();
-        let stay = if n.warning { NOTICE_WARNING_SHOWN } else { NOTICE_SHOWN }.as_secs_f32();
+        let stay = match n.page {
+            Some(_) => NOTICE_PAGE_SHOWN,
+            None if n.warning => NOTICE_WARNING_SHOWN,
+            None => NOTICE_SHOWN,
+        }
+        .as_secs_f32();
         let shown = if t < NOTICE_IN {
             ease(t / NOTICE_IN)
         } else if t < NOTICE_IN + stay {
@@ -493,14 +539,30 @@ impl Overlays {
         };
         if t > 2.0 * NOTICE_IN + stay {
             self.notice = None;
-            return;
+            return None;
         }
         let band = Rect::from_min_size(pos2(window.left(), top - (1.0 - shown) * 24.0), vec2(window.width(), 24.0));
         let below = Rect::from_min_max(pos2(window.left(), top), window.max);
         self.frost = Some(band.intersect(below)).filter(|r| r.height() > 0.0);
         let painter = ui.painter().with_clip_rect(below);
         painter.rect_filled(band, 0, argb(NOTICE_FILL));
-        text(&painter, band.center(), Align2::CENTER_CENTER, &n.text, 13.0, Weight::Regular, argb(NOTICE_INK));
+        let (ink, size) = (argb(NOTICE_INK), 13.0);
+        let Some(page) = n.page else {
+            text(&painter, band.center(), Align2::CENTER_CENTER, &n.text, size, Weight::Regular, ink);
+            return None;
+        };
+        // what it says and the page's way, in the middle together
+        let wide = |s: &str, w: Weight| crate::look::layout_no_wrap(&painter, s.into(), w.font(size), ink).size().x;
+        let name = tr("Gesture controls");
+        let whole = wide(&n.text, Weight::Regular) + NOTICE_PAGE_GAP + wide(name, Weight::Medium);
+        let at = pos2(band.center().x - whole / 2.0, band.center().y);
+        let said = text(&painter, at, Align2::LEFT_CENTER, &n.text, size, Weight::Regular, ink);
+        let at = pos2(said.right() + NOTICE_PAGE_GAP, at.y);
+        // (white and underlined: the accent is lost on the band over a white canvas)
+        let way = text(&painter, at, Align2::LEFT_CENTER, name, size, Weight::Medium, Color32::WHITE);
+        painter.hline(way.x_range(), way.bottom() - 1.0, egui::Stroke::new(1.0, Color32::WHITE));
+        let reach = Rect::from_x_y_ranges(way.x_range().expand(NOTICE_PAGE_GAP / 2.0), band.y_range());
+        Some((reach, page))
     }
 
     /// The bar a snapped stroke shows: the shape's name (and, while its handles show, "Editing"
@@ -628,15 +690,17 @@ fn loupe_texture(ctx: &egui::Context, before: Option<&Picking>, side: usize, rgb
 /// what is shown there at twice the size.
 fn loupe(ui: &Ui, p: &Picking, current: Color32) {
     let c = p.at - vec2(0.0, p.lift);
+    let swell = p.switched.map_or(1.0, |since| loupe_swell(since.elapsed().as_secs_f32()));
+    let (outer, inner) = (LOUPE_OUTER * swell, LOUPE_INNER * swell);
     let painter = ui.painter();
     let shadow = egui::epaint::Shadow { offset: [0, 2], blur: 6, spread: 0, color: Color32::from_black_alpha(0x40) };
-    painter.add(shadow.as_shape(Rect::from_center_size(c, vec2(LOUPE_OUTER * 2.0, LOUPE_OUTER * 2.0)), LOUPE_OUTER));
+    painter.add(shadow.as_shape(Rect::from_center_size(c, vec2(outer * 2.0, outer * 2.0)), outer));
     let picked = p.rgb.map_or(current, |v| {
         let [_, r, g, b] = v.to_be_bytes();
         Color32::from_rgb(r, g, b)
     });
-    let mid = (LOUPE_OUTER + LOUPE_INNER) / 2.0;
-    let width = LOUPE_OUTER - LOUPE_INNER;
+    let mid = (outer + inner) / 2.0;
+    let width = outer - inner;
     half_ring(ui, c, mid, width, picked, true);
     half_ring(ui, c, mid, width, current, false);
     if let Some(t) = &p.image {
@@ -647,7 +711,7 @@ fn loupe(ui: &Ui, p: &Picking, current: Color32) {
         for k in 0..=steps {
             let a = k as f32 / steps as f32 * std::f32::consts::TAU;
             let (s, co) = a.sin_cos();
-            let at = c + vec2(co, s) * LOUPE_INNER;
+            let at = c + vec2(co, s) * inner;
             mesh.vertices.push(egui::epaint::Vertex {
                 pos: at,
                 uv: pos2(0.5 + co * 0.5, 0.5 + s * 0.5),
@@ -660,14 +724,20 @@ fn loupe(ui: &Ui, p: &Picking, current: Color32) {
         painter.add(egui::Shape::mesh(mesh));
     }
     let edge = egui::Stroke::new(0.5, argb(LOUPE_EDGE));
-    painter.circle_stroke(c, LOUPE_OUTER, edge);
-    painter.circle_stroke(c, LOUPE_INNER, edge);
+    painter.circle_stroke(c, outer, edge);
+    painter.circle_stroke(c, inner, edge);
     // the crosshair
     for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
         let (w, h) = if dx != 0.0 { (2.0, 1.0) } else { (1.0, 2.0) };
         let at = c + vec2(dx * (1.75 + 1.0), dy * (1.75 + 1.0));
         painter.rect_filled(Rect::from_center_size(at, vec2(w, h)), 0, Color32::WHITE);
     }
+}
+
+/// How big the loupe is `t` seconds after what it reads was switched, as filmed: it swells by a sixth
+/// in 80 ms and is itself again 120 ms on.
+fn loupe_swell(t: f32) -> f32 {
+    1.0 + 0.17 * if t < 0.08 { ease(t / 0.08) } else { 1.0 - ease((t - 0.08) / 0.12) }
 }
 
 /// Half a ring round `c`: the top half, or the bottom.
@@ -787,6 +857,15 @@ mod tests {
     use egui::{Event, Modifiers, PointerButton, RawInput};
 
     use super::*;
+
+    /// Switched to the current layer alone, the loupe swells and is itself again.
+    #[test]
+    fn the_loupe_swells_as_what_it_reads_is_switched() {
+        assert_eq!(loupe_swell(0.0), 1.0);
+        assert!((loupe_swell(0.08) - 1.17).abs() < 1e-5);
+        assert!(loupe_swell(0.15) < 1.17 && loupe_swell(0.15) > 1.0);
+        assert_eq!((loupe_swell(0.2), loupe_swell(60.0)), (1.0, 1.0));
+    }
 
     /// The overlays over a window with a snapped shape, its bar shown.
     struct Shown {

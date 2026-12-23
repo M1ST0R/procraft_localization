@@ -122,6 +122,34 @@ private val DragEdge = 56.dp
 private val DragScroll = 480.dp
 /** A dragged row this far out past the panel's side is lifted out of it, to drop elsewhere. */
 private val LiftReach = 24.dp
+/** A row picked up lifts over a shadow this deep at its full lift, as the row held out of the panel does. */
+private val HeldRowShadow = 12.dp
+
+/** How far a row picked up has lifted, 0 (in its place) to 1 (fully lifted), by its [scale]. */
+internal fun rowLifted(scale: Float): Float = ((scale - 1f) / (Motion.ARTWORK_LIFTED - 1f)).coerceIn(0f, 1f)
+
+/**
+ * A layer's row's scale as it is picked up ([held]) and let go: picked up (held long enough to drag),
+ * it lifts under the finger before it moves, as a held artwork does in the gallery, to
+ * [Motion.ARTWORK_LIFTED] over [Motion.artworkLift]; let go, it settles back over
+ * [Motion.artworkDrop]. (Discord: held, nothing showed it was until the pen moved.)
+ */
+@Composable
+internal fun rememberRowLift(held: Boolean): androidx.compose.runtime.State<Float> =
+    androidx.compose.animation.core.animateFloatAsState(
+        if (held) Motion.ARTWORK_LIFTED else 1f,
+        if (held) Motion.artworkLift() else Motion.artworkDrop(),
+    )
+
+/** A row drawn [lift] times its size (see [rememberRowLift]), over a shadow of its [shape] as deep as it has lifted. */
+internal fun Modifier.liftedRow(lift: () -> Float, shape: Shape): Modifier = graphicsLayer {
+    val scale = lift()
+    scaleX = scale
+    scaleY = scale
+    this.shape = shape
+    shadowElevation = rowLifted(scale) * HeldRowShadow.toPx()
+}
+
 private val ListCorner = 8.dp
 /** A group's row height, and how far in each level of group sits. */
 private val GroupHeight = 44.dp
@@ -345,6 +373,7 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                     if (dragId == null || dragging) 0f else asides[l.id] ?: 0f,
                     Motion.rowFade(),
                 )
+                val lift = rememberRowLift(dragging)
                 Column(
                     Modifier.animateItem(Motion.rowFade(), if (dragging || blendAt >= 0) null else Motion.rowMove(), Motion.rowFade())
                         .onGloballyPositioned { rows[l.id] = it.boundsInWindow() }
@@ -368,6 +397,7 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                             translationY = if (dragging) 0f else (squeeze?.offset(l.id) ?: 0f) + aside
                             alpha = if (blendAt in 0 until index) belowShown else 1f
                         }
+                        .liftedRow({ lift.value }, shape)
                         .twoFingers(
                             l.kind == LayerType.PAINT,
                             onTap = {
@@ -1381,62 +1411,86 @@ private fun LayerOptions(open: Boolean, vm: CanvasViewModel, l: LayerInfo, rowY:
     val place = remember(rowY, density) {
         with(density) { OptionsPlace((-183).dp.roundToPx(), rowY, OptionsTop.roundToPx(), OptionsShadowRoom.roundToPx()) }
     }
+    val top = with(density) { OptionsTop.roundToPx() }
     MenuPresence(open, androidx.compose.ui.graphics.TransformOrigin(1f, 0.5f)) { look ->
         PcPopup(textScale = MATCHED_POPUP_TEXT, popupPositionProvider = place, onDismissRequest = onDone, properties = PopupProperties(focusable = true)) {
-            // frosted over the canvas, as the library's menus are; empty (a locked group's or
-            // mask's), as measured, a pill 64 tall with the frost alone, untinted
             val rows = vm.layerOptions(l)
             // a plugin's actions for the layer, after the app's own
             val actions = remember { vm.plugins.actionsIn(io.github.artcraftandroid.procraft.core.PluginPlace.LAYER) }
-            val tint = if (rows.isEmpty() && actions.isEmpty()) Color.Transparent else Pc.GlassMenu
-            val room = with(density) { OptionsShadowRoom.toPx() }
-            // the room round it for its shadow: a tap there closes it, as one further out does
-            Box(
-                look.pointerInput(Unit) {
-                    detectTapGestures { p ->
-                        if (p.x < room || p.y < room || p.x > size.width - room || p.y > size.height - room) onDone()
-                    }
-                }.padding(OptionsShadowRoom).drawBehind { optionsShadow() },
-            ) {
-            Column(Modifier.width(194.dp).heightIn(min = 64.dp).clip(RoundedCornerShape(24.dp)).then(rememberFrost(24.dp)).background(tint).padding(vertical = 7.dp)) {
-                // the core's rows: each closes the menu, a switch's too (it shows ticked next time)
-                for (r in rows) {
-                    val act: () -> Unit = when (r.option) {
-                        LayerOption.RENAME -> onRename
-                        LayerOption.UNGROUP -> { { vm.ungroup(l) } }
-                        LayerOption.FLATTEN -> { { vm.flattenGroup(l) } }
-                        LayerOption.SELECT -> { { vm.selectLayerContents(l) } }
-                        LayerOption.COPY -> { { vm.copyLayerContents(l) } }
-                        LayerOption.FILL -> { { vm.fillLayer(l) } }
-                        LayerOption.CLEAR -> { { vm.clear(l) } }
-                        LayerOption.ALPHA_LOCK -> { { vm.toggleAlphaLock(l) } }
-                        LayerOption.MASK -> { { vm.addMask(l) } }
-                        LayerOption.CLIPPING_MASK -> { { vm.toggleClipped(l) } }
-                        LayerOption.DRAWING_ASSIST -> { { vm.setGuideAssisted(!l.assisted) } }
-                        LayerOption.INVERT -> { { vm.invertLayer(l) } }
-                        LayerOption.REFERENCE -> { { vm.toggleReference(l) } }
-                        LayerOption.EDIT_TEXT -> { { vm.editText(l) } }
-                        LayerOption.FILTER_SETTINGS -> { { vm.startFilterLayerSettings(l) } }
-                        LayerOption.RASTERIZE -> { { vm.rasterize(l) } }
-                        LayerOption.RECOLOUR -> { { vm.restyleStrokes(l, colour = true) } }
-                        LayerOption.APPLY_BRUSH -> { { vm.restyleStrokes(l, colour = false) } }
-                        LayerOption.MERGE_DOWN -> { { vm.mergeDown(l) } }
-                        LayerOption.COMBINE_DOWN -> { { vm.combineDown(l) } }
-                        LayerOption.MERGE_MASK -> { { vm.mergeMask(l) } }
-                    }
-                    Option(r.label, checked = r.switchOn, enabled = r.enabled, onClick = { act(); onDone() })
+            // the core's rows: each closes the menu, a switch's too (it shows ticked next time)
+            val lines = rows.map { r ->
+                val act: () -> Unit = when (r.option) {
+                    LayerOption.RENAME -> onRename
+                    LayerOption.UNGROUP -> { { vm.ungroup(l) } }
+                    LayerOption.FLATTEN -> { { vm.flattenGroup(l) } }
+                    LayerOption.SELECT -> { { vm.selectLayerContents(l) } }
+                    LayerOption.COPY -> { { vm.copyLayerContents(l) } }
+                    LayerOption.FILL -> { { vm.fillLayer(l) } }
+                    LayerOption.CLEAR -> { { vm.clear(l) } }
+                    LayerOption.ALPHA_LOCK -> { { vm.toggleAlphaLock(l) } }
+                    LayerOption.MASK -> { { vm.addMask(l) } }
+                    LayerOption.CLIPPING_MASK -> { { vm.toggleClipped(l) } }
+                    LayerOption.DRAWING_ASSIST -> { { vm.setGuideAssisted(!l.assisted) } }
+                    LayerOption.INVERT -> { { vm.invertLayer(l) } }
+                    LayerOption.REFERENCE -> { { vm.toggleReference(l) } }
+                    LayerOption.EDIT_TEXT -> { { vm.editText(l) } }
+                    LayerOption.FILTER_SETTINGS -> { { vm.startFilterLayerSettings(l) } }
+                    LayerOption.RASTERIZE -> { { vm.rasterize(l) } }
+                    LayerOption.RECOLOUR -> { { vm.restyleStrokes(l, colour = true) } }
+                    LayerOption.APPLY_BRUSH -> { { vm.restyleStrokes(l, colour = false) } }
+                    LayerOption.MERGE_DOWN -> { { vm.mergeDown(l) } }
+                    LayerOption.COMBINE_DOWN -> { { vm.combineDown(l) } }
+                    LayerOption.MERGE_MASK -> { { vm.mergeMask(l) } }
                 }
-                for (action in actions) {
-                    Option(action.label, onClick = { onDone(); vm.runPluginAction(action.key) })
-                }
+                OptionLine(r.label, checked = r.switchOn, enabled = r.enabled) { act(); onDone() }
+            } + actions.map { action -> OptionLine(action.label) { onDone(); vm.runPluginAction(action.key) } }
+            LayerOptionsCard(look, lines, top, onDone)
+        }
+    }
+}
+
+/** A row of the options as shown: its words, a tick when it is on ([checked]), whether it may be chosen, what it does. */
+internal class OptionLine(val label: String, val checked: Boolean? = null, val enabled: Boolean = true, val act: () -> Unit)
+
+/**
+ * The options' card as their popup holds it ([look]: its growing in): [lines] in a frosted column, frosted over the
+ * canvas as the library's menus are; empty (a locked group's or mask's), as measured, a pill 64 tall with the frost
+ * alone, untinted. The room round it is for its shadow: a tap there closes it ([onDone]), as one further out does.
+ * Laid out in a window with less room than they need (a phone on its side: a plain layer's thirteen ran past its
+ * foot, all after Mask out of reach), the card stands from their highest place ([top], the window's pixels) down to
+ * its shadow's room above the foot ([optionsMost]) and the rows scroll in it ([scroll]).
+ */
+@Composable
+internal fun LayerOptionsCard(look: Modifier, lines: List<OptionLine>, top: Int, onDone: () -> Unit, scroll: Modifier = Modifier.kineticVerticalScroll(androidx.compose.foundation.rememberScrollState())) {
+    val density = LocalDensity.current
+    val tint = if (lines.isEmpty()) Color.Transparent else Pc.GlassMenu
+    val room = with(density) { OptionsShadowRoom.roundToPx() }
+    // (as tall as the window at most, as a popup is laid out)
+    androidx.compose.foundation.layout.BoxWithConstraints(
+        look.pointerInput(Unit) {
+            detectTapGestures { p ->
+                if (p.x < room || p.y < room || p.x > size.width - room || p.y > size.height - room) onDone()
             }
+        },
+    ) {
+        val most = if (constraints.hasBoundedHeight) with(density) { optionsMost(constraints.maxHeight, top, room, 64.dp.roundToPx()).toDp() } else Dp.Unspecified
+        Box(Modifier.padding(OptionsShadowRoom).drawBehind { optionsShadow() }) {
+            Column(Modifier.width(194.dp).heightIn(min = 64.dp, max = most).clip(RoundedCornerShape(24.dp)).then(rememberFrost(24.dp)).background(tint).then(scroll).padding(vertical = 7.dp)) {
+                for (line in lines) Option(line.label, checked = line.checked, enabled = line.enabled, onClick = line.act)
             }
         }
     }
 }
 
+/**
+ * The most the options' card may stand in a window [window] pixels tall: from their highest place ([top]) down to its
+ * shadow's [room] above the foot, so that placed as high as they go ([OptionsPlace]) the card and its shadow are in
+ * the window; never less than [least] (an empty card's pill).
+ */
+internal fun optionsMost(window: Int, top: Int, room: Int, least: Int): Int = maxOf(window - top - room, least)
+
 /** Room round the options for their shadow, which has faded out by then. */
-private val OptionsShadowRoom = 52.dp
+internal val OptionsShadowRoom = 52.dp
 
 /**
  * The options' shadow round this (their size), as measured: black at 14%, blurred by 15 (its
@@ -1694,7 +1748,7 @@ private const val TWO_FINGER_HOLD_MS = 500L
 private val TWO_FINGER_SWIPE = 40.dp
 
 /** Two rows being pinched: each moved a share of its finger's way ([SQUEEZE_FOLLOW]), the upper on top. */
-private class Squeeze(val upper: ULong, val lower: ULong, val upperBy: Float, val lowerBy: Float) {
+internal class Squeeze(val upper: ULong, val lower: ULong, val upperBy: Float, val lowerBy: Float) {
     fun offset(id: ULong): Float? = when (id) {
         upper -> upperBy * SQUEEZE_FOLLOW
         lower -> lowerBy * SQUEEZE_FOLLOW
@@ -1710,7 +1764,7 @@ private class Squeeze(val upper: ULong, val lower: ULong, val upperBy: Float, va
  * the list stays put from then, and as a finger lets go [onPinched] gets the two layers. Meanwhile
  * [onSqueeze] follows the two rows' fingers (none once they let go).
  */
-private fun Modifier.pinchRows(
+internal fun Modifier.pinchRows(
     origin: () -> Offset,
     rowAt: (Float) -> ULong?,
     onSqueeze: (Squeeze?) -> Unit,
@@ -1723,7 +1777,6 @@ private fun Modifier.pinchRows(
         // the fingers on the upper and lower rows, and where they went down
         var fingers: Pair<androidx.compose.ui.input.pointer.PointerId, androidx.compose.ui.input.pointer.PointerId>? = null
         var starts = 0f to 0f
-        var apart = 0f
         var pinched = false
         while (true) {
             val e = awaitPointerEvent(initial)
@@ -1732,25 +1785,31 @@ private fun Modifier.pinchRows(
                 val (a, b) = down.sortedBy { it.position.y }
                 val ra = rowAt(origin().y + a.position.y)
                 val rb = rowAt(origin().y + b.position.y)
-                if (ra != null && rb != null && ra != rb) {
+                if (ra != null && rb != null && ra != rb && PinchRule.mayStart(a.position.y, b.position.y, density)) {
                     ends = ra to rb
                     fingers = a.id to b.id
                     starts = a.position.y to b.position.y
-                    apart = b.position.y - a.position.y
                 }
+            }
+            // something above took the touch before a pinch counted: it is not ours
+            if (!pinched && e.changes.any { it.isConsumed }) {
+                onSqueeze(null)
+                break
             }
             val pair = ends
             val ids = fingers
             if (pair != null && ids != null && down.size >= 2) {
                 val upper = down.firstOrNull { it.id == ids.first }?.position?.y ?: starts.first
                 val lower = down.firstOrNull { it.id == ids.second }?.position?.y ?: starts.second
-                if (kotlin.math.abs(lower - upper) <= apart * PINCH_MERGE) pinched = true
+                if (PinchRule.counts(starts.first, starts.second, upper, lower, density)) pinched = true
                 if (pinched) e.changes.forEach { it.consume() }
                 onSqueeze(Squeeze(pair.first, pair.second, upper - starts.first, lower - starts.second))
             }
             if (pair != null && down.size < 2) {
                 onSqueeze(null)
-                if (pinched) onPinched(pair.first, pair.second)
+                // a touch the system cancels (a palm it rejects, the pen taking the screen) comes
+                // as a lift already consumed, as a real lift doesn't: it merges nothing
+                if (pinched && e.changes.none { !it.pressed && it.isConsumed }) onPinched(pair.first, pair.second)
                 break
             }
             if (down.isEmpty()) {
@@ -1764,5 +1823,35 @@ private fun Modifier.pinchRows(
 /** How much of its finger's way a pinched row moves (as measured, about a quarter to a third). */
 private const val SQUEEZE_FOLLOW = 0.3f
 
-/** Two rows pinched to this share of how far apart they were merge (as measured: a pinch a third closed merges, opened again or not). */
-private const val PINCH_MERGE = 0.65f
+/**
+ * Whether two fingers on two rows pinched them together. A pinch merges two layers for good, so a
+ * palm or a sleeve touching the list with two contacts a few pixels apart, or a finger's pixel
+ * jitter, must never count as one.
+ */
+internal object PinchRule {
+    /** Two rows pinched to this share of how far apart they were merge (as measured: a pinch a third closed merges, opened again or not). */
+    const val MERGE = 0.65f
+
+    /**
+     * The fingers must start at least this far apart: half a row (34.5 dp, about 5.5 mm). Two
+     * fingertips pinching two rows are a good deal further apart than that; two contacts nearer,
+     * on the two sides of a row's edge, are a palm's or a sleeve's, or one finger read twice.
+     */
+    val MIN_APART = RowHeight / 2
+
+    /** And close by at least this much: twice the platform's touch slop (8 dp), so jitter, a finger rolling, never merges. At [MIN_APART] the [MERGE] share asks only 12.1 dp, so this binds for starts up to 46 dp apart; a pinch from a row's middle to the next row's asks 24.2. */
+    val MIN_CLOSE = 16.dp
+
+    /** Fingers [a] and [b] (window y, px) are far enough apart for a pinch to begin. */
+    fun mayStart(a: Float, b: Float, density: Float): Boolean =
+        kotlin.math.abs(b - a) >= MIN_APART.value * density
+
+    /** The fingers started at [startUpper] and [startLower] and are at [upper] and [lower] (px): pinched. */
+    fun counts(startUpper: Float, startLower: Float, upper: Float, lower: Float, density: Float): Boolean {
+        val start = kotlin.math.abs(startLower - startUpper)
+        val now = kotlin.math.abs(lower - upper)
+        return mayStart(startUpper, startLower, density) &&
+            start - now >= MIN_CLOSE.value * density &&
+            now <= start * MERGE
+    }
+}

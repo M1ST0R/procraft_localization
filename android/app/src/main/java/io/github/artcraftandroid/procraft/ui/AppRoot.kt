@@ -6,6 +6,9 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text as MaterialText
 import androidx.compose.ui.draw.clip
@@ -177,7 +180,7 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
             // begins on the canvas goes on coming through that view)
             AndroidView(
                 factory = { CanvasSurfaceView(it, vm) },
-                modifier = Modifier.fillMaxSize().joinsCanvasTouches { e -> vm.canvasJoined?.invoke(e) },
+                modifier = Modifier.fillMaxSize().joinsCanvasTouches { e, here -> vm.canvasJoined?.invoke(e, here) },
             )
             // the drawing guide is the canvas's: under every bar and panel
             GuideOverlay(vm)
@@ -186,7 +189,7 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
             vm.picking?.let { pick ->
                 val pickingZ = if (pick.fromReference) 1f else 0f
                 Loupe(pick, CanvasSpace.color(vm.colorRgb()), Modifier.zIndex(pickingZ))
-                if (!vm.barsHidden) PickingBar(Modifier.offset(y = Pc.barShown).zIndex(pickingZ), pick.fromReference)
+                if (!vm.barsHidden) PickingBar(Modifier.offset(y = Pc.barShown).zIndex(pickingZ), pick.fromReference, pick.fromLayer)
             }
             // the bars fade out as the interface hides, and back
             val barsShown = androidx.compose.animation.core.animateFloatAsState(if (vm.barsHidden) 0f else 1f, Motion.bars(), label = "bars").value
@@ -675,7 +678,7 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
             GuideEditor(vm)
             LightingStudio(vm)
             BrushStudio(vm)
-            PadMenu(vm, maxWidth)
+            PadMenu(vm, maxWidth, maxHeight)
             // a colour dragged out goes over everything
             DropDot(vm)
             // and the panels' menus drawn in the window, as popups would be
@@ -829,22 +832,40 @@ private val BottomPanels = setOf(
  * down from where it is. Either way it stays its full time from the new message.
  */
 @Composable
-private fun NoticeBand(vm: CanvasViewModel) {
+private fun NoticeBand(vm: CanvasViewModel) =
+    // (under the eyedropper's own bar while that shows)
+    NoticeBand(vm.notice, Pc.barShown + if (vm.picking != null) PickingBarHeight else 0.dp, vm::noticeGone, vm::openGesturePage)
+
+/** The band with message [n], [top] down the screen; the way to a page of Gesture controls, if it has one, opens it by [onPage]. */
+@Composable
+internal fun NoticeBand(
+    n: CanvasViewModel.Notice?,
+    top: androidx.compose.ui.unit.Dp,
+    onGone: (CanvasViewModel.Notice) -> Unit,
+    onPage: (io.github.artcraftandroid.procraft.core.GesturePurpose) -> Unit,
+) {
     val shown = androidx.compose.runtime.remember { androidx.compose.animation.core.Animatable(0f) }
-    var text by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf("") }
-    val n = vm.notice
+    var showing by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<CanvasViewModel.Notice?>(null) }
     androidx.compose.runtime.LaunchedEffect(n) {
-        if (n == null) return@LaunchedEffect
-        text = n.text
+        if (n == null) {
+            // (gone at once as its page opens)
+            if (showing?.page != null) shown.snapTo(0f)
+            return@LaunchedEffect
+        }
+        showing = n
         val start = System.nanoTime()
         if (shown.value < 1f) shown.animateTo(1f, Motion.noticeIn())
-        val shownFor = if (n.warning) Motion.NOTICE_WARNING_SHOWN_MS else Motion.NOTICE_SHOWN_MS
+        val shownFor = when {
+            n.page != null -> Motion.NOTICE_PAGE_SHOWN_MS
+            n.warning -> Motion.NOTICE_WARNING_SHOWN_MS
+            else -> Motion.NOTICE_SHOWN_MS
+        }
         kotlinx.coroutines.delay((shownFor - (System.nanoTime() - start) / 1_000_000).coerceAtLeast(0L))
         shown.animateTo(0f, Motion.noticeOut())
-        vm.noticeGone(n)
+        onGone(n)
     }
     if (shown.value <= 0f && n == null) return
-    Box(Modifier.offset(y = Pc.barShown).fillMaxWidth().height(24.dp).clipToBounds()) {
+    Box(Modifier.offset(y = top).fillMaxWidth().height(24.dp).clipToBounds()) {
         // frosted over the canvas, as measured (a thin line under it doesn't show through); moved
         // as it is placed, so the frost follows it
         Box(
@@ -853,7 +874,25 @@ private fun NoticeBand(vm: CanvasViewModel) {
                 .then(rememberFrost(0.dp)).background(NoticeFill),
             contentAlignment = Alignment.Center,
         ) {
-            Text(text, color = NoticeInk, fontSize = 13.sp, maxLines = 1)
+            val page = showing?.page
+            if (page == null) {
+                Text(showing?.text.orEmpty(), color = NoticeInk, fontSize = 13.sp, maxLines = 1)
+            } else {
+                // only the page's name takes a touch: a stroke begun beside it is the canvas's
+                Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        showing?.text.orEmpty(), Modifier.weight(1f, fill = false), color = NoticeInk, fontSize = 13.sp, maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
+                    Box(Modifier.fillMaxHeight().clickable { onPage(page) }.padding(horizontal = 7.dp), contentAlignment = Alignment.Center) {
+                        // (white and underlined: the accent is lost on the band over a white canvas)
+                        Text(
+                            tr("Gesture controls"), color = Color.White, fontSize = 13.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium, maxLines = 1,
+                            textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline,
+                        )
+                    }
+                }
+            }
         }
     }
 }

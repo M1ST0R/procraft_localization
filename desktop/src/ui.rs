@@ -121,6 +121,25 @@ impl BackgroundPick {
     }
 }
 
+/// The colour last named (Color Description Notifications): the one in use, or the one the
+/// eyedropper open would pick and whether it reads the current layer alone.
+#[derive(Clone, Copy, PartialEq)]
+struct Named {
+    rgb: u32,
+    picking: Option<bool>,
+}
+
+impl Named {
+    /// Whether it is said after `last`: a new colour, the eyedropper opening or switching what it
+    /// reads; not the eyedropper closing (what it picks was named).
+    fn said_after(self, last: Named) -> bool {
+        match self.picking {
+            Some(_) => self != last,
+            None => last.picking.is_none() && self.rgb != last.rgb,
+        }
+    }
+}
+
 pub struct Interface {
     pub actions: Vec<Action>,
     /// Where the canvas shows, clear of the bar (points).
@@ -180,6 +199,8 @@ pub struct Interface {
     /// Layer Select's list: where (points) and the layers drawn there, top first.
     layer_choice: Option<(egui::Pos2, Vec<u64>)>,
     actions_panel: Actions,
+    /// The plugin screen asks about one of the plugin store's downloads (else a file's).
+    store_offered: bool,
     /// A plugin's panel's slider being moved: its row, and where it is.
     plugin_panel_held: Option<(usize, f32)>,
     /// A panel a plugin draws itself: its images and the touch on it.
@@ -290,7 +311,7 @@ pub struct Interface {
     model: bool,
     lighting: crate::lighting::LightingStudio,
     /// The colour last named (Color Description Notifications) and when.
-    named: Option<(u32, Instant)>,
+    named: Option<(Named, Instant)>,
     /// Text being added or edited.
     text: crate::text::TextEditor,
     /// A field had the keys as the last frame ended.
@@ -348,6 +369,7 @@ impl Interface {
             copy_paste: false,
             layer_choice: None,
             actions_panel: Actions::default(),
+            store_offered: false,
             plugin_panel_held: None,
             drawn: crate::drawn::Drawn::default(),
             web_view: crate::web_view::WebView::default(),
@@ -651,6 +673,10 @@ impl Interface {
         if let Some(why) = session.take_failure() {
             self.overlays.notice(why, true);
         }
+        // text a transform distorted or warped, rasterized as it ended
+        if let Some(said) = self.transform.take_told() {
+            self.overlays.notice(said, true);
+        }
         if self.colours.palettes.take_failure().is_some() {
             self.overlays.notice(tr("The palettes couldn't be kept."), true);
         }
@@ -813,6 +839,7 @@ impl Interface {
         if self.crop.open {
             self.canvas_rect = Rect::EVERYTHING;
             self.crop.show(&ctx, &mut self.look, session);
+            self.overlays.show(ui, &mut self.look, colour, false);
             session.set_backdrops(Vec::new());
             self.popover_open = false;
             return;
@@ -823,6 +850,7 @@ impl Interface {
             guide_lines(ui.painter(), session);
             let mut glass = Vec::new();
             self.guide_editor.show(&ctx, &mut self.look, session, &mut glass);
+            self.overlays.show(ui, &mut self.look, colour, false);
             session.set_backdrops(glass);
             // a handle's menu takes a press on the canvas, to close
             self.popover_open = self.guide_editor.menu_open();
@@ -1023,6 +1051,10 @@ impl Interface {
         if let Some(kind) = self.overlays.show(ui, &mut self.look, colour, true) {
             self.overlays.shape = session.quickshape_choose(kind).or(self.overlays.shape.take());
         }
+        if let Some(page) = self.overlays.page_wanted.take() {
+            self.open = None;
+            self.gesture_controls.open_at(page);
+        }
         // the notice band frosts the canvas under it
         if let Some(r) = self.overlays.frost.take() {
             let ppp = ctx.pixels_per_point();
@@ -1143,7 +1175,12 @@ impl Interface {
             &ctx,
             Some((procraft_core::LayoutPiece::Transform, self.bottom_at(&ctx, procraft_core::LayoutPiece::Transform))),
         );
+        let transforming = self.transform.on;
         self.transform.show(&ctx, &mut self.look, session, &mut backdrops);
+        // left by its toolbar (Reset held), it ends the selection too, as by its button
+        if transforming && !self.transform.on {
+            self.selection.changed(session);
+        }
         crate::panel::drawing_bottom(&ctx, None);
         self.plugin_panel(&ctx, session, &mut backdrops);
         // a texture control's sheet, over everything: what it changed kept as the card's would be
@@ -1440,22 +1477,30 @@ impl Interface {
     }
 
     /// With Color Description Notifications, the colour named in a message as it changes: at
-    /// once, or while it keeps changing, the latest at most every 150 ms.
+    /// once, or while it keeps changing, the latest at most every 150 ms. The eyedropper open, the
+    /// colour it would pick is named so, and again as what it reads is switched.
     fn name_colour(&mut self, ctx: &egui::Context) {
         const GAP: std::time::Duration = std::time::Duration::from_millis(150);
         if !self.prefs.colour_names {
             self.named = None;
             return;
         }
-        let rgb = to_hex(self.colours.rgb());
-        let (last, at) = *self.named.get_or_insert((rgb, Instant::now()));
-        if rgb == last {
+        let now = match &self.overlays.picking {
+            Some(p) => match p.rgb {
+                Some(rgb) => Named { rgb, picking: Some(p.from_layer) },
+                None => return,
+            },
+            None => Named { rgb: to_hex(self.colours.rgb()), picking: None },
+        };
+        let (last, at) = *self.named.get_or_insert((Named { picking: None, ..now }, Instant::now()));
+        if !now.said_after(last) {
+            self.named = Some((now, at));
             return;
         }
         let since = at.elapsed();
         if since >= GAP {
-            self.overlays.notice(procraft_core::colour_name(rgb), false);
-            self.named = Some((rgb, Instant::now()));
+            self.overlays.notice(procraft_core::colour_name(now.rgb), false);
+            self.named = Some((now, Instant::now()));
         } else {
             ctx.request_repaint_after(GAP - since);
         }
@@ -1613,6 +1658,7 @@ impl Interface {
                 TouchCommand::PickDone => {
                     if let Some(rgb) = self.overlays.finish_pick() {
                         self.colours.picked(session, rgb);
+                        self.pick_takes_tool(session);
                     }
                 }
                 TouchCommand::PickCancel => self.overlays.picking = None,
@@ -1737,14 +1783,18 @@ impl Interface {
                 TouchCommand::ViewMoved | TouchCommand::ViewSettles | TouchCommand::BrushChanged => {}
                 // (the top bar reads the tool each frame)
                 TouchCommand::ToolChanged => self.library.tool_changed(),
+                TouchCommand::StrokeTool { .. } => {}
+                TouchCommand::StrokeTurned { purpose, pen } => {
+                    self.overlays.notice_to_page(procraft_core::stroke_turned_notice(purpose, pen), purpose);
+                }
                 // the guide editor: a touch on the canvas closes its options; the guide is read each frame
                 TouchCommand::GuideTouched => self.guide_editor.touched(),
                 TouchCommand::GuideChanged => {}
                 TouchCommand::GuideNodeTapped { point, x, y } => {
                     self.guide_editor.node_tapped(ctx, point, egui::pos2(x, y) / ctx.pixels_per_point());
                 }
-                // (the crop's frame is read each frame)
-                TouchCommand::CropChanged => {}
+                // (the crop's frame is read each frame, and so is whether there is a step to undo)
+                TouchCommand::CropChanged | TouchCommand::PicturesArranged => {}
             }
         }
         // a slid threshold redoes the whole fill: once a frame, at the last
@@ -1780,6 +1830,9 @@ impl Interface {
     /// Undo (recoloring, the core takes back the open fill first).
     fn undo(&mut self, session: &CanvasSession) {
         self.feedback();
+        if self.step_editor(session, true) {
+            return;
+        }
         // transforming, the transform's last change goes back, the box with it
         if self.transform.on {
             self.transform.moved(session.transform_apply(procraft_core::TransformAction::Undo));
@@ -1813,6 +1866,21 @@ impl Interface {
         self.layers.follow_channel(session, &mut self.colours);
     }
 
+    /// Undo (`undo`) or redo with Crop and Resize or the guide editor open: the core steps the
+    /// editor's own changes, the artwork under it staying as it is. False with neither open.
+    fn step_editor(&mut self, session: &CanvasSession, undo: bool) -> bool {
+        if !self.crop.open && !self.guide_editor.open {
+            return false;
+        }
+        // (a handle's menu goes with the handle)
+        self.guide_editor.touched();
+        let name = if undo { session.undo() } else { session.redo() };
+        if name.is_some() {
+            self.step_notice(session, undo, name);
+        }
+        true
+    }
+
     /// The notice an undo (`undo`) or a redo of the step `name` shows, unless a plugin hides it.
     fn step_notice(&mut self, session: &CanvasSession, undo: bool, name: Option<String>) {
         if let Some(text) = session.step_notice(undo, name) {
@@ -1822,6 +1890,9 @@ impl Interface {
 
     fn redo(&mut self, session: &CanvasSession) {
         self.feedback();
+        if self.step_editor(session, false) {
+            return;
+        }
         // transforming, nothing is redone until it ends
         if self.transform.on {
             return;
@@ -2780,13 +2851,58 @@ impl Interface {
         if !std::mem::replace(&mut self.plugins_platform, true) {
             self.prefs.plugins.use_platform(Arc::new(crate::plugin_platform::DesktopPlatform(ctx.clone())));
             self.prefs.plugins.set_foreground(true);
+            // what the plugin list kept says is broken is turned off before it runs (no network)
+            let plugins = Arc::clone(&self.prefs.plugins);
+            if self.actions_panel.store.start(&plugins) {
+                self.prefs.keep();
+                self.actions_panel.store.off_kept();
+            }
         }
         self.safe_mode_alert(ctx);
-        self.plugin_folder_asks();
+        // (a test's frames show no dialog of the system's, nor take the asks of another test)
+        if !cfg!(test) {
+            self.plugin_folder_asks();
+            self.plugin_file_asks();
+        }
         if let Some(said) = self.prefs.plugins.take_moved_notice() {
             self.plugin_alert.tell(tr("Now a plugin"), &said, None);
         }
+        // the plugin store's: what to tell, and a download to ask about as a file is asked about
+        self.actions_panel.store.poll();
+        if self.actions_panel.store.take_kept() {
+            self.prefs.keep();
+            self.actions_panel.store.off_kept();
+        }
+        if let Some(said) = self.actions_panel.store.take_told() {
+            self.plugin_alert.tell(tr("Plugin store"), &said, None);
+        }
+        if let Some(offer) = self.actions_panel.store.take_offer() {
+            self.plugin_file = None;
+            self.store_offered = true;
+            self.plugin_alert.ask(Asking {
+                title: offer.name,
+                message: offer.message,
+                action: tr("Install").to_owned(),
+                icon: None,
+                destructive: false,
+                extra: None,
+                first: None,
+                alone: false,
+            });
+        }
         let Some(answer) = self.plugin_alert.show(ctx, &mut self.look) else { return };
+        if std::mem::take(&mut self.store_offered) {
+            let plugins = Arc::clone(&self.prefs.plugins);
+            if answer != Answer::Action {
+                self.actions_panel.store.decline(&plugins);
+                return;
+            }
+            match self.actions_panel.store.accept(&plugins) {
+                Some(why) => self.plugin_alert.tell(tr("Can't install this plugin"), &why, None),
+                None => self.prefs.keep(),
+            }
+            return;
+        }
         let Some(bytes) = self.plugin_file.take().filter(|_| answer == Answer::Action) else { return };
         match self.prefs.plugins.install(bytes) {
             Some(why) => self.plugin_alert.tell(tr("Can't import this plugin"), &why, None),
@@ -2806,6 +2922,16 @@ impl Interface {
             let (location, label) =
                 crate::files::pick_plugin_folder(&title).map_or((None, String::new()), |(l, n)| (Some(l), n));
             self.prefs.plugins.folder_picked(plugin, request, location, label);
+        }
+    }
+
+    /// The files version 2 plugins asked for, or asked to have saved (`files.pick`, `files.save`): each
+    /// dialog titled with the plugin's name.
+    fn plugin_file_asks(&mut self) {
+        for (plugin, request, ask) in crate::plugin_platform::take_file_asks() {
+            let name = self.prefs.plugins.plugins().into_iter().find(|p| p.id == plugin).map(|p| p.name);
+            let name = name.unwrap_or_default();
+            crate::plugin_files::carry_out(&self.prefs.plugins, plugin, &name, request, ask);
         }
     }
 
@@ -3028,6 +3154,19 @@ impl Interface {
             self.library.tool_changed();
         }
         self.overlays.done(tr("Previous colour"), false);
+    }
+
+    /// The eyedropper took a colour: the paint tool is the tool (from the eraser or smudge too),
+    /// the panels closing as it changes.
+    fn pick_takes_tool(&mut self, session: &CanvasSession) {
+        let tool = session.info().tool;
+        let next = procraft_core::tool_after_pick(tool, true);
+        if next != tool {
+            self.open = None;
+            self.end_recolor(session);
+            session.set_tool(next);
+            self.library.tool_changed();
+        }
     }
 
     fn toggle(&mut self, session: &CanvasSession, popover: Popover) {
@@ -4034,12 +4173,32 @@ impl Interface {
             || self.settings)
     }
 
+    /// An editor that shows the canvas is open over it: Crop and Resize, the drawing guide's, the
+    /// Lighting Studio. Of the shortcuts only those in [`Self::editor_takes`] go through.
+    fn editor_open(&self) -> bool {
+        self.crop.open || self.guide_editor.open || self.lighting.open
+    }
+
+    /// Whether `shortcut` works with an editor open: the view's moves, and undo and redo where the
+    /// editor steps with them.
+    fn editor_takes(&self, shortcut: KeyShortcut) -> bool {
+        match shortcut {
+            KeyShortcut::ZoomView { .. }
+            | KeyShortcut::TurnView { .. }
+            | KeyShortcut::PanView { .. }
+            | KeyShortcut::FitView => true,
+            KeyShortcut::Undo | KeyShortcut::Redo => !self.lighting.open,
+            _ => false,
+        }
+    }
+
     /// A hardware keyboard's shortcuts: the core's (keys.rs), and the desktop's own: Ctrl (⌘) with
     /// N, O, S (and Shift) for its files, with +, - and 0 for its view. A plugin rebinding keys takes
     /// each press as it says first; a plugin's panel asking for a key press takes the next.
     fn shortcuts(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>, info: &CanvasInfo) {
-        // a text field, or the hex keypad, takes the keys; text being edited takes them all
-        if ctx.egui_wants_keyboard_input() || self.keys_taken() {
+        // a text field, or the hex keypad, takes the keys; text being edited takes them all; and a
+        // page over the canvas has none of the artwork's (they would change it unseen)
+        if ctx.egui_wants_keyboard_input() || self.keys_taken() || !(self.canvas_shown() || self.editor_open()) {
             return;
         }
         let keys: Vec<(Key, Modifiers, bool)> = ctx.input(|i| {
@@ -4099,6 +4258,10 @@ impl Interface {
     /// core's shortcut on it. True if it did something.
     fn press(&mut self, ctx: &egui::Context, session: &CanvasSession, info: &CanvasInfo, press: &KeyCombo) -> bool {
         if press.command {
+            // (an editor open is done or cancelled before another artwork)
+            if self.editor_open() && matches!(press.key.as_str(), "n" | "o") {
+                return true;
+            }
             // Ctrl (⌘) with + or = zooms in about the window's middle, with - out, with 0 fits the
             // canvas (the desktop's own, as the R key's turn)
             let middle = ctx.content_rect().center() * ctx.pixels_per_point();
@@ -4126,8 +4289,9 @@ impl Interface {
         info: &CanvasInfo,
         press: &KeyCombo,
     ) -> bool {
+        let editing = self.editor_open();
         // a plugin's press with Alt before the app's shortcut taking the key alone
-        if self.prefs.plugins.plugin_press_first(press.clone()) {
+        if !editing && self.prefs.plugins.plugin_press_first(press.clone()) {
             return self.plugin_press(ctx, session, press);
         }
         let shortcut = procraft_core::key_shortcut(
@@ -4137,6 +4301,9 @@ impl Interface {
             press.alt,
             self.transform.on || self.selection.nudges(),
         );
+        if editing && !shortcut.is_some_and(|s| self.editor_takes(s)) {
+            return shortcut.is_some();
+        }
         let Some(shortcut) = shortcut else { return self.plugin_press(ctx, session, press) };
         let command = procraft_core::AppCommand::Key { shortcut };
         if self.prefs.plugins.dispatch(command.clone()) {
@@ -4485,6 +4652,11 @@ fn piece_title(piece: procraft_core::LayoutPiece) -> &'static str {
 }
 
 #[cfg(test)]
+mod fit_walk;
+#[cfg(test)]
+mod reference_tests;
+
+#[cfg(test)]
 mod tests {
     use egui::{Event, Pos2, RawInput, pos2};
     use winit::dpi::PhysicalPosition;
@@ -4510,6 +4682,8 @@ mod tests {
         /// [`Window::draw_canvas`] asks it to be, as the app's window draws it.
         gpu: procraft_gpu::Gpu,
         drawn: Option<procraft_gpu::wgpu::Texture>,
+        /// What the interface drew in the last frame.
+        shapes: Vec<egui::epaint::ClippedShape>,
     }
 
     impl Window {
@@ -4548,6 +4722,7 @@ mod tests {
                 pointer_touch: None,
                 gpu,
                 drawn: None,
+                shapes: Vec::new(),
             };
             for _ in 0..3 {
                 window.frame();
@@ -4567,6 +4742,7 @@ mod tests {
             let Window { ctx, ui, input, session, .. } = &mut *self;
             let mut output = ctx.clone().run_ui(raw, |egui_ui| ui.show(egui_ui, session, input));
             output.textures_delta.clear();
+            self.shapes = output.shapes;
             // then the canvas, as the app's window draws it after the interface's pass
             if let Some(target) = &self.drawn {
                 let view = target.create_view(&Default::default());
@@ -4609,11 +4785,16 @@ mod tests {
 
         /// The pen touching at `at`, as the system's pointer messages bring it.
         fn pen(&mut self, phase: TouchPhase, at: Pos2) {
+            self.pen_pressed(phase, at, 0.5);
+        }
+
+        /// [`Window::pen`], pressed as hard as `force` (0..1).
+        fn pen_pressed(&mut self, phase: TouchPhase, at: Pos2, force: f64) {
             const PEN: u64 = 77;
             crate::pen::pointer_kind(PEN, true);
             let location = PhysicalPosition::new(f64::from(at.x), f64::from(at.y));
             let touch =
-                Touch { device_id: DeviceId::dummy(), phase, location, force: Some(Force::Normalized(0.5)), id: PEN };
+                Touch { device_id: DeviceId::dummy(), phase, location, force: Some(Force::Normalized(force)), id: PEN };
             let canvas = self.ui.canvas_rect;
             let ctx = &self.ctx;
             for heard in self.touches.route(WindowEvent::Touch(touch), |p| crate::screen::on_interface(ctx, p, canvas))
@@ -4703,6 +4884,18 @@ mod tests {
             self.mouse_button(from, true);
             self.mouse_drag(from, to, moves);
             self.mouse_button(to, false);
+        }
+
+        /// The middle of where the last frame drew the text `words`, if it did.
+        fn text_at(&self, words: &str) -> Option<Pos2> {
+            fn find(shape: &egui::Shape, words: &str) -> Option<Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == words => Some(t.pos + t.galley.size() / 2.0),
+                    egui::Shape::Vec(all) => all.iter().find_map(|s| find(s, words)),
+                    _ => None,
+                }
+            }
+            self.shapes.iter().find_map(|s| find(&s.shape, words))
         }
 
         /// How many of the current layer's pixels are painted.
@@ -4796,6 +4989,14 @@ mod tests {
             self.frame();
         }
 
+        /// `key` pressed and let go with `modifiers`, a frame after.
+        fn key_with(&mut self, key: Key, modifiers: Modifiers) {
+            for pressed in [true, false] {
+                self.events.push(Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
+            }
+            self.frame();
+        }
+
         /// Whether there is a step to undo, and one to redo.
         fn steps(&self) -> (bool, bool) {
             let info = self.session.info();
@@ -4856,6 +5057,19 @@ mod tests {
             assert!(plugins.set_slider(format!("{INTERFACE}.{key}"), scale).is_some(), "{key}");
         }
         (plugins, dir)
+    }
+
+    /// The eyedropper's colour is named as it opens, changes, or is read from the other of the
+    /// canvas and the current layer; let go or cancelled, nothing is said again.
+    #[test]
+    fn the_eyedroppers_colour_is_named_at_each_switch() {
+        let own = |rgb| Named { rgb, picking: None };
+        let pick = |rgb, layer| Named { rgb, picking: Some(layer) };
+        assert!(own(2).said_after(own(1)) && !own(1).said_after(own(1)));
+        assert!(pick(1, false).said_after(own(1)));
+        assert!(!pick(1, false).said_after(pick(1, false)));
+        assert!(pick(1, true).said_after(pick(1, false)) && pick(2, true).said_after(pick(1, true)));
+        assert!(!own(1).said_after(pick(1, true)) && !own(3).said_after(pick(1, true)));
     }
 
     #[test]
@@ -4959,6 +5173,81 @@ mod tests {
         }
     }
 
+    /// Ctrl+Z and Ctrl+Shift+Z with Crop and Resize or the guide editor open leave the artwork under
+    /// it as it is: closed, its steps are where they were.
+    #[test]
+    fn ctrl_z_in_crop_and_the_guide_editor_leaves_the_artwork_alone() {
+        for crop in [true, false] {
+            let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+            w.session.set_guide_on(!crop);
+            for _ in 0..3 {
+                w.stroke();
+            }
+            w.ctrl_key(Key::Z, false);
+            if crop {
+                w.ui.crop.begin(&w.session);
+            } else {
+                w.ui.guide_editor.begin(&w.session);
+            }
+            w.frame();
+            // (more than there are of the artwork's, and one made again)
+            for shift in [false, false, false, false, true] {
+                w.ctrl_key(Key::Z, shift);
+            }
+            assert!(w.ui.crop.open == crop && w.ui.guide_editor.open != crop, "still open");
+            if crop {
+                w.session.set_touch_cropping(false);
+                w.session.crop_end(false);
+            } else {
+                w.session.set_touch_guide_editing(false);
+                w.session.guide_edit_end(false);
+            }
+            let left = |step: &dyn Fn() -> Option<String>| std::iter::from_fn(step).take(10).collect::<Vec<_>>();
+            let redone = left(&|| w.session.redo());
+            assert_eq!(redone, ["Paint stroke"], "crop {crop}");
+            let undone = left(&|| w.session.undo());
+            assert_eq!(undone.iter().filter(|n| *n == "Paint stroke").count(), 3, "crop {crop}: {undone:?}");
+        }
+    }
+
+    /// In Crop and Resize the turn's slider dragged is one step, however many moves, and another drag
+    /// another; Ctrl+Z takes them back one at a time and Ctrl+Shift+Z makes them again. So in the
+    /// guide editor with its colour bar.
+    #[test]
+    fn ctrl_z_in_crop_and_the_guide_editor_steps_its_sliders_drags() {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        for crop in [true, false] {
+            let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+            let shown = |w: &Window| {
+                if crop { w.session.crop_shown().map_or(9.0, |c| c.angle) } else { w.session.guide().hue }
+            };
+            let bar = if crop {
+                w.ui.crop.begin(&w.session);
+                w.ui.crop.settings_shown(Rect::from_min_size(Pos2::ZERO, w.size))
+            } else {
+                w.session.set_guide_on(true);
+                w.ui.guide_editor.begin(&w.session);
+                Rect::from_min_size(pos2(0.0, 84.0), vec2(w.size.x, 10.0))
+            };
+            for _ in 0..3 {
+                w.frame();
+            }
+            let start = shown(&w);
+            let drag = |w: &mut Window, from: f32, to: f32| {
+                let at = pos2(bar.left() + bar.width() * from, bar.center().y);
+                w.mouse_slide(at, vec2(bar.width() * (to - from), 0.0), 5);
+                shown(w)
+            };
+            let first = drag(&mut w, 0.6, 0.7);
+            let second = drag(&mut w, 0.7, 0.9);
+            assert!(!near(first, start) && !near(second, first), "crop {crop}: {start} {first} {second}");
+            for (shift, now) in [(false, first), (false, start), (false, start), (true, first), (true, second)] {
+                w.ctrl_key(Key::Z, shift);
+                assert!(near(shown(&w), now), "crop {crop} shift {shift}: {} for {now}", shown(&w));
+            }
+        }
+    }
+
     /// A tablet's pen taps the side bar's undo and redo sliding some points as it lands (a small
     /// tablet's millimetre is several of the screen's points), or slowly: each is still a tap, as
     /// on a touch screen's buttons (a click stopped at 6 points and 0.8 s, so they were lost), by
@@ -5047,6 +5336,48 @@ mod tests {
         assert!(w.ui.overlays.outline_shown(), "hovering again, it shows again");
     }
 
+    /// The reporter's strokes (#603): a brush of several small shapes, drawn with the pen pressed
+    /// lighter and harder, its outline shown where it paints. Every frame of them draws the outline,
+    /// and no frame a thin line shooting out of it over the canvas.
+    #[test]
+    fn no_frame_of_a_stroke_draws_a_thin_line_out_of_the_brushs_outline() {
+        let prefs = crate::prefs::Prefs { cursor_shows: crate::prefs::CursorShows::Both, ..Default::default() };
+        let Some(mut w) = Window::open_with(vec2(1200.0, 800.0), prefs) else { return };
+        let library = w.session.brush_library();
+        let coromandel = library
+            .iter()
+            .enumerate()
+            .find_map(|(set, s)| s.brushes.iter().position(|b| b.name == "Coromandel").map(|i| (set as u32, i as u32)));
+        let (set, index) = coromandel.expect("the brush reported");
+        assert!(w.session.select_brush(set, index));
+        let light = crate::brush_pointer::strokes(2, Color32::BLACK).0;
+        let (mut frames, mut sizes, mut furthest) = (0, std::collections::BTreeSet::new(), 0.0f32);
+        for size in [0.1, 0.2, 0.35] {
+            w.session.set_brush_size(size);
+            let at = |k: i32| pos2(480.0 + k as f32, 400.0 + 120.0 * (k as f32 * 0.12).sin());
+            w.hover(at(0));
+            w.pen_pressed(TouchPhase::Started, at(0), 0.05);
+            w.frame();
+            for k in 1..=240 {
+                w.pen_pressed(TouchPhase::Moved, at(k), 0.5 - 0.45 * (f64::from(k) * 0.05).cos());
+                w.frame();
+                let edges = w.shapes.iter().map(|s| &s.shape).filter(|s| {
+                    matches!(s, egui::Shape::Path(p) if p.closed && p.stroke == egui::epaint::PathStroke::from(light))
+                });
+                let strays: Vec<f32> = edges.map(crate::brush_pointer::strays).collect();
+                frames += usize::from(!strays.is_empty());
+                furthest = strays.into_iter().fold(furthest, f32::max);
+                sizes.extend(w.session.cursor_radius().map(|r| (r * 4.0).round() as i64));
+            }
+            w.pen_pressed(TouchPhase::Ended, at(240), 0.0);
+            w.frame();
+        }
+        println!("{frames} frames with the outline, {} sizes, {furthest:.2} points off at most", sizes.len());
+        assert!(frames > 360, "the outline shows while painting: {frames} of 720 frames");
+        assert!(sizes.len() > 20, "its size follows the pen's pressure: {} sizes", sizes.len());
+        assert!(furthest <= 2.0, "a line {furthest} points out of the outline");
+    }
+
     /// The tester's video: a big brush's outline (and its hover fill) hovering by the top bar and
     /// the side bar ran over them. It is drawn on the canvas, under the bars and panels, as the
     /// canvas is: its layer is the bottom one, the bars' above it.
@@ -5064,6 +5395,43 @@ mod tests {
         assert!(cursor.is_some(), "the outline's layer is under the bars'");
         // the bars' layers are the middle ones, over it (the side bar's, as the others find it)
         assert!(w.area_shown(egui::Order::Middle, egui::Id::unique("side bar")).is_some(), "the side bar is over it");
+    }
+
+    /// #617: the pen set to erase in Gesture controls, with the brush chosen. The top bar's tool is the
+    /// eraser while it is down and the brush again once it lifts; the first stroke says so under the
+    /// bar, beside the way to the page, which opens there. A stroke begun on the band beside the way is
+    /// the canvas's.
+    #[test]
+    fn a_pen_set_to_erase_says_so_with_the_way_to_its_page() {
+        let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+        let gestures = procraft_core::GestureSettings::new(procraft_core::KeptGestures::default());
+        gestures.set(procraft_core::GesturePurpose::Erase, "PEN".to_owned(), true);
+        w.ui.gestures = gestures;
+        w.session.set_touch_settings(w.ui.prefs.touch_settings(&w.ui.gestures));
+        let (from, to) = (pos2(540.0, 400.0), pos2(660.0, 400.0));
+        let said = "The pen is set to erase";
+        w.hover(from);
+        w.pen(TouchPhase::Started, from);
+        w.frame();
+        w.pen(TouchPhase::Moved, to);
+        w.frame();
+        assert_eq!(w.session.info().tool, ToolKind::Erase, "lit while the pen is down");
+        assert!(w.text_at(said).is_none(), "not while it draws");
+        w.pen(TouchPhase::Ended, to);
+        w.frame();
+        assert_eq!(w.session.info().tool, ToolKind::Paint);
+        // (its slide down, by the clock)
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        w.frame();
+        let words = w.text_at(said).expect("said as it lifts");
+        let way = w.text_at("Gesture controls").expect("with the way there");
+        assert!((words.y - way.y).abs() < 2.0 && words.x < way.x, "{words:?} {way:?}");
+        let interface = |at: Pos2| crate::screen::on_interface(&w.ctx, (at.x, at.y), w.ui.canvas_rect);
+        assert!(interface(way) && !interface(words), "the way takes a press, the words leave it to the canvas");
+        w.click(way);
+        w.frame();
+        assert!(w.ui.gesture_controls.open && w.text_at("Customize erase").is_some(), "its page");
+        assert!(w.text_at(said).is_none(), "and the notice gone");
     }
 
     #[test]
@@ -5667,5 +6035,223 @@ mod tests {
         assert!(w.ui.text.asks_rasterize());
         assert!(!w.ui.text.editing());
         assert_eq!(current(&w), Some(upper));
+    }
+
+    /// The Brush Studio, the settings and the other pages over the canvas leave the artwork alone
+    /// whatever is pressed: Ctrl+Z, Ctrl+J, Ctrl+Backspace, V, Ctrl+N. With the page closed they work.
+    #[test]
+    fn shortcuts_leave_the_artwork_alone_under_a_page() {
+        for page in ["studio", "settings", "gestures", "crop", "guide"] {
+            let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+            for _ in 0..3 {
+                w.stroke();
+            }
+            let steps = page != "crop" && page != "guide";
+            match page {
+                "studio" => {
+                    let ctx = w.ctx.clone();
+                    w.ui.studio.begin(&ctx, &w.session, None);
+                }
+                "settings" => w.ui.settings = true,
+                "gestures" => w.ui.gesture_controls.open = true,
+                "crop" => w.ui.crop.begin(&w.session),
+                _ => {
+                    w.session.set_guide_on(true);
+                    w.ui.guide_editor.begin(&w.session);
+                }
+            }
+            w.frame();
+            assert!(!w.ui.canvas_shown(), "{page}");
+            let (edits, layers) = (w.session.edits(), w.session.layers().len());
+            w.ui.actions.clear();
+            let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+            let keys =
+                [(Key::J, ctrl), (Key::Backspace, ctrl), (Key::X, ctrl), (Key::N, ctrl), (Key::V, Modifiers::NONE)];
+            for (key, modifiers) in keys.into_iter().chain(steps.then_some((Key::Z, ctrl))) {
+                w.key_with(key, modifiers);
+                assert_eq!((w.session.edits(), w.session.layers().len()), (edits, layers), "{page}: {key:?}");
+                assert!(!w.ui.transform.on && w.ui.actions.is_empty(), "{page}: {key:?}");
+            }
+        }
+        let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+        w.stroke();
+        let edits = w.session.edits();
+        w.ctrl_key(Key::Z, false);
+        assert_ne!(w.session.edits(), edits, "nothing over the canvas");
+    }
+
+    /// A phone's tester: a finger on a handle of the letters chosen moved the text instead. By a
+    /// finger (an own touch the interface takes as the pointer) and by the mouse.
+    #[test]
+    fn a_handle_of_the_letters_chosen_is_dragged_and_the_box_from_elsewhere() {
+        for finger in [true, false] {
+            let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else { return };
+            let ctx = w.ctx.clone();
+            assert!(w.ui.text.add(&ctx, &w.session, [0.0; 3]));
+            w.frame();
+            w.events.push(Event::Text("one two three".to_owned()));
+            for _ in 0..3 {
+                w.frame();
+            }
+            let info = |w: &Window| w.session.layer_text(w.session.editing_text().unwrap()).unwrap();
+            assert_eq!(info(&w).text, "one two three");
+            // where the caret at `i` shows: its line's top and foot
+            let line = |w: &Window, i: u32| {
+                let (c, m) = (procraft_core::text_caret(info(w), i), w.session.view_matrix());
+                let on = |y: f32| pos2(m[0] * c[0] + m[2] * y + m[4], m[1] * c[0] + m[3] * y + m[5]);
+                (on(c[1]), on(c[2]))
+            };
+            let button = |w: &mut Window, phase: TouchPhase, at: Pos2| {
+                if finger {
+                    let location = PhysicalPosition::new(f64::from(at.x), f64::from(at.y));
+                    w.egui_touch(&Touch { device_id: DeviceId::dummy(), phase, location, force: None, id: 5 });
+                } else {
+                    w.events.push(Event::PointerMoved(at));
+                    if phase != TouchPhase::Moved {
+                        w.events.push(Event::PointerButton {
+                            pos: at,
+                            button: egui::PointerButton::Primary,
+                            pressed: phase == TouchPhase::Started,
+                            modifiers: Modifiers::NONE,
+                        });
+                    }
+                }
+                w.frame();
+            };
+            let drag = |w: &mut Window, from: Pos2, to: Pos2| {
+                button(w, TouchPhase::Started, from);
+                for k in 1..=5 {
+                    button(w, TouchPhase::Moved, from.lerp(to, k as f32 / 5.0));
+                }
+                button(w, TouchPhase::Ended, to);
+                // clicks after it don't count on from it
+                w.time += 1.0;
+                w.frame();
+                w.frame();
+            };
+            // a word chosen, its handles dragged from beside their dots: the end, then the start
+            let before = info(&w);
+            let (a, b) = line(&w, 5);
+            let word = a.lerp(b, 0.5);
+            for _ in 0..2 {
+                button(&mut w, TouchPhase::Started, word);
+                button(&mut w, TouchPhase::Ended, word);
+            }
+            w.time += 1.0;
+            w.frame();
+            w.frame();
+            assert_eq!(w.ui.text.chosen(), (4, 7), "finger {finger}");
+            let off = vec2(4.0, 9.0);
+            let (from, to) = (line(&w, 7).1 + off, line(&w, 11).1 + off);
+            drag(&mut w, from, to);
+            assert_eq!(w.ui.text.chosen(), (4, 11), "finger {finger}");
+            let (from, to) = (line(&w, 4).0 - off, line(&w, 1).0 - off);
+            drag(&mut w, from, to);
+            assert_eq!(w.ui.text.chosen(), (1, 11), "finger {finger}");
+            assert_eq!(info(&w), before, "the text stayed where it is");
+            // what is typed takes their place
+            w.events.push(Event::Text("X".to_owned()));
+            w.frame();
+            w.frame();
+            assert_eq!(info(&w).text, "oXee");
+        }
+    }
+
+    /// `words` on the interface pressed and held for a second, then let go.
+    fn hold_words(w: &mut Window, words: &str) {
+        let at = w.text_at(words).expect("it shows");
+        w.hover(at);
+        w.mouse_button(at, true);
+        for _ in 0..60 {
+            w.frame();
+        }
+        w.mouse_button(at, false);
+        w.frame();
+    }
+
+    /// Clear held in the selection tool lets go of what is selected and leaves the tool, tapped only
+    /// the first; Reset held in Transform puts the layer back and leaves, tapped only the first.
+    #[test]
+    fn clear_and_reset_held_leave_their_tools() {
+        let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else { return };
+        w.stroke();
+        let layer = w.session.layers().into_iter().find(|l| l.current).unwrap().id;
+        for held in [false, true] {
+            w.ui.toggle_selection(&w.session);
+            assert!(w.session.select_layer_contents(layer));
+            w.ui.selection.changed(&w.session);
+            w.frame();
+            w.frame();
+            if held {
+                hold_words(&mut w, "Clear");
+            } else {
+                let at = w.text_at("Clear").unwrap();
+                w.click(at);
+            }
+            assert!(!w.session.has_selection());
+            assert_eq!(w.ui.selection.on, !held);
+            if !held {
+                w.ui.toggle_selection(&w.session);
+            }
+        }
+        let before = w.painted();
+        for held in [false, true] {
+            w.ui.toggle_transform(&w.session);
+            w.frame();
+            w.session.transform_apply(procraft_core::TransformAction::FitToCanvas);
+            w.frame();
+            if held {
+                hold_words(&mut w, "Reset");
+            } else {
+                let at = w.text_at("Reset").unwrap();
+                w.click(at);
+            }
+            assert_eq!(w.ui.transform.on, !held);
+            if !held {
+                w.ui.transform.end(&w.session, true);
+            }
+            assert_eq!(w.painted(), before, "back as it was");
+        }
+    }
+
+    /// Add Frame tapped adds an empty frame; held, a copy of the current one, and only one.
+    #[test]
+    fn add_frame_held_duplicates_the_frame() {
+        let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else { return };
+        w.stroke();
+        let painted = w.painted();
+        assert!(painted > 0 && w.session.set_animation_assist(true));
+        w.frame();
+        w.frame();
+        let frames = w.session.animation_frames().len();
+        hold_words(&mut w, "Add Frame");
+        assert_eq!(w.session.animation_frames().len(), frames + 1);
+        assert_eq!(w.painted(), painted, "the copy is current");
+        let at = w.text_at("Add Frame").unwrap();
+        w.click(at);
+        assert_eq!(w.session.animation_frames().len(), frames + 2);
+        assert_eq!(w.painted(), 0);
+    }
+
+    /// The colour dragged onto the canvas with the modify key (Alt) held goes straight into Continue
+    /// filling; without it, the band only offers to.
+    #[test]
+    fn a_colour_dropped_with_the_modify_button_held_goes_on_filling() {
+        for held in [false, true] {
+            let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else { return };
+            w.frame();
+            w.frame();
+            let button = w.tool_button(BarButton::Colour, 1.0);
+            let middle = w.paper().center();
+            w.hover(button);
+            w.input.hold_modify(held);
+            w.mouse_button(button, true);
+            w.mouse_drag(button, middle, 12);
+            w.mouse_button(middle, false);
+            w.input.hold_modify(false);
+            w.frame();
+            assert!(w.painted() > 0, "it filled");
+            assert_eq!(w.ui.drop.filling(), held);
+        }
     }
 }

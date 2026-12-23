@@ -11,8 +11,10 @@
 > [Values of the app's own features](plugins/v2.md#values-of-the-apps-own-features) and
 > [Doors](plugins/v2.md#doors-the-app-asking-a-plugin-on-its-own-paths).
 
-A plugin is a `.procraft-plugin` file. Someone imports it on the Plugins page, and it has a card there
-with Turn on, Turn off and Remove. With none on, the app is as it always was.
+A plugin is a `.procraft-plugin` file. Someone imports it on the Plugins page, or installs it from
+the plugin store there ([`plugin-store.md`](plugin-store.md)), and it has a card there with Turn on,
+Turn off and Remove. With none on, the app is as it always was. The plugins the app comes with are
+its core plugins, at the top of the page; they can be removed too, and restored from there.
 
 Making one doesn't change the app or its code here, and needs no access to this repository: you
 build the file on your own computer (see [Building it](#building-it)) and share the file itself.
@@ -91,16 +93,16 @@ one is on in the other, with its settings. What reaches each:
 | Hooks on the guide and the view (`radial_segments`, `view_look`, `view_dim_others`, `view_smooth`, `paper`, `surround_picture`) | yes | yes |
 | `interface_colour` | yes | partly: the canvas surround, not the accent |
 | Folders (`artwork_saved`, `gallery_opened`, `video_exported`, `folder` controls) | yes | yes |
-| `reference_windows` | yes | no: one Reference window |
-| Colour panel (`picker`, `colour_triangle`, `colour_panel`, `floating_picker_only`, the Classic picker's menu) | yes | partly: Classic's square as a picker plugin draws it, or the triangle; no slider steps, floating window or Classic's menu |
-| Brush studio (`randomise_brush`, rows in the brush studio) and `stroke_sound` | yes | partly: Randomise beside Cancel and plugin rows at the foot of Properties; no stroke sounds |
-| `brush_preview_colour`, `layer_label`, `inbetween` | yes | partly: layer labels and In-between; no brush preview colours |
+| `reference_windows` | yes | yes: + beside a Reference window's Close opens another |
+| Colour panel (`picker`, `colour_triangle`, `colour_panel`, `floating_picker_only`, the Classic picker's menu) | yes | partly: Classic's square as a picker plugin draws it, or the triangle, and Classic's menu at its corner; Value's lines step and the swatch shows the colour before; no floating window |
+| Brush studio (`randomise_brush`, rows in the brush studio) and `stroke_sound` | yes | yes: Randomise beside Cancel, plugin rows at the foot of Properties, and the strokes' sound while the canvas shows (recordings imported on its card) |
+| `brush_preview_colour`, `layer_label`, `inbetween` | yes | yes: the library's sample strokes, layer labels and In-between |
 | `hide_notices`, `hide_undo_notice` | yes | yes: the message bar's |
 | The tablet's layout and size (`floating_panels`, `pin_panels`, `panel_layout`, `interface_scale`, `interface_part_scale`, `keep_clear`, `slider_look`) | yes | no: Pocket has no such parts |
 | Keys (`key_shortcut`, `press` on controls and actions, `AppCommand.Key`) | yes | no: no hardware keys |
 | Brush engines | yes | yes: brushes draw, come in by the library's + › Import from Files, Share or Open with, and open their plugin's own studio |
-| Kinds of layer and filter layers | yes | yes: Layers' + turns into a menu of them, each beside its badge, as their layers' thumbnails show it |
-| Kinds of artwork | yes | no |
+| Kinds of layer and filter layers | yes | yes: Layers' + turns into a menu of them, each beside its badge, as their layers' thumbnails show it; a filter layer's settings open as it is added, and from its options' Filter Settings; a plugin's layer's options are the ones for its strokes (Clear, Recolour, Apply Brush, Rasterize) |
+| Kinds of artwork | yes | yes: in the gallery's New canvas, the screen's size; one opens with its plugin, and Share Image offers SVG |
 | Filters | yes | yes: in Adjustments, a group under the app's own |
 | Actions: on the card and in the Canvas tab | yes | yes |
 | Actions: Adjustments | yes | yes: in the filters' group |
@@ -108,12 +110,12 @@ one is on in the other, with its settings. What reaches each:
 | Actions: frame options | yes | yes |
 | Actions at the pen (`pen`) | yes | no: no pen buttons |
 | The card: switches, sliders, choices, features | yes | yes |
-| The card: `file` and `texture` controls | yes | no |
-| Panels of rows | yes | partly: text, sliders, switches, choices and buttons; rows of colours, brushes and keys show only their label; `control` rows don't show |
-| Rings, drawn panels and web panels | yes | no |
+| The card: `file` and `texture` controls | yes | yes: `file` controls (a picture or a sound: Import, Clear), folders, and textures picked in a Textures sheet (the app's grains, the plugin's pictures, one more added) |
+| Panels of rows | yes | partly: text, sliders, switches, choices, buttons and keys; rows of colours and brushes as discs on lines of their own under the row's label; `control` rows show texture controls as the card does |
+| Rings, drawn panels and web panels | yes | yes: a ring round the screen's middle, made smaller where the phone is narrower than it; a drawn panel and a web panel's page in sheets, as wide as the phone allows (a drawn panel's plugin told the size) |
 | Version 2: doors, values held, events, commands | yes | yes, but of the app's commands Pocket runs only QuickMenu's |
 | Version 2: `files.pick_folder`, `files.pick`, timers, storage, network | yes | yes |
-| Exports of its own (`session.pluginExports`) | yes | no |
+| Exports of its own (`session.pluginExports`) | yes | yes: at the foot of Share Image |
 | `app.interface` (see [`plugins/v2.md`](plugins/v2.md#interface)) | `"full"` | `"pocket"` |
 
 ### Will my plugin work in Pocket?
@@ -482,7 +484,7 @@ module's own code would in the app:
 | Function | Does |
 |---|---|
 | `inflate(from: i32, len: i32, kind: i32) -> i32` | Unpacks the `len` bytes at `from`, raw deflate (`kind` 0) or zlib (1): their length unpacked, -1 if they don't unpack or unpack to more than 256 MiB |
-| `decode_image(from: i32, len: i32) -> i64` | Decodes the PNG or JPEG at `from`: its width, and its height times 2^32; 0 if it isn't one |
+| `decode_image(from: i32, len: i32) -> i64` | Decodes the PNG, JPEG, WebP, GIF (its first frame) or BMP at `from`: its width, and its height times 2^32; 0 if it isn't one |
 | `read_answer(to: i32) -> i32` | Writes what the last of the two made at `to` (unpacked bytes, or the picture as RGBA, 8 bits a channel, not premultiplied, rows from the top): 1 if it did |
 
 What one makes waits for `read_answer` until the next call to either, so a module makes room for it
@@ -1657,6 +1659,10 @@ some words, or a button. The plugin describes the panel as JSON text and hands i
 - A `colours` row (interface 10) shows 1 to 8 colours to tap, each 0xRRGGBB, the one at `chosen`
   ringed (leave it out for none): `{ "type": "colours", "label": "Colour", "colours": [15026509,
   4130810], "chosen": 1 }`. A tap is told as the colour's place.
+- A `buttons` row (version 2's `ui.show_panel` of 0.0.9 on, and version 1's panels with it) shows 1 to
+  6 small buttons side by side under its label, for things done to one thing: `{ "type": "buttons",
+  "label": "Order", "buttons": ["To front", "Raise", "Lower"] }`, each at most 24 characters. A tap is
+  told as the button's place.
 - A `brushes` row (interface 11) shows 1 to 8 brushes to tap, each by its sample stroke and by the
   key `recent_brush` or `current_brush` gave, the one at `chosen` ringed (leave it out for none):
   `{ "type": "brushes", "label": "Brushes", "brushes": [4294967297], "chosen": 0 }`. A tap is told as
@@ -2018,6 +2024,9 @@ their brushes its own way.
   (a file with no name, to every engine on). Each brush the engine makes joins the brush of its name
   the app read of the file, or comes in on a round brush. The app keeps the engine's data with it, in
   the library, as it is.
+- A plugin still starting as the file comes (the file opened with the app, or brought in just as
+  the plugin is turned on) is waited for, up to 20 seconds, so its engine gets the file. Past that,
+  with the plugin off, or with its engine failing on the file, the file comes in as the app read it.
 - With the plugin off or gone, such a brush draws as the app read it.
 - With `studio`, opening the brush studio on such a brush runs that action instead, its panel the
   brush's studio. The `brush.data` permission gives it the brush's data, and takes it back changed.
@@ -2039,7 +2048,9 @@ procraft_brush_under(stroke: i32, len: i32) -> i32   // optional: the colours un
 
 - `procraft_brush_import` is handed the file's name (field 1, UTF-8) and its bytes (field 2). It
   answers with a field 1 for each brush it makes: its name (field 1), its data (field 2) and, if it
-  has one, its preview as a PNG (field 3). See [Importing](#importing) for what it may take.
+  has one, its preview as a PNG (field 3). It may say something of the file too (field 2, UTF-8, at
+  most 4 of them), such as a picture a brush names that the file doesn't hold: told once the
+  brushes are in, under the engine's name. See [Importing](#importing) for what it may take.
 - `procraft_brush_load` is handed the app's id for a brush (field 1, u64), its data (field 2) and,
   if the app holds how the brush looks already, field 3 (u8 1): the engine reads the brush to draw
   it and answers nothing. Otherwise it answers how the brush looks, which the app keeps on the
@@ -2223,8 +2234,8 @@ paint: the layer stays as it shows and keeps nothing, until undoing that change 
 Only a layer of plain pixels keeps anything, and only a stroke whose dabs move paint: the eraser, a
 brush preview, a layer of a plugin's own and painting on a 3D model draw as they would without it.
 
-`plugins/krita-brushes` is one to start from: it reads Krita's presets and bundles, draws Krita's
-pixel brush, and edits a brush in a Krita brush studio of its own.
+`plugins/krita-brushes` (Krita tools) is one to start from: it reads Krita's presets and bundles,
+draws Krita's pixel brush, and edits a brush in a Krita brush studio of its own.
 
 ## Filters
 

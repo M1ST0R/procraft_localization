@@ -171,8 +171,18 @@ pub fn menu(
                                     Rect::from_min_size(pos2(row.left(), row.top() - 1.0), vec2(row.width(), 1.0));
                                 ui.painter().rect_filled(line, 0, argb(GROUP_LINE));
                             }
-                            let at = pos2(row.left() + 15.0, row.center().y);
-                            text(ui.painter(), at, Align2::LEFT_CENTER, label, 17.0, Weight::Regular, argb(MENU_TEXT));
+                            let (at, ink) = (pos2(row.left() + 15.0, row.center().y), argb(MENU_TEXT));
+                            let room = row.width() - 30.0;
+                            crate::look::text_in(
+                                ui.painter(),
+                                at,
+                                Align2::LEFT_CENTER,
+                                label,
+                                17.0,
+                                Weight::Regular,
+                                ink,
+                                room,
+                            );
                             if ui.interact(row, ui.scope_id().with(("adjustment", k, i)), Sense::click()).clicked() {
                                 tapped = Some(tap.clone());
                             }
@@ -533,7 +543,8 @@ fn modes(ctx: &egui::Context, look: &mut Look, pencil: bool, top: f32) -> Option
             let ink = modes_ink(pencil == is_pencil);
             look.icon(ui, glyph, pos2(item.left() + 24.0 + w / 2.0, item.center().y), w, ink);
             let at = pos2(item.left() + 24.0 + w + 1.5, item.center().y);
-            text(ui.painter(), at, Align2::LEFT_CENTER, label, 14.0, Weight::Regular, ink);
+            let room = item.right() - 6.0 - at.x;
+            crate::look::text_in(ui.painter(), at, Align2::LEFT_CENTER, label, 14.0, Weight::Regular, ink, room);
             if ui.interact(item, ui.scope_id().with(("adjust mode", k)), Sense::click()).clicked() {
                 chosen = Some(is_pencil);
             }
@@ -612,9 +623,11 @@ fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
 /// Returns the value dragged to.
 fn hsb_row(ui: &Ui, row: Rect, label: &str, value: f32, track: Track) -> Option<f32> {
     let top = row.top() + 6.0;
-    text(ui.painter(), pos2(row.left(), top), Align2::LEFT_TOP, label, 16.0, Weight::Regular, argb(HSB_LABEL));
     let shown = format!("{}%", (value * 100.0).round() as i32);
-    text(ui.painter(), pos2(row.right(), top), Align2::RIGHT_TOP, &shown, 16.0, Weight::Regular, argb(HSB_VALUE));
+    let drawn =
+        text(ui.painter(), pos2(row.right(), top), Align2::RIGHT_TOP, &shown, 16.0, Weight::Regular, argb(HSB_VALUE));
+    let (at, room) = (pos2(row.left(), top), drawn.left() - 12.0 - row.left());
+    crate::look::text_in(ui.painter(), at, Align2::LEFT_TOP, label, 16.0, Weight::Regular, argb(HSB_LABEL), room);
     let bar = Rect::from_min_size(pos2(row.left(), row.bottom() - 24.0), vec2(row.width(), 24.0));
     let y = bar.center().y;
     // the track: coloured along, drawn in short pieces
@@ -626,7 +639,8 @@ fn hsb_row(ui: &Ui, row: Rect, label: &str, value: f32, track: Track) -> Option<
         ui.painter().line_segment([a, b], Stroke::new(3.0, track.at((t0 + t1) / 2.0)));
     }
     let knob = vec2(24.0, 14.0);
-    let x = (bar.left() + bar.width() * value).clamp(bar.left() + knob.x / 2.0, bar.right() - knob.x / 2.0);
+    let x =
+        crate::panel::within(bar.left() + bar.width() * value, bar.left() + knob.x / 2.0, bar.right() - knob.x / 2.0);
     let k = Rect::from_center_size(pos2(x, y), knob);
     ui.painter().rect_filled(k.translate(vec2(0.0, 0.5)), 7, Color32::from_black_alpha(0x55));
     ui.painter().rect_filled(k, 7, track.at(value));
@@ -663,6 +677,7 @@ mod tests {
             features: Vec::new(),
             top: Vec::new(),
             api: 0,
+            core: false,
         }
     }
 

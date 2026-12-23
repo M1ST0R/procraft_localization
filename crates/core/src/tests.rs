@@ -5,6 +5,8 @@ use procraft_gpu::Gpu;
 
 use crate::{CanvasSession, PenSample, PointerKind, ToolKind};
 
+mod undo_whole;
+
 pub(crate) fn sample(x: f32, y: f32, t: f64) -> PenSample {
     PenSample { x, y, pressure: 1.0, tilt: 0.0, orientation: 0.0, time_ms: t, roll: 0.0 }
 }
@@ -568,7 +570,7 @@ fn memory_cost() {
     let mb = |b: u64| b as f64 / f64::from(1u32 << 20);
     // the process's resident memory, where the system tells it, and what of it is the heap's
     let resident = || {
-        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let status = crate::device::proc_file("self/status").unwrap_or_default();
         let mb_of = |key: &str| {
             status
                 .lines()
@@ -2345,7 +2347,7 @@ fn operation_cost() {
     s.transform_grab(TransformHandle::Move, 800.0, 800.0);
     steps("transform drag", 20, &|i| _ = s.transform_drag(800.0 + i as f32 * 5.0, 800.0 + i as f32 * 3.0));
     s.transform_release();
-    timed("transform kept", &|| s.transform_end(true));
+    timed("transform kept", &|| _ = s.transform_end(true));
     // one-off steps the apps call as a button is tapped
     let current = || s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
     // a stroke across most of the canvas let go: its undo copy kept
@@ -9878,6 +9880,99 @@ fn the_reference_windows_read_of_the_canvas_leaves_a_strokes_end_to_the_frames()
     assert_eq!(gpu.errors(), 0);
 }
 
+/// The Reference window follows a stroke as it is drawn, not only once it ends (it showed a stroke's
+/// line late: discord): the canvas drawn further mid-stroke says it changed, and is read anew with
+/// the stroke so far in it; read, and drawn no further, it says nothing changed.
+#[test]
+fn the_reference_window_follows_a_stroke_as_it_is_drawn() {
+    use std::time::Instant;
+    let Some(s) = session(512, 512) else { return };
+    let gpu = s.shared.lock().gpu.clone().unwrap();
+    let view = window_view(&s, 512);
+    let frame = || {
+        let format = procraft_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        s.draw(&view, format, (512, 512), procraft_engine::profile::Profile::Srgb, Instant::now());
+        gpu.flush();
+    };
+    frame();
+    let blank = s.reference_canvas(256).expect("a picture");
+    assert!(!s.reference_canvas_changed(), "read: nothing new");
+    let at = |i: usize| {
+        let x = 40.0 + i as f32 * 7.0;
+        PenSample { pressure: 0.6, ..sample(x, 200.0 + (x / 40.0).sin() * 60.0, i as f64 * 8.0) }
+    };
+    s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+    for i in 1..30 {
+        s.stroke_add(vec![at(i)]);
+    }
+    frame();
+    assert!(s.reference_canvas_changed(), "drawn further mid-stroke");
+    let midway = s.reference_canvas(256).expect("a picture mid-stroke");
+    assert_ne!(midway.rgba, blank.rgba, "the stroke so far is in it");
+    assert!(!s.reference_canvas_changed(), "read mid-stroke, drawn no further");
+    for i in 30..60 {
+        s.stroke_add(vec![at(i)]);
+    }
+    frame();
+    assert!(s.reference_canvas_changed());
+    let further = s.reference_canvas(256).expect("a picture further on");
+    assert_ne!(further.rgba, midway.rgba, "the stroke drawn further is in it");
+    s.stroke_end(vec![]);
+    for _ in 0..4 {
+        frame();
+    }
+    assert!(s.reference_canvas_changed(), "the stroke's end");
+    let ended = s.reference_canvas(256).expect("a picture");
+    assert_eq!(s.canvas_thumbnail(256).map(|t| t.rgba), Some(ended.rgba));
+    assert_eq!(gpu.errors(), 0);
+}
+
+/// A CMYK canvas's Reference window shows the canvas's colours as the canvas shows them, as its
+/// press prints them: it showed them as they are, a purple the press can't print brighter and bluer
+/// in the window than on the canvas (and so picked by the eyedropper there: discord). An RGB
+/// canvas's window keeps its colours' numbers. Printed: the purple, as the canvas and the window
+/// show it.
+#[test]
+fn a_cmyk_canvas_s_reference_window_shows_its_colours_as_the_canvas_does() {
+    use procraft_engine::profile::Profile;
+    use std::time::Instant;
+    // the purple as the window showed it (sRGB), in the canvas's own colours (Display P3)
+    let purple = Profile::Srgb.convert_rgb(0xD404F2, Profile::DisplayP3);
+    let read = |cmyk: bool| -> Option<(u32, u32)> {
+        let s = session(64, 64)?;
+        if cmyk {
+            assert!(s.set_new_profile(procraft_engine::cmyk::NAME.to_owned()));
+        } else {
+            assert!(s.set_new_profile("Display P3".to_owned()));
+        }
+        let gpu = s.shared.lock().gpu.clone()?;
+        let view = window_view(&s, 64);
+        let [r, g, b] = [16, 8, 0].map(|k| ((purple >> k) & 0xFF) as f32 / 255.0);
+        assert!(s.set_background_color(r, g, b, true));
+        for _ in 0..2 {
+            s.draw(&view, procraft_gpu::wgpu::TextureFormat::Rgba8Unorm, (64, 64), Profile::DisplayP3, Instant::now());
+            gpu.flush();
+        }
+        let picture = s.reference_canvas(32).expect("a picture");
+        let at = ((picture.height / 2 * picture.width + picture.width / 2) * 4) as usize;
+        let px = &picture.rgba[at..at + 4];
+        assert_eq!(px[3], 255);
+        assert_eq!(gpu.errors(), 0);
+        Some(((u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]), s.proof_color(purple)))
+    };
+    let (Some((window, canvas)), Some((rgb_window, _))) = (read(true), read(false)) else { return };
+    let srgb = |c: u32| Profile::DisplayP3.convert_rgb(c, Profile::Srgb);
+    println!(
+        "a purple P3 #{purple:06X} (sRGB #D404F2): a CMYK canvas shows sRGB #{:06X}, its window sRGB #{:06X}",
+        srgb(canvas),
+        srgb(window)
+    );
+    let near = |a: u32, b: u32| [16, 8, 0].iter().all(|k| ((a >> k) & 0xFF).abs_diff((b >> k) & 0xFF) <= 6);
+    assert!(!near(canvas, purple), "the press prints the purple as it is: no test of it");
+    assert!(near(window, canvas), "the window shows #{window:06X}, the canvas #{canvas:06X}");
+    assert_eq!(rgb_window, purple, "an RGB canvas's window keeps its numbers");
+}
+
 /// Watches `s`'s canvas from a thread of its own until `done`: how long each take of it waited, at
 /// most (a touch on the app's thread waits so).
 fn watch_waits(
@@ -11031,9 +11126,11 @@ fn symmetry_chosen_in_the_guide_editor_assists_the_current_layer_at_done() {
     dot(20.0, 20.0);
     assert!(pixel(&s, 80, 20)[0] < 128 && pixel(&s, 80, 80)[0] < 128, "mirrored");
     assert_eq!(s.undo().as_deref(), Some("Paint stroke"));
-    assert_eq!(s.undo().as_deref(), Some("Drawing Assist on"));
-    assert!(!assisted(first));
+    // the guide and the layer's Drawing Assist, one step
+    assert_eq!(s.undo().as_deref(), Some("Edit Drawing Guide"));
+    assert!(!assisted(first) && s.guide().kind == GuideType::Grid);
     s.redo();
+    assert!(assisted(first) && s.guide().kind == GuideType::Symmetry);
     // a new layer: the editor opened on Symmetry shows it on; Cancel leaves the layer without it
     let new = s.add_layer();
     assert!(!s.guide().assisted);
@@ -12808,6 +12905,75 @@ fn a_stroke_relative_to_the_screen_is_as_wide_on_the_canvas_as_the_zoom_makes_it
     let grown = canvas - size;
     for (ink, across) in [(half, half_size), (twice, twice_size)] {
         assert!((ink - across - grown).abs() < 0.3, "{ink} {across} {grown}");
+    }
+}
+
+/// A dual brush's second waits for its stroke or not by how far across it is on the canvas (#554, see
+/// the canvas's `second_across`): relative to the screen, the same brush at the same size is twice as
+/// far across at half the zoom, so one a little too small to wait where a canvas pixel is a point
+/// waits there; relative to the canvas, it is as far across at both, and doesn't.
+#[test]
+fn a_dual_brush_s_second_waits_by_its_size_on_the_canvas_at_any_zoom() {
+    let from = procraft_gpu::Canvas::second_waits_from();
+    // whether its second waited, and how far across it was, at `zoom` points a canvas pixel
+    let drawn = |on_screen: bool, zoom: f32| {
+        let s = session(900, 900)?;
+        let (set, index) = {
+            let mut st = s.shared.lock();
+            if !st.gpu.as_ref()?.check_carry() {
+                eprintln!("skipped: no parts carried here");
+                return None;
+            }
+            let (i, j) = st
+                .library
+                .iter()
+                .enumerate()
+                .find_map(|(i, set)| Some((i, set.brushes.iter().position(|b| b.name == "Ironwood")?)))?;
+            let b = &mut st.library[i].brushes[j];
+            b.set_setting("rendering_mode", 1.0);
+            b.set_setting("dual_blend", 1.0);
+            let second = b.secondary.as_deref_mut().expect("Ironwood's second");
+            second.set_setting("rendering_mode", 1.0);
+            (second.min_size, second.max_size) = (1.0, 4.0 * from);
+            (i as u32, j as u32)
+        };
+        assert!(s.select_brush(set, index));
+        // its second three quarters of the least that waits across, relative to the canvas
+        let across = || {
+            let mut st = s.shared.lock();
+            let current = st.doc.current();
+            let (brush, style, _) = st.stroke_brush(ToolKind::Paint, current);
+            st.second_brush(ToolKind::Paint, current, &brush, &style).expect("a dual brush").2
+        };
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        for _ in 0..30 {
+            s.set_brush_size(0.5 * (lo + hi));
+            if across() < 0.75 * from { lo = 0.5 * (lo + hi) } else { hi = 0.5 * (lo + hi) }
+        }
+        s.set_brush_scaling(on_screen);
+        let per_point = s.shared.lock().display_scale;
+        s.view_gesture(450.0, 450.0, 0.0, 0.0, zoom * per_point / s.info().zoom, 0.0);
+        let scale = s.shared.lock().brush_scale();
+        let at = |i: usize| {
+            let x = 450.0 + (i as f32 * 6.0 - 60.0) * zoom;
+            PenSample { pressure: 0.8, ..sample(x, 450.0, i as f64 * 8.0) }
+        };
+        s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+        for i in 1..20 {
+            s.stroke_add(vec![at(i)]);
+        }
+        s.stroke_end(vec![at(20)]);
+        let _ = pixel(&s, 0, 0);
+        let waited = s.shared.lock().canvas.as_ref()?.second_waited().tiles > 0;
+        Some((across() * scale, waited))
+    };
+    for (on_screen, zoom, wide, waits) in
+        [(true, 1.0, 0.75, false), (true, 0.5, 1.5, true), (false, 1.0, 0.75, false), (false, 0.5, 0.75, false)]
+    {
+        let Some((across, waited)) = drawn(on_screen, zoom) else { return };
+        println!("relative to the screen {on_screen}, zoom {zoom}: {across:.0} px across, waited {waited}");
+        assert!((across / from - wide).abs() < 0.02, "{across} px across, the least that waits {from}");
+        assert_eq!(waited, waits, "relative to the screen {on_screen}, zoom {zoom}: {across} px across");
     }
 }
 
@@ -17584,7 +17750,7 @@ fn a_corpus_of_real_brush_files_imports_draws_and_round_trips() {
         let plugins = crate::Plugins::with_store(store.to_string_lossy().into_owned());
         let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "krita-brushes").unwrap().1;
         assert_eq!(plugins.install(packed.to_vec()), None);
-        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
+        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita tools").unwrap().id;
         assert!(plugins.set_on(id, true));
         plugins
     });
@@ -18193,7 +18359,7 @@ fn the_clone_source_held_on_locks_so_each_stroke_copies_from_there() {
 }
 
 /// Text as the tests draw it: Inter, black, at the canvas's top left.
-fn text_info(text: &str) -> crate::TextInfo {
+pub(crate) fn text_info(text: &str) -> crate::TextInfo {
     crate::TextInfo {
         text: text.to_owned(),
         font: "inter".to_owned(),
@@ -26973,7 +27139,7 @@ fn gpu_mappings() -> Option<usize> {
     if !cfg!(target_os = "android") {
         return None;
     }
-    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let maps = crate::device::proc_file("self/maps")?;
     Some(maps.lines().filter(|line| line.contains("kgsl")).count())
 }
 
@@ -28291,6 +28457,12 @@ impl crate::frame_loop::Screen for TestScreen {
 
     fn refreshes(&mut self, _drawing: bool) -> Option<crate::pacing::Timeline> {
         self.refreshes.map(|t| crate::pacing::Timeline { told: std::time::Instant::now(), ..t })
+    }
+
+    /// (a refresh and 2 ms after a latch, where the refreshes are told, as a tablet's compositor
+    /// shows what it took)
+    fn shows_after(&mut self) -> Option<std::time::Duration> {
+        self.refreshes.map(|t| t.period + std::time::Duration::from_millis(2))
     }
 }
 

@@ -379,12 +379,17 @@ impl MakesPackages for SharePackages {
             return s.export_package_when(path, seed, time_lapse, true).map_err(|e| e.to_string());
         }
         let s = CanvasSession::open(dir.to_string_lossy().into_owned()).map_err(|e| e.to_string())?;
-        if !s.prepare_offscreen() {
-            return Err("there is no GPU to make the package with".to_owned());
+        // (not beside another canvas that isn't shown, nor as an artwork opens: called off then, for
+        // another time)
+        let called_off = || s.shared.exports.called_off();
+        let Some(turn) = s.offscreen_turn(crate::canvas_turns::For::Folder) else { return Ok(false) };
+        if !s.prepare_in(turn) {
+            let why = "there is no GPU to make the package with"; // i18n: literal
+            return if called_off() { Ok(false) } else { Err(why.to_owned()) };
         }
         let made = s.export_package_when(path, seed, time_lapse, false).map_err(|e| e.to_string());
         s.release_canvas();
-        made
+        if called_off() { Ok(false) } else { made }
     }
 }
 
@@ -1134,7 +1139,9 @@ pub(crate) fn find_artwork(root: &Path, id: &str) -> Option<PathBuf> {
     std::fs::read_dir(root)
         .ok()?
         .filter_map(Result::ok)
-        .map(|e| e.path().join(id))
+        .map(|e| e.path())
+        .filter(|d| !crate::gallery::is_deleted(d))
+        .map(|d| d.join(id))
         .find(|d| d.join("artwork.json").is_file())
 }
 

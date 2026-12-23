@@ -168,8 +168,16 @@ pub enum ReadBrushes {
     /// A set of their own at the top of the library (a set file's, or another app's brushes),
     /// called `name` ("Imported" if that is blank); another app's with its file (its name, if
     /// known, and where its bytes are), for a plugin's brush engine to make brushes of too; and
-    /// what to say of them once they come in with no engine's making them (see [`ibis_note`]).
-    Set { name: String, brushes: Vec<Brush>, file: Option<(String, BrushFileBytes)>, note: Option<String> },
+    /// what to say of them once they come in with no engine's making them (see [`ibis_note`]); and
+    /// what of the file couldn't be read, said however they come in (a picture's QR codes seen but
+    /// not read, see [`missed_said`]).
+    Set {
+        name: String,
+        brushes: Vec<Brush>,
+        file: Option<(String, BrushFileBytes)>,
+        note: Option<String>,
+        missed: Option<String>,
+    },
     /// One brush, at the top of the "Imported" set.
     One(Box<Brush>),
     /// A file of ours from before (a set, or a brush for the set shown), as its text.
@@ -209,6 +217,7 @@ fn read_ours(bytes: &[u8]) -> Option<ReadBrushes> {
             brushes: files.iter().map(brush_from).collect(),
             file: None,
             note: None,
+            missed: None,
         });
     }
     Some(ReadBrushes::One(Box::new(brush_from(&brushfile::read(bytes)?))))
@@ -218,9 +227,18 @@ fn read_ours(bytes: &[u8]) -> Option<ReadBrushes> {
 /// called `name` unless the file names its own, the file called `file_name` if that is known;
 /// none if it holds none.
 fn read_other(bytes: &[u8], name: String, file_name: &str) -> Option<ReadBrushes> {
-    let (name, brushes, note) = other_brushes(bytes, name)?;
+    read_other_saying(bytes, name, file_name).ok()
+}
+
+/// The same, or why it holds none if that is worth saying (a picture's QR codes that aren't
+/// brushes, or couldn't be read).
+fn read_other_saying(bytes: &[u8], name: String, file_name: &str) -> Result<ReadBrushes, Option<String>> {
+    let (name, brushes, note, missed) = other_brushes(bytes, name)?;
+    if brushes.is_empty() {
+        return Err(None);
+    }
     let file = Some((file_name.to_owned(), BrushFileBytes::Memory(bytes.into())));
-    (!brushes.is_empty()).then_some(ReadBrushes::Set { name, brushes, file, note })
+    Ok(ReadBrushes::Set { name, brushes, file, note, missed })
 }
 
 /// The brushes in a file the user chose, called `file_name` (if known), as
@@ -228,6 +246,11 @@ fn read_other(bytes: &[u8], name: String, file_name: &str) -> Option<ReadBrushes
 /// says so (see [`OTHER_BRUSH_EXTENSIONS`]); else ours (a brush or set file, or one of ours from
 /// before), then another app's told apart by its contents. None if the file holds none.
 pub fn read_any_brushes(bytes: &[u8], file_name: Option<String>) -> Option<ReadBrushes> {
+    read_any_brushes_saying(bytes, file_name).ok()
+}
+
+/// The same, or why the file holds none if that is worth saying (see [`read_other_saying`]).
+fn read_any_brushes_saying(bytes: &[u8], file_name: Option<String>) -> Result<ReadBrushes, Option<String>> {
     let name = file_name.unwrap_or_default();
     let stem = name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem).trim().to_owned();
     let other = name
@@ -237,25 +260,28 @@ pub fn read_any_brushes(bytes: &[u8], file_name: Option<String>) -> Option<ReadB
     let library = name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(brushlibrary::EXTENSION))
         || procraft_engine::zip::ZipReader::new(bytes).is_some_and(|zip| brushlibrary::is_library(zip.names()));
     if library && let Some(read) = read_library(bytes, stem.clone()) {
-        return Some(read);
+        return Ok(read);
     }
     if other {
         // (one the app reads no brush from still comes, for the brush engines of plugins on: a
         // bundle of brushes only one of them draws)
         let file = Some((name.clone(), BrushFileBytes::Memory(bytes.into())));
-        return read_other(bytes, stem.clone(), &name).or(Some(ReadBrushes::Set {
+        return Ok(read_other(bytes, stem.clone(), &name).unwrap_or(ReadBrushes::Set {
             name: stem,
             brushes: Vec::new(),
             file,
             note: None,
+            missed: None,
         }));
     }
-    read_ours(bytes)
-        .or_else(|| {
-            let text = std::str::from_utf8(bytes).ok().filter(|t| crate::brush_library::is_brush_text(t))?;
-            Some(ReadBrushes::Text(text.to_owned()))
-        })
-        .or_else(|| read_other(bytes, if stem.is_empty() { IMPORTED.into() } else { stem }, &name))
+    let ours = read_ours(bytes).or_else(|| {
+        let text = std::str::from_utf8(bytes).ok().filter(|t| crate::brush_library::is_brush_text(t))?;
+        Some(ReadBrushes::Text(text.to_owned()))
+    });
+    match ours {
+        Some(read) => Ok(read),
+        None => read_other_saying(bytes, if stem.is_empty() { IMPORTED.into() } else { stem }, &name),
+    }
 }
 
 impl CanvasSession {
@@ -355,7 +381,7 @@ impl BrushEngines {
         limits: crate::plugin_run::ImportLimits,
     ) -> ReadBrushes {
         match (read, &self.0) {
-            (ReadBrushes::Set { name, mut brushes, file: Some((file_name, bytes)), note }, Some(hooks)) => {
+            (ReadBrushes::Set { name, mut brushes, file: Some((file_name, bytes)), note, missed }, Some(hooks)) => {
                 reading.told(None);
                 reading.engine_starts(&bytes);
                 let made = crate::plugin_brushes::make_brushes_following(
@@ -376,23 +402,45 @@ impl BrushEngines {
                     reading.told(Some(if cancelled {
                         (None, crate::tr(IMPORT_CANCELLED).to_owned())
                     } else {
-                        match trouble {
+                        let (title, said) = match trouble {
                             Some((label, why)) => trouble_notice(&label, why, made.pack),
-                            None => (None, brushes_notice(brushes.len(), built_in)),
-                        }
+                            // (with more to say than passes by: an alert, under the engine's name)
+                            None => match made.said {
+                                Some((label, words)) => {
+                                    let came = brushes_notice(brushes.len(), built_in);
+                                    (Some(label), format!("{came}\n\n{words}"))
+                                }
+                                None => (None, brushes_notice(brushes.len(), built_in)),
+                            },
+                        };
+                        (title, and_missed(Some(said), missed).unwrap_or_default())
                     }));
-                } else if let Some(note) = note {
+                } else {
                     // no engine on reads it: what the app's own reading left out, said once
-                    reading.told(Some((None, note)));
+                    let title = note.as_ref().map(|_| crate::tr(IBIS_NOTE_TITLE).to_owned());
+                    if let Some(said) = and_missed(note, missed) {
+                        reading.told(Some((title, said)));
+                    }
                 }
-                ReadBrushes::Set { name, brushes, file: None, note: None }
+                ReadBrushes::Set { name, brushes, file: None, note: None, missed: None }
             }
-            (ReadBrushes::Set { name, brushes, file, note: Some(note) }, _) => {
-                reading.told(Some((None, note)));
-                ReadBrushes::Set { name, brushes, file, note: None }
+            (ReadBrushes::Set { name, brushes, file, note, missed }, _) if note.is_some() || missed.is_some() => {
+                let title = note.as_ref().map(|_| crate::tr(IBIS_NOTE_TITLE).to_owned());
+                if let Some(said) = and_missed(note, missed) {
+                    reading.told(Some((title, said)));
+                }
+                ReadBrushes::Set { name, brushes, file, note: None, missed: None }
             }
             (read, _) => read,
         }
+    }
+}
+
+/// What an import says (`said`), then what of its file couldn't be read (`missed`), if anything.
+fn and_missed(said: Option<String>, missed: Option<String>) -> Option<String> {
+    match (said, missed) {
+        (Some(said), Some(missed)) => Some(format!("{said} {missed}")),
+        (said, missed) => said.or(missed),
     }
 }
 
@@ -666,7 +714,7 @@ pub fn read_brushes_from(
             }
             let brushes: Vec<Brush> = made.into_iter().flatten().flatten().collect();
             if !brushes.is_empty() {
-                return Some(ReadBrushes::Set { name: set_name, brushes, file: None, note: None });
+                return Some(ReadBrushes::Set { name: set_name, brushes, file: None, note: None, missed: None });
             }
         }
         if let Some(file) = brushfile::read_zip(&zip) {
@@ -679,18 +727,28 @@ pub fn read_brushes_from(
     // another app's, or one of ours from before (its text): read whole; what a plugin's brush
     // engine makes of it is read from the file again as it is handed over, so it isn't held twice
     let bytes = std::fs::read(path).ok()?;
-    let Some(read) = read_any_brushes(&bytes, file_name) else {
-        // a picture none of whose codes could be read (or that shows none) says so
-        if is_picture(&bytes) {
-            reading.told(Some((None, crate::tr(NO_QR_CODES).to_owned())));
+    let read = match read_any_brushes_saying(&bytes, file_name) {
+        Ok(read) => read,
+        Err(why) => {
+            // a picture none of whose codes could be read as a brush (or that shows none) says so,
+            // and why when it can tell
+            if is_picture(&bytes) {
+                reading.told(Some((None, why.unwrap_or_else(|| crate::tr(NO_QR_CODES).to_owned()))));
+            } else if is_unread_picture(&bytes) {
+                reading.told(Some((None, crate::tr(UNREAD_PICTURE).to_owned())));
+            }
+            return None;
         }
-        return None;
     };
     drop(bytes);
     Some(match read {
-        ReadBrushes::Set { name, brushes, file: Some((file_name, _)), note } => {
-            ReadBrushes::Set { name, brushes, file: Some((file_name, BrushFileBytes::Disk(path.to_owned()))), note }
-        }
+        ReadBrushes::Set { name, brushes, file: Some((file_name, _)), note, missed } => ReadBrushes::Set {
+            name,
+            brushes,
+            file: Some((file_name, BrushFileBytes::Disk(path.to_owned()))),
+            note,
+            missed,
+        },
         read => read,
     })
 }
@@ -1090,61 +1148,125 @@ pub(crate) fn fitted_at(t: &procraft_engine::abr::AbrTip, n: usize) -> Vec<u8> {
     out
 }
 
-/// The brushes in another app's file, with the set's name (a bundle's own, else `name`).
-fn other_brushes(bytes: &[u8], name: String) -> Option<(String, Vec<Brush>, Option<String>)> {
+/// The brushes in another app's file, with the set's name (a bundle's own, else `name`), what to say
+/// of them once they come in with no engine's making them and what of the file couldn't be read
+/// (see [`ReadBrushes::Set`]); or why it holds none, if that is worth saying (a picture's QR codes,
+/// see [`ibis_brushes`]).
+#[allow(clippy::type_complexity)]
+fn other_brushes(
+    bytes: &[u8],
+    name: String,
+) -> Result<(String, Vec<Brush>, Option<String>, Option<String>), Option<String>> {
     use procraft_engine::krita;
     // each made a brush side by side (a big tip takes a while), in their order
     fn each<T: Sync>(items: &[T], f: impl Fn(&T) -> Brush + Sync) -> Vec<Brush> {
         procraft_engine::par::side_by_side(items, f).into_iter().flatten().collect()
     }
     if let Some(brushes) = procraft_engine::abr::read_brushes(bytes) {
-        return Some((name, each(&brushes, abr_brush), None));
+        return Ok((name, each(&brushes, abr_brush), None, None));
     }
     if let Some(tips) = procraft_engine::gbr::read(bytes) {
-        return Some((name, each(&tips, tip_brush), None));
+        return Ok((name, each(&tips, tip_brush), None, None));
     }
     if let Some(g) = procraft_engine::gbr::read_generated(bytes) {
-        return Some((name, vec![generated_brush(&g)], None));
+        return Ok((name, vec![generated_brush(&g)], None, None));
     }
     if let Some((title, presets)) = krita::read_bundle(bytes) {
         let name = if title.trim().is_empty() { name } else { title };
         // each preset's pictures decoded only once they fit in memory beside the others' (#548)
         let made = |k: &krita::KritaBrush| procraft_engine::par::holding(krita_decoding_bytes(k), || krita_brush(k));
-        return Some((name, each(&presets, made), None));
+        return Ok((name, each(&presets, made), None, None));
     }
     if let Some(brushes) = procraft_engine::csp::read(bytes) {
-        return Some((name, each(&brushes, csp_brush), None));
+        return Ok((name, each(&brushes, csp_brush), None, None));
     }
     // a preset alone has only the pictures it holds itself (newer ones do): one it only names (one
     // that came with Krita) comes round
     if let Some(preset) = krita::read_preset(bytes, &|_| None) {
-        return Some((name, vec![krita_brush(&preset)], None));
+        return Ok((name, vec![krita_brush(&preset)], None, None));
     }
     // a picture of ibisPaint brushes' QR codes
-    let (brushes, note) = ibis_brushes(bytes)?;
-    Some((name, brushes, note))
+    let (brushes, note, missed) = ibis_brushes(bytes)?;
+    Ok((name, brushes, note, missed))
 }
 
 /// What a picture none of whose QR codes could be read as a brush says.
 pub const NO_QR_CODES: &str = crate::message!("No brush QR codes could be read in this picture.");
 
-/// Whether `bytes` are a picture the app reads codes in (a PNG or a JPEG), by how they start.
+/// Whether `bytes` are a picture the app reads codes in (a PNG, a JPEG, a WebP, a GIF or a BMP),
+/// by how they start.
 fn is_picture(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[0xff, 0xd8, 0xff])
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[0xff, 0xd8, 0xff]) || web_picture(bytes).is_some()
 }
+
+/// Whether `bytes` are a picture of a kind the app reads no codes in (HEIC or AVIF, as phones take
+/// photos; TIFF), by how they start.
+fn is_unread_picture(bytes: &[u8]) -> bool {
+    let brand = bytes.get(8..12).unwrap_or_default();
+    (bytes.get(4..8) == Some(b"ftyp")
+        && [b"heic", b"heix", b"hevc", b"heim", b"heis", b"mif1", b"msf1", b"avif", b"avis"]
+            .iter()
+            .any(|b| brand == *b))
+        || bytes.starts_with(b"II*\x00")
+        || bytes.starts_with(b"MM\x00*")
+}
+
+/// What a picture of a kind the app reads no codes in says.
+pub const UNREAD_PICTURE: &str = crate::message!(
+    "QR codes can't be read in pictures of this kind. Save it as a PNG or JPEG picture and import that."
+);
 
 /// What an ibisPaint brush without a name of its own is called (in the app, its base brush's name,
 /// which isn't in its code).
 const IBIS_UNNAMED: &str = crate::message!("Untitled Brush");
 
 /// The brushes in a picture of ibisPaint brushes' QR codes (see [`procraft_engine::ibis`]), in the
-/// order the codes are read, and what to say of what they use that our engine leaves out (see
-/// [`ibis_note`]); none if it is no picture, or shows none.
-fn ibis_brushes(bytes: &[u8]) -> Option<(Vec<Brush>, Option<String>)> {
-    let (w, h, channels, pixels) = decode_picture(bytes)?;
+/// order the codes are read, what to say of what they use that our engine leaves out (see
+/// [`ibis_note`]) and of codes it shows that couldn't be read (see [`missed_said`]). If it shows no
+/// brush: why, in plain words (see [`no_brushes_said`]); nothing to say if it is no picture.
+#[allow(clippy::type_complexity)]
+fn ibis_brushes(bytes: &[u8]) -> Result<(Vec<Brush>, Option<String>, Option<String>), Option<String>> {
+    let Some((w, h, channels, pixels)) = decode_shared_picture(bytes) else { return Err(None) };
     let grey: Vec<u8> = pixels.chunks_exact(channels.max(1)).map(lightness_on_white).collect();
-    let brushes = procraft_engine::ibis::read_picture(w, h, &grey);
-    (!brushes.is_empty()).then(|| (brushes.iter().map(ibis_brush).collect(), ibis_note(&brushes)))
+    drop(pixels);
+    let read = procraft_engine::ibis::read_picture_codes(w, h, &grey);
+    if read.brushes.is_empty() {
+        return Err(Some(no_brushes_said(read.others, read.unread)));
+    }
+    Ok((read.brushes.iter().map(ibis_brush).collect(), ibis_note(&read.brushes), missed_said(read.unread)))
+}
+
+/// What a picture that shows no brush QR code says: that its codes couldn't be read (`unread` of
+/// them, their corner marks seen), that they aren't brushes' (`others` read: a link, a colour
+/// palette or any other text), or that none could be read.
+fn no_brushes_said(others: usize, unread: usize) -> String {
+    match (unread, others) {
+        (1, _) => crate::tr("This picture shows a QR code that couldn't be read. Try a sharper, larger picture of it.")
+            .to_owned(),
+        (2.., _) => crate::trf(
+            "This picture shows {0} QR codes that couldn't be read. Try a sharper, larger picture of them.",
+            &[("0", &unread)],
+        ),
+        (0, 1) => crate::tr("The QR code in this picture isn't a brush QR code.").to_owned(),
+        (0, 2..) => crate::tr("The QR codes in this picture aren't brush QR codes.").to_owned(),
+        (0, 0) => crate::tr(NO_QR_CODES).to_owned(),
+    }
+}
+
+/// What a picture whose brushes came in says of the `unread` more QR codes it shows (their corner
+/// marks seen) that couldn't be read; none if there are none.
+fn missed_said(unread: usize) -> Option<String> {
+    match unread {
+        0 => None,
+        1 => Some(
+            crate::tr("1 more QR code in this picture couldn't be read. Try a sharper, larger picture of it.")
+                .to_owned(),
+        ),
+        _ => Some(crate::trf(
+            "{0} more QR codes in this picture couldn't be read. Try a sharper, larger picture of them.",
+            &[("0", &unread)],
+        )),
+    }
 }
 
 /// What of an ibisPaint brush our engine doesn't draw, as its plugin does, in plain words: its type
@@ -1173,8 +1295,15 @@ fn ibis_left_out(i: &procraft_engine::ibis::IbisBrush) -> Vec<&'static str> {
 /// An ibisPaint brush's switch: its particles scattered.
 const IBIS_SCATTER: u32 = 1 << 16;
 
-/// What a picture's ibisPaint brushes use that our engine leaves out (see [`ibis_left_out`]), said
-/// once for them all, with how to draw them as made; none if they use none of it.
+/// The title [`ibis_note`] is said under.
+const IBIS_NOTE_TITLE: &str = crate::message!("Drawn by the built-in reader");
+
+/// What a picture's ibisPaint brushes come in as with no engine of theirs on, said once for them
+/// all, with how to draw them as made: what they use that our engine leaves out (see
+/// [`ibis_left_out`]); using none of it, that the built-in reader drew them on its own round tip
+/// (their base brush's own tip isn't in their code). Said with [`IBIS_NOTE_TITLE`], as an alert:
+/// passing by under the top bar, or not said at all for brushes using none of it, a brush came in
+/// as a hard round one and nothing said why (Discord).
 fn ibis_note(brushes: &[procraft_engine::ibis::IbisBrush]) -> Option<String> {
     let each: Vec<Vec<&str>> = brushes.iter().map(ibis_left_out).collect();
     let using = each.iter().filter(|l| !l.is_empty()).count();
@@ -1186,7 +1315,9 @@ fn ibis_note(brushes: &[procraft_engine::ibis::IbisBrush]) -> Option<String> {
     }
     let features = all.join(", ");
     let note = match (using, brushes.len()) {
-        (0, _) => return None,
+        (_, 0) => return None,
+        (0, 1) => crate::tr("The built-in reader drew this brush on a round tip of its own.").to_owned(),
+        (0, _) => crate::tr("The built-in reader drew these brushes on a round tip of its own.").to_owned(),
         (1, 1) => {
             crate::trf("The built-in reader only approximates these settings in this brush: {0}.", &[("0", &features)])
         }
@@ -1205,7 +1336,7 @@ fn ibis_note(brushes: &[procraft_engine::ibis::IbisBrush]) -> Option<String> {
     };
     Some(format!(
         "{note} {}",
-        crate::tr("Turn on ibisPaint brushes in Prefs › Plugins to use their original settings.")
+        crate::tr("Turn on ibisPaint brushes in Actions › Plugins to use their original settings.")
     ))
 }
 
@@ -1229,14 +1360,18 @@ fn lightness_on_white(px: &[u8]) -> u8 {
 /// from 14.0), its ends thinning and fading (over our pen's own lengths), its jitter and its
 /// colour's jitter (brightness above 0 lighter, below darker) come as ours, and speed thins it
 /// (the code's below 0, thinner when faster). A stroke thicker or more opaque at an end than in its
-/// middle is as its middle there. Left out: its angle (our tip is round), its blur, a water or
-/// double brush's mixing and second colour (it paints as a plain one), a blend mode other than
-/// normal, its particles and its on/off switches.
+/// middle is as its middle there. Its blur in a stroke's middle softens our tip as far (its blur
+/// at the ends, its blur shape and what moves its blur are left out). A Watercolor brush's colour mix,
+/// wetness and dragging are wet paint's that keeps its body (see `wet_body`). Left out: its angle
+/// (our tip is round), a double brush's second colour (it paints as a plain one), a blend mode other
+/// than normal, its particles and its on/off switches.
 fn ibis_brush(i: &procraft_engine::ibis::IbisBrush) -> Brush {
     use procraft_engine::brush::{SIZE_CURVE, Taper};
     use procraft_engine::geom::Vec2;
     let name = if i.name.trim().is_empty() { crate::tr(IBIS_UNNAMED).to_owned() } else { i.name.trim().to_owned() };
     let mut b = Brush { name, ..Brush::round_pen() };
+    // blurred, the tip is as soft (fully blurred, soft to its middle): a soft brush came in hard
+    b.hardness *= 1.0 - i.blur[1].clamp(0.0, 1.0);
     // (the spacing first: it sets how big it may be)
     b.spacing = Brush::spacing_within_reach(i.spacing);
     b.max_size = i.max_thickness.max(i.thickness).clamp(0.5, b.most_size() * b.size_unit());
@@ -1287,6 +1422,19 @@ fn ibis_brush(i: &procraft_engine::ibis::IbisBrush) -> Brush {
         if amount > 0.0 {
             b.set_setting(key, amount);
         }
+    }
+    // a Watercolor brush mixes in what lies under it (#627: a blending brush painted its colour
+    // plainly): each stamp lays its own colour as far as its colour mix leaves, the rest what it
+    // carries, which it keeps from stamp to stamp as far as its dragging says; its wetness thins it
+    let [mix, wetness, drag] = i.water.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+    if i.kind == procraft_engine::ibis::IbisKind::Water && (mix > 0.0 || wetness > 0.0) {
+        // (our fresh paint is what the dilution leaves to the 2.4, our pull the control to the 1/8;
+        // some dilution is what makes a brush wet)
+        b.set_setting("wet_dilution", (1.0 - (1.0 - mix).powf(1.0 / 2.4)).max(1e-3));
+        b.set_setting("wet_pull", drag.powi(8));
+        b.set_setting("wet_body", 1.0);
+        b.set_setting("wet_thins", wetness);
+        b.set_setting("rendering_mode", 5.0);
     }
     let [hue, saturation, brightness] = i.colour_jitter;
     for (key, amount) in [
@@ -2676,6 +2824,39 @@ pub(crate) fn decode_picture(bytes: &[u8]) -> Option<(usize, usize, usize, Vec<u
     decode_png(bytes).or_else(|| decode_jpeg(bytes))
 }
 
+/// A picture QR codes are read in: a PNG or a JPEG (see [`decode_picture`]), or one as pictures
+/// saved from the web or sent on often are (see [`decode_web_picture`]).
+pub(crate) fn decode_shared_picture(bytes: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
+    decode_picture(bytes).or_else(|| decode_web_picture(bytes))
+}
+
+/// A WebP, a GIF (its first frame) or a BMP: its pixels as [`decode_picture`] gives them, four
+/// samples a pixel.
+fn decode_web_picture(bytes: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
+    let format = web_picture(bytes)?;
+    let reader = || image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    // a small file can claim a picture of gigabytes
+    let (w, h) = reader().into_dimensions().ok()?;
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 || w.checked_mul(h)?.checked_mul(4)? > MOST_PNG_BYTES {
+        return None;
+    }
+    Some((w, h, 4, reader().decode().ok()?.into_rgba8().into_raw()))
+}
+
+/// Whether `bytes` are a WebP, a GIF or a BMP, by how they start: which.
+fn web_picture(bytes: &[u8]) -> Option<image::ImageFormat> {
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some(image::ImageFormat::WebP)
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(image::ImageFormat::Gif)
+    } else if bytes.starts_with(b"BM") && bytes.len() > 26 {
+        Some(image::ImageFormat::Bmp)
+    } else {
+        None
+    }
+}
+
 fn decode_jpeg(bytes: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
     let reader = || image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
     // a small file can claim a picture of gigabytes
@@ -2708,7 +2889,8 @@ fn picture_size(bytes: &[u8]) -> Option<(usize, usize, usize)> {
         let samples = if matches!(bytes.get(25), Some(0 | 4)) { 2 } else { 4 };
         return Some((word(16)? as usize, word(20)? as usize, samples));
     }
-    let reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+    let format = web_picture(bytes).unwrap_or(image::ImageFormat::Jpeg);
+    let reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     let (w, h) = reader.into_dimensions().ok()?;
     Some((w as usize, h as usize, 4))
 }
@@ -5422,6 +5604,70 @@ mod tests {
         assert_eq!(set_of(read_any_brushes(&jpeg, Some("photo.jpg".into()))).1, named);
     }
 
+    /// A picture of brush codes saved from the web or sent on as a WebP, a GIF or a BMP comes in as
+    /// a PNG does, and plugins' engines decode it as the app does; a photo of a kind the app reads
+    /// no codes in (HEIC) says so, and how to bring it in (#572).
+    #[test]
+    fn a_picture_saved_from_the_web_comes_in_and_one_the_app_cant_read_says_so() {
+        let (sketch, manga) = (ibis_code(IBIS_SKETCH_PENCIL), ibis_code(IBIS_MANGA_LINEART));
+        let (w, h, grey) = ibis_picture(&[&sketch, &manga]);
+        let named = ["Sketch Pencil", "manga lineart (pen pressure)\u{2728}"];
+        let rgb: Vec<u8> = grey.iter().flat_map(|&v| [v, v, v]).collect();
+        for (format, name) in [
+            (image::ImageFormat::WebP, "saved.webp"),
+            (image::ImageFormat::Gif, "sent.gif"),
+            (image::ImageFormat::Bmp, "old.bmp"),
+        ] {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbImage::from_raw(w, h, rgb.clone()).unwrap().write_to(&mut bytes, format).unwrap();
+            let bytes = bytes.into_inner();
+            assert_eq!(set_of(read_any_brushes(&bytes, Some(name.into()))).1, named, "{name}");
+            // the plugins' engines decode it as the app does
+            let (dw, dh, rgba) = crate::plugin_commands::decoded_image(&bytes).unwrap();
+            assert_eq!((dw, dh, rgba.len()), (w, h, (w * h * 4) as usize), "{name}");
+        }
+        // a phone's HEIC photo: no codes read in it, and it says what to do
+        let dir = std::env::temp_dir().join(format!("procraft-heic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = dir.join("photo.heic");
+        std::fs::write(&photo, b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic\x00\x00\x00\x00").unwrap();
+        let reading = BrushFileReading::default();
+        assert!(read_brushes_from(&photo, Some("photo.heic".into()), &reading).is_none());
+        assert_eq!(reading.notice().as_deref(), Some(UNREAD_PICTURE));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With `IBIS_CORPUS=<folder>`: pictures of brush QR codes people shared, kept outside the
+    /// repository, and its `counts.tsv` (a picture's file name, a tab, how many brushes it brings, a
+    /// line each). Each picture is read as an import reads it, and none may bring fewer brushes than
+    /// it says; what each brings, and how many codes it shows that couldn't be read, is printed.
+    #[test]
+    fn shared_pictures_bring_their_brushes() {
+        let Some(dir) = std::env::var_os("IBIS_CORPUS").map(std::path::PathBuf::from) else { return };
+        let counts = std::fs::read_to_string(dir.join("counts.tsv")).unwrap();
+        let (mut want, mut got, mut short) = (0, 0, Vec::new());
+        for line in counts.lines() {
+            let mut fields = line.split('\t');
+            let (Some(name), Some(n)) = (fields.next(), fields.next().and_then(|n| n.trim().parse::<usize>().ok()))
+            else {
+                continue;
+            };
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            let (read, said) = match ibis_brushes(&bytes) {
+                Ok((brushes, _, missed)) => (brushes.len(), missed),
+                Err(why) => (0, why),
+            };
+            println!("{name}\t{read} of {n}\t{}", said.unwrap_or_default());
+            want += n;
+            got += read.min(n);
+            if read < n {
+                short.push(format!("{name}: {read} of {n}"));
+            }
+        }
+        println!("shared pictures: {got} of {want} brushes");
+        assert!(short.is_empty(), "{short:?}");
+    }
+
     #[test]
     fn a_picture_without_ibis_brushes_codes_brings_none() {
         let white = sized_gray_png(64, 64, &[255; 64 * 64]);
@@ -5498,6 +5744,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `picture` (as [`ibis_picture`] draws it) with code `k`'s middle blacked out, a band 14 modules
+    /// high right across it: its corner marks still show, but it can't be read.
+    fn ibis_blotted((w, h, mut grey): (u32, u32, Vec<u8>), codes: &[&[u8]], k: usize) -> (u32, u32, Vec<u8>) {
+        let (scale, margin) = (4, 16);
+        let width = |c: &[u8]| qrcode::QrCode::with_error_correction_level(c, qrcode::EcLevel::M).unwrap().width();
+        let side = codes.iter().map(|c| width(c)).max().unwrap() * scale;
+        let n = width(codes[k]);
+        let left = margin + k * (side + margin);
+        for y in margin + (n / 2 - 7) * scale..margin + (n / 2 + 7) * scale {
+            grey[y * w as usize + left..y * w as usize + left + n * scale].fill(0);
+        }
+        (w, h, grey)
+    }
+
+    /// A picture's QR codes that don't come in as brushes say why, plainly (#572): a code of
+    /// something else (a link) isn't a brush's; a code whose corner marks show but that can't be
+    /// read couldn't be read; and beside brushes that came in, such a code is said after them.
+    #[test]
+    fn a_picture_says_why_a_code_in_it_didnt_come_in_as_a_brush() {
+        let dir = std::env::temp_dir().join(format!("procraft-why-codes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let said = |name: &str, (w, h, grey): (u32, u32, Vec<u8>)| {
+            let path = dir.join(name);
+            std::fs::write(&path, sized_gray_png(w, h, &grey)).unwrap();
+            let reading = BrushFileReading::default();
+            let read = read_brushes_from(&path, Some(name.into()), &reading)
+                .map(|read| BrushEngines::of(None).make_following(read, &reading));
+            (read.map(|read| set_of(Some(read)).1), reading.notice())
+        };
+        let link: &[u8] = b"https://example.com/";
+        assert_eq!(
+            said("link.png", ibis_picture(&[link])),
+            (None, Some("The QR code in this picture isn't a brush QR code.".to_owned()))
+        );
+        let palette: &[u8] = b"IPCP\x00\x02";
+        assert_eq!(
+            said("two.png", ibis_picture(&[link, palette])),
+            (None, Some("The QR codes in this picture aren't brush QR codes.".to_owned()))
+        );
+        let (xd, sketch) = (ibis_code(IBIS_XD_LINE), ibis_code(IBIS_SKETCH_PENCIL));
+        let one: [&[u8]; 1] = [&sketch];
+        assert_eq!(
+            said("blotted.png", ibis_blotted(ibis_picture(&one), &one, 0)),
+            (
+                None,
+                Some(
+                    "This picture shows a QR code that couldn't be read. Try a sharper, larger picture of it."
+                        .to_owned()
+                )
+            )
+        );
+        let two: [&[u8]; 2] = [&xd, &sketch];
+        assert_eq!(
+            said("one-blotted.png", ibis_blotted(ibis_picture(&two), &two, 1)),
+            (
+                Some(vec!["XD Line".to_owned()]),
+                Some(
+                    "The built-in reader drew this brush on a round tip of its own. \
+                     Turn on ibisPaint brushes in Actions › Plugins to use their original settings. \
+                     1 more QR code in this picture couldn't be read. Try a sharper, larger picture of it."
+                        .to_owned()
+                )
+            )
+        );
+        // and a picture whose codes all come in says nothing of the kind
+        let (names, notice) = said("both.png", ibis_picture(&two));
+        assert_eq!(names, Some(vec!["XD Line".to_owned(), "Sketch Pencil".to_owned()]));
+        assert!(!notice.unwrap_or_default().contains("couldn't be read"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn what_an_ibis_brush_uses_that_our_engine_leaves_out_is_said_once_for_a_picture() {
         use procraft_engine::ibis::IbisKind;
@@ -5536,18 +5853,36 @@ mod tests {
             "{note}"
         );
         assert!(
-            note.ends_with("Turn on ibisPaint brushes in Prefs › Plugins to use their original settings."),
+            note.ends_with("Turn on ibisPaint brushes in Actions › Plugins to use their original settings."),
             "{note}"
         );
-        // no engine reading it: said when the brushes come in
+        // no engine reading it: said when the brushes come in, under its title (an alert)
         let reading = BrushFileReading::default();
         let made = BrushEngines::of(None).make_following(read, &reading);
         assert_eq!(reading.notice(), Some(note));
+        assert_eq!(reading.notice_title().as_deref(), Some("Drawn by the built-in reader"));
         assert!(matches!(made, ReadBrushes::Set { note: None, .. }));
-        // a picture of the plain one alone says nothing
+        // Discord: a picture of the plain one alone (its base brush's own tip, no blur) came in as
+        // a hard round brush and said nothing; it says the built-in reader drew it, and how to
+        // draw it as made
         let (w, h, grey) = ibis_picture(&[&xd]);
-        let read = read_any_brushes(&sized_gray_png(w, h, &grey), Some("one.png".into()));
-        assert!(matches!(read, Some(ReadBrushes::Set { note: None, .. })));
+        let read = read_any_brushes(&sized_gray_png(w, h, &grey), Some("one.png".into())).unwrap();
+        let reading = BrushFileReading::default();
+        BrushEngines::of(None).make_following(read, &reading);
+        assert_eq!(
+            reading.notice().as_deref(),
+            Some(
+                "The built-in reader drew this brush on a round tip of its own. \
+                 Turn on ibisPaint brushes in Actions › Plugins to use their original settings."
+            )
+        );
+        assert_eq!(reading.notice_title().as_deref(), Some("Drawn by the built-in reader"));
+        // two plain ones
+        let plain = procraft_engine::ibis::read_code(&xd).unwrap();
+        assert!(ibis_note(&[plain.clone(), plain]).is_some_and(|n| n.starts_with(
+            "The built-in reader drew these brushes on a round tip of its own. Turn on ibisPaint brushes"
+        )));
+        assert_eq!(ibis_note(&[]), None);
     }
 
     /// With `IBIS_KNOWN=<folder>` (see `procraft_engine::ibis`'s known exports test), each export of
@@ -5645,6 +5980,8 @@ mod tests {
         i.colour_jitter = [0.7, 0.41, -0.59];
         i.blur = [0.31, 0.5, 0.7];
         let b = ibis_brush(&i);
+        // blurred half way in its middle: half as hard as the round tip (a soft brush came in hard)
+        assert!((b.hardness - Brush::round_pen().hardness * 0.5).abs() < 1e-6, "{}", b.hardness);
         let [_, opacity] = b.sliders[0].unwrap();
         assert!((b.opacity(opacity) - 0.5).abs() < 1e-4 && (b.flow - 0.41).abs() < 1e-6);
         assert_eq!((b.pressure_size, b.pressure_opacity), (-1.0, 0.8));

@@ -64,16 +64,15 @@ class MainActivity : ComponentActivity() {
         runCatching { pluginFolderPicker.launch(null) }.onFailure { AppLog.e("ProCraft", "opening the folder picker for a plugin", it) }.isSuccess
     }
 
-    // a file a plugin asked for (files.pick): the system's document picker for the types it takes, its answer back to the model
-    private val pluginFilePicker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
-        vm.pluginFiles.picked(uri)
-    }
-    private val pluginFileOpener: (Array<String>) -> Boolean = { types ->
-        runCatching { pluginFilePicker.launch(types) }.onFailure { AppLog.e("ProCraft", "opening the file picker for a plugin", it) }.isSuccess
-    }
+    // files a plugin asked for, or asked to have saved (files.pick, files.save): the system's pickers, their answers back to the model
+    private val pluginPickers = io.github.artcraftandroid.procraft.canvas.PluginPickers(this) { vm.pluginFiles.picked(it) }
+    private val pluginFileOpener: (io.github.artcraftandroid.procraft.canvas.PluginFileAsk) -> Boolean = { pluginPickers.open(it) }
 
     /** This start went on to the phone interface: nothing of the full one's was made, nor is let go. */
     private var handedOn = false
+
+    /** The language the interface was made in (see [onRestart]). */
+    private val language = LanguageFollower(this)
 
     // Prefs' Pocket / Full: to the phone interface, the artwork that was open (saved and closed) opened there
     private val phoneSwitcher: (String?) -> Unit = { dir ->
@@ -102,19 +101,10 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
         super.onCreate(savedInstanceState)
         io.github.artcraftandroid.procraft.ui.LanguagePacks.load(this)
-        updateLanguage(resources.configuration)
+        language.made()
         // the log's file first, so that what follows is in it
         AppLog.start(this)
-        // what Share and the exports left in the cache a day ago and more goes (#543)
-        val exports = java.io.File(cacheDir, "exports")
-        Thread({ io.github.artcraftandroid.procraft.canvas.pruneExports(exports, System.currentTimeMillis()) }, "exports prune").start()
-        // which graphics backend the app is trying, kept before the model (made at its first use
-        // below) makes the GPU device: a driver that crashes the app then sends the next start to
-        // the next backend (one that drew is trusted until the app or the system is updated); and
-        // how the last runs ended, so that a driver that crashed them while drawing sends this one
-        // to the other backend
-        io.github.artcraftandroid.procraft.core.setGpuRecordFolder(filesDir.path, installedBuild())
-        AppLog.toGpuStart(this)
+        AppStart.begin(this)
         // text's fonts given to the core, off the main thread
         io.github.artcraftandroid.procraft.canvas.TextRenderer.prepare(assets, java.io.File(filesDir, "fonts"))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) window.isNavigationBarContrastEnforced = false
@@ -128,6 +118,8 @@ class MainActivity : ComponentActivity() {
         // made here, not inside the flow's read-only snapshot, where its setup can't write state
         val model = vm
         model.refreshBlendLabels()
+        // the brush library's names and the plugins' read again if the model outlived a change of language
+        model.followLanguage(language.madeIn)
         // laid out left to right in every language, as the original is: a right-to-left one
         // (Arabic, Hebrew) would otherwise mirror the bars
         setContent {
@@ -154,12 +146,6 @@ class MainActivity : ComponentActivity() {
         val dir = intent?.getStringExtra(InterfaceSwitch.OPEN_ARTWORK) ?: return
         intent.removeExtra(InterfaceSwitch.OPEN_ARTWORK)
         vm.openFolder(java.io.File(dir))
-    }
-
-    /** The app as installed and the system it runs on, as one text: it differs once either is updated. */
-    private fun installedBuild(): String {
-        val installed = runCatching { packageManager.getPackageInfo(packageName, 0).lastUpdateTime }.getOrDefault(0L)
-        return "$installed ${Build.FINGERPRINT}"
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
@@ -197,6 +183,16 @@ class MainActivity : ComponentActivity() {
         // the artwork open is left (saved) first; one that can't be saved stays, and the file comes in
         // only if it is left without saving
         if (vm.screen == io.github.artcraftandroid.procraft.canvas.Screen.CANVAS) vm.closeArtwork { vm.importFile(uri, from) } else vm.importFile(uri, from)
+    }
+
+    /**
+     * Back from the settings page with another language picked there: before Android 13, which makes
+     * an activity again for it only from 13, the interface is made again in it here (the model, and
+     * the artwork open, kept as for any other change the activity doesn't take in place).
+     */
+    override fun onRestart() {
+        super.onRestart()
+        if (!handedOn) language.backInSight()
     }
 
     override fun onStart() {
@@ -238,28 +234,14 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        // it goes in the log with what the app holds (not the interface merely hidden): a log shared after the
-        // system closed the app says why
-        if (level != android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) AppLog.memoryWarning(trimLevelSaid(level), availableMb())
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
-            vm.session?.trimMemory()
-            // the library's sample strokes too: the rows showing draw theirs again from the core's copy
-            vm.letGoOfPreviews()
-        }
+        // the library's sample strokes too: the rows showing draw theirs again from the core's copy
+        if (AppStart.trim(this, level, vm.session)) vm.letGoOfPreviews()
     }
 
-    /** The system all but out of memory (before Android 14 told as such): in the log, as a trim is. */
     @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
     override fun onLowMemory() {
         super.onLowMemory()
-        AppLog.memoryWarning("low memory", availableMb())
-    }
-
-    /** The memory the system says is available, MB. */
-    private fun availableMb(): Long {
-        val memory = android.app.ActivityManager.MemoryInfo()
-        getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
-        return memory.availMem shr 20
+        AppStart.lowMemory(this)
     }
 
     /** Project canvas: while it is on, the canvas shows on the first second display there is. */
@@ -274,13 +256,28 @@ class MainActivity : ComponentActivity() {
     private var heldAt: android.graphics.PointF? = null
     private var heldSince = 0L
 
+    /** A finger on the interface keeps the pen's hover from it, for the canvas alone (see [PenHoversAside]). */
+    private val penHovers = io.github.artcraftandroid.procraft.canvas.PenHoversAside()
+
+    override fun dispatchTouchEvent(e: android.view.MotionEvent): Boolean {
+        val passed = assistedTouch(e)
+        // (after it is passed on: whether the canvas took it)
+        penHovers.touched(e, vm.canvasHoldsTouch)
+        return passed
+    }
+
+    override fun dispatchGenericMotionEvent(e: android.view.MotionEvent): Boolean {
+        if (penHovers.takes(e)) return vm.canvasHover?.invoke(e) ?: true
+        return super.dispatchGenericMotionEvent(e)
+    }
+
     /**
      * Tap assistance: for its first moments a finger's touch stays where it landed (its moves are
      * held back and its lift is put back there), so a tap that drifts still lands where it began.
      * More fingers, a touch held longer, or one gone farther than a drift (a list scrolled) go on
      * as they are.
      */
-    override fun dispatchTouchEvent(e: android.view.MotionEvent): Boolean {
+    private fun assistedTouch(e: android.view.MotionEvent): Boolean {
         // (a mouse or a touchpad moving the pointer is no finger, though a touchpad's says it is)
         if (!vm.tapAssistance || pointerKindOf(e, 0) != io.github.artcraftandroid.procraft.core.PointerKind.FINGER) return super.dispatchTouchEvent(e)
         when (e.actionMasked) {

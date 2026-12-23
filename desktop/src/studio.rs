@@ -16,7 +16,7 @@ use egui::{
 use procraft_core::{CanvasSession, PenSample, PointerKind, SourceKind, slider_extras};
 
 use crate::icons::{self, Icon};
-use crate::look::{Look, Themed, Weight, argb, pc, text};
+use crate::look::{Look, Themed, Weight, argb, pc, text, text_in};
 
 /// The mouse pointer's id among the pen's pointers (`pen.rs`): a tablet pen moving it keeps its lean
 /// there.
@@ -885,6 +885,15 @@ impl Studio {
         self.read(ctx, session);
     }
 
+    /// Tests: how many pages the studio has, and the page `page` shown.
+    #[cfg(test)]
+    pub(crate) const PAGE_COUNT: usize = PAGES.len();
+
+    #[cfg(test)]
+    pub(crate) fn show_page(&mut self, page: usize) {
+        self.tab = page;
+    }
+
     fn read(&mut self, ctx: &egui::Context, session: &CanvasSession) {
         let mut keys = studio_keys();
         keys.extend(self.plugin_rows.iter().map(|(_, key, _)| key.clone()));
@@ -1301,7 +1310,8 @@ impl Studio {
             look.icon(ui, page.icon, pos2(row.left() + 26.0, row.center().y), page.icon_size, ink);
             let ink = if on { Color32::WHITE } else { argb(PAGE_INK) };
             let at = pos2(row.left() + 52.0, row.center().y);
-            text(ui.painter(), at, Align2::LEFT_CENTER, tr(page.name), 15.5, Weight::Regular, ink);
+            let room = row.right() - 12.0 - at.x;
+            text_in(ui.painter(), at, Align2::LEFT_CENTER, tr(page.name), 15.5, Weight::Regular, ink, room);
             if ui.interact(row, ui.scope_id().with(("page", i)), Sense::click()).clicked() {
                 self.tab = i;
             }
@@ -1358,7 +1368,8 @@ impl Studio {
                             if about {
                                 self.name_heading(ui, session, row);
                             } else {
-                                text(ui.painter(), at, Align2::LEFT_CENTER, &title, 21.0, Weight::Bold, argb(HEADER));
+                                let (ink, room) = (argb(HEADER), row.width() - 16.0);
+                                text_in(ui.painter(), at, Align2::LEFT_CENTER, &title, 21.0, Weight::Bold, ink, room);
                             }
                             above = Edge::Title;
                         }
@@ -1374,8 +1385,7 @@ impl Studio {
                             ui.add_space(gap(above, None));
                             let (row, _) = ui.allocate_exact_size(vec2(width, 23.0), Sense::hover());
                             let at = pos2(row.left() + 8.0, row.center().y);
-                            let translated_label = crate::translation::translate(&label);
-                            text(ui.painter(), at, Align2::LEFT_CENTER, translated_label.as_ref(), 21.0, Weight::Bold, argb(HEADER));
+                            text(ui.painter(), at, Align2::LEFT_CENTER, &label, 21.0, Weight::Bold, argb(HEADER));
                             ui.add_space(gap(Edge::Title, Some(&PLUGIN_ROW)));
                             let options: Vec<&str> = choices.iter().map(String::as_str).collect();
                             self.choice_rows(ui, look, session, &key, &options, width);
@@ -1467,7 +1477,8 @@ impl Studio {
             }
             let ink = if on { Color32::WHITE } else { argb(DIM) };
             let translated_label = crate::translation::translate(label);
-            text(
+            // (the tick's 34 at 14 in from the right)
+            text_in(
                 ui.painter(),
                 pos2(row.left() + 16.0, row.center().y),
                 Align2::LEFT_CENTER,
@@ -1475,6 +1486,7 @@ impl Studio {
                 17.0,
                 Weight::Regular,
                 ink,
+                row.width() - 16.0 - 14.0 - 34.0 - 8.0,
             );
             if ui.interact(row, ui.scope_id().with(("choice", key, i)), Sense::click()).clicked() {
                 self.set(session, key, i as f32);
@@ -1502,7 +1514,8 @@ impl Studio {
                 let enabled = self.enabled(*by);
                 let (row, _) = ui.allocate_exact_size(vec2(width, 47.0), Sense::hover());
                 let ink = if enabled { argb(DIM) } else { argb(OFF) };
-                text(
+                let at = pos2(row.right() - 6.0 - 63.0, row.center().y - 14.0);
+                text_in(
                     ui.painter(),
                     pos2(row.left() + 8.0, row.center().y),
                     Align2::LEFT_CENTER,
@@ -1510,9 +1523,9 @@ impl Studio {
                     17.0,
                     Weight::Regular,
                     ink,
+                    at.x - 12.0 - (row.left() + 8.0),
                 );
                 let on = self.value(key) >= 0.5;
-                let at = pos2(row.right() - 6.0 - 63.0, row.center().y - 14.0);
                 if enabled {
                     crate::transform::switch(ui, at, on, key);
                     let hit = Rect::from_min_size(at, vec2(63.0, 28.0));
@@ -1542,23 +1555,19 @@ impl Studio {
                         ui.painter().rect_filled(cell, 15, argb(pc::ACCENT));
                     }
                     let ink = if on { Color32::WHITE } else { argb(DIM) };
-                    let translated = crate::translation::translate(label).into_owned();
-                    let base_width = crate::look::text_width(ui.painter(), label, 13.0, Weight::Regular);
-                    let max_text_width = (cell.width() - 40.0).max(1.0);
-                    let font_size = if base_width > max_text_width {
-                        (13.0 * max_text_width / base_width).max(9.0)
-                    } else {
-                        13.0
-                    };
-                    let galley = ui.painter().layout_no_wrap(translated, Weight::Regular.font(font_size), ink);
-                    let left = cell.center().x - (30.0 + 2.0 + galley.size().x) / 2.0;
+                    // the name beside its 30 icon, 6 in from the cell's ends
+                    let room = cell.width() - 12.0 - 32.0;
+                    let face = (13.0, Weight::Regular, 0.0);
+                    let translated_label = crate::translation::translate(label).into_owned();
+                    let (galley, cut) = crate::look::fitted(ui.painter(), translated_label.clone(), face, ink, room);
+                    let size = galley.size();
+                    let left = cell.center().x - (30.0 + 2.0 + size.x) / 2.0;
                     look.icon(ui, icon, pos2(left + 15.0, cell.center().y), 30.0, ink);
-                    crate::look::draw_layout(
-                        ui.painter(),
-                        pos2(left + 32.0, cell.center().y - galley.size().y / 2.0),
-                        galley,
-                        ink,
-                    );
+                    let at = pos2(left + 32.0, cell.center().y - size.y / 2.0);
+                    crate::look::draw_layout(ui.painter(), at, galley, ink);
+                    if cut {
+                        crate::look::whole_in_a_tip(ui.painter(), Rect::from_min_size(at, size), &translated_label);
+                    }
                     if ui.interact(cell, ui.scope_id().with(("kind", key, i)), Sense::click()).clicked() {
                         self.set(session, key, i as f32);
                     }
@@ -1571,12 +1580,13 @@ impl Studio {
                     // a title with an Edit button over a square of its image as wide as the rows
                     let (head, _) = ui.allocate_exact_size(vec2(width, 8.5 + 45.0), Sense::hover());
                     let at = pos2(head.left() + 8.0, head.top() + 8.5 + 9.5);
-                    text(ui.painter(), at, Align2::LEFT_TOP, tr(label), 21.0, Weight::Bold, argb(HEADER));
                     let edit = Rect::from_min_size(pos2(head.right() + 4.0 - 54.0, head.top() + 8.5), vec2(54.0, 45.0));
+                    let room = edit.left() - 12.0 - at.x;
+                    text_in(ui.painter(), at, Align2::LEFT_TOP, tr(label), 21.0, Weight::Bold, argb(HEADER), room);
                     let mut open =
                         ui.interact(edit, ui.scope_id().with(("edit source", label)), Sense::click()).clicked();
                     ui.painter().rect_filled(edit, 22.5, argb(BUTTON));
-                    text(
+                    text_in(
                         ui.painter(),
                         edit.center(),
                         Align2::CENTER_CENTER,
@@ -1584,6 +1594,7 @@ impl Studio {
                         17.0,
                         Weight::Regular,
                         argb(BUTTON_INK),
+                        edit.width() - 12.0,
                     );
                     ui.add_space(12.5);
                     let (square, response) = ui.allocate_exact_size(vec2(width, width), Sense::click());
@@ -1609,9 +1620,10 @@ impl Studio {
                     }
                     ui.painter().rect_filled(row, 12, argb(CARD));
                     let at = pos2(row.left() + 16.0, row.center().y);
-                    text(ui.painter(), at, Align2::LEFT_CENTER, tr(label), 21.0, Weight::Bold, argb(HEADER));
                     let picture =
                         Rect::from_min_size(pos2(row.right() - 8.0 - 44.0, row.center().y - 22.0), vec2(44.0, 44.0));
+                    let room = picture.left() - 12.0 - at.x;
+                    text_in(ui.painter(), at, Align2::LEFT_CENTER, tr(label), 21.0, Weight::Bold, argb(HEADER), room);
                     match image {
                         Some(id) => _ = ui.painter().image(id, picture, unit_uv(), Color32::WHITE),
                         // the round tip a white disc; a material's amount all over white
@@ -1622,7 +1634,11 @@ impl Studio {
             }
             Control::Picker(key, label) => {
                 let (row, _) = ui.allocate_exact_size(vec2(width, 47.0), Sense::hover());
-                text(
+                let mode = blend_name(key, self.value(key));
+                let at = pos2(row.right() - 8.0, row.center().y);
+                let shown =
+                    text(ui.painter(), at, Align2::RIGHT_CENTER, &mode, 17.0, Weight::Regular, argb(pc::ACCENT));
+                text_in(
                     ui.painter(),
                     pos2(row.left() + 8.0, row.center().y),
                     Align2::LEFT_CENTER,
@@ -1630,11 +1646,8 @@ impl Studio {
                     17.0,
                     Weight::Regular,
                     argb(DIM),
+                    shown.left() - 12.0 - (row.left() + 8.0),
                 );
-                let mode = blend_name(key, self.value(key));
-                let at = pos2(row.right() - 8.0, row.center().y);
-                let shown =
-                    text(ui.painter(), at, Align2::RIGHT_CENTER, &mode, 17.0, Weight::Regular, argb(pc::ACCENT));
                 if ui.interact(shown.expand(6.0), ui.scope_id().with(("blend", key)), Sense::click()).clicked() {
                     self.blend_list = Some((key, row.center().y, true));
                 }
@@ -1659,8 +1672,9 @@ impl Studio {
                 ui.painter().rect_filled(card, 20, argb(MATERIAL));
                 let head = Rect::from_min_size(card.min, vec2(width, 60.0));
                 let at = pos2(head.left() + 16.0, head.center().y);
-                text(ui.painter(), at, Align2::LEFT_CENTER, tr(label), 17.0, Weight::SemiBold, argb(MATERIAL_INK));
                 let disc = pos2(head.right() - 16.0 - 15.0, head.center().y);
+                let (ink, room) = (argb(MATERIAL_INK), disc.x - 15.0 - 12.0 - at.x);
+                text_in(ui.painter(), at, Align2::LEFT_CENTER, tr(label), 17.0, Weight::SemiBold, ink, room);
                 ui.painter().circle_filled(disc, 15.0, argb(BACK));
                 let chevron = if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT };
                 look.icon(ui, chevron, disc, 16.0, Color32::WHITE);
@@ -1810,7 +1824,7 @@ impl Studio {
         let cancel = Rect::from_min_size(pos2(done.left() - 13.0 - 73.0, done.top()), vec2(73.0, 43.0));
         ui.painter().rect_filled(cancel, 21.5, argb(BUTTON));
         ui.painter().rect_stroke(cancel, 21.5, Stroke::new(1.0, argb(BUTTON_EDGE)), egui::StrokeKind::Inside);
-        text(
+        text_in(
             ui.painter(),
             cancel.center(),
             Align2::CENTER_CENTER,
@@ -1818,6 +1832,7 @@ impl Studio {
             17.0,
             Weight::Regular,
             argb(BUTTON_INK),
+            cancel.width() - 16.0,
         );
         // a plugin's: the brush set at random
         if randomises {
@@ -1946,7 +1961,7 @@ impl Studio {
             ui.painter()
                 .line_segment([pos2(bar.left(), cy), pos2(bar.right(), cy)], Stroke::new(3.0, argb(0xFFA9A9A9)));
             ui.painter().line_segment([pos2(bar.left(), cy), pos2(x, cy)], Stroke::new(3.0, argb(pc::ACCENT)));
-            let kx = x.clamp(bar.left() + 14.0, bar.right() - 14.0);
+            let kx = crate::panel::within(x, bar.left() + 14.0, bar.right() - 14.0);
             let knob = Rect::from_center_size(pos2(kx, cy), vec2(28.0, 17.0));
             ui.painter().rect_filled(knob.translate(vec2(0.0, 1.0)), 8.5, Color32::from_black_alpha(0x33));
             ui.painter().rect_filled(knob, 8.5, Color32::WHITE);
@@ -2054,7 +2069,8 @@ impl Studio {
         let author = if about.author.trim().is_empty() { tr("ProCraft") } else { about.author.trim() };
         let name = procraft_core::trf("Made by {0}", &[("0", &author)]);
         let at = pos2(card.center().x, face.y + 48.0 + 21.0 + 12.0);
-        text(ui.painter(), at, Align2::CENTER_CENTER, &name, 20.0, Weight::Regular, argb(ABOUT_NAME));
+        let room = card.width() - 32.0;
+        text_in(ui.painter(), at, Align2::CENTER_CENTER, &name, 20.0, Weight::Regular, argb(ABOUT_NAME), room);
         // the signature in grey, whatever its own colour
         if let Some(t) = &about.signature {
             let room = Rect::from_center_size(pos2(card.center().x, at.y + 12.0 + 25.0 + 32.0), vec2(300.0, 64.0));
@@ -2068,7 +2084,7 @@ impl Studio {
         let (row, response) = ui.allocate_exact_size(vec2(width, 44.0), Sense::click());
         ui.painter().rect_filled(row, 22, argb(ABOUT_CARD));
         let at = pos2(row.left() + 15.0, row.center().y);
-        text(
+        text_in(
             ui.painter(),
             at,
             Align2::LEFT_CENTER,
@@ -2076,6 +2092,7 @@ impl Studio {
             17.0,
             Weight::Regular,
             argb(ABOUT_ROW_INK),
+            row.width() - 30.0,
         );
         let new_point = response.clicked();
         ui.add_space(11.0);
@@ -2084,7 +2101,8 @@ impl Studio {
         ui.painter().rect_filled(row, 22, argb(ABOUT_CARD));
         if let Some(when) = made {
             let at = pos2(row.left() + 15.0, row.center().y - 10.5);
-            text(ui.painter(), at, Align2::LEFT_CENTER, tr("Reset brush"), 17.0, Weight::Regular, argb(ABOUT_ROW_INK));
+            let (ink, room) = (argb(ABOUT_ROW_INK), row.width() - 30.0);
+            text_in(ui.painter(), at, Align2::LEFT_CENTER, tr("Reset brush"), 17.0, Weight::Regular, ink, room);
             let tick = pos2(row.left() + 15.0 + 8.5, row.center().y + 13.0);
             ui.painter().circle_filled(tick, 8.5, argb(pc::ACCENT));
             look.icon(ui, &icons::MENU_TICK, tick, 20.0, Color32::WHITE);
@@ -2097,7 +2115,7 @@ impl Studio {
                     .map_or_else(String::new, |t| t.format("%-m/%-d/%y, %-I:%M %p").to_string())
             };
             let at = pos2(tick.x + 8.5 + 6.0, tick.y);
-            text(
+            text_in(
                 ui.painter(),
                 at,
                 Align2::LEFT_CENTER,
@@ -2105,10 +2123,12 @@ impl Studio {
                 13.0,
                 Weight::Regular,
                 argb(ABOUT_ROW_INK),
+                row.right() - 15.0 - at.x,
             );
         } else {
             let at = pos2(row.left() + 15.0, row.center().y);
-            text(ui.painter(), at, Align2::LEFT_CENTER, tr("Reset brush"), 17.0, Weight::Regular, argb(ABOUT_ROW_INK));
+            let (ink, room) = (argb(ABOUT_ROW_INK), row.width() - 30.0);
+            text_in(ui.painter(), at, Align2::LEFT_CENTER, tr("Reset brush"), 17.0, Weight::Regular, ink, room);
         }
         let reset = response.clicked();
         // each asks first: neither can be undone
@@ -2244,23 +2264,10 @@ fn studio_slider(
     crate::look::draw_layout(ui.painter(), pill.center() - galley.size() / 2.0, galley, ink);
     // a tap on the value types it on a keypad beside it
     let tapped = enabled && ui.interact(pill, ui.scope_id().with(("pill", id)), Sense::click()).clicked();
-    // the name shrinks to fit beside the pill, down to six tenths
+    // the name in the room beside the pill
     let room = pill.left() - 12.0 - line.left();
-    let mut size = 17.0;
-    while size > 17.0 * 0.6
-        && crate::look::text_width(ui.painter(), label, size, Weight::Regular) > room
-    {
-        size -= 0.5;
-    }
-    text(
-        ui.painter(),
-        pos2(line.left(), line.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        size,
-        Weight::Regular,
-        argb(LABEL),
-    );
+    let at = pos2(line.left(), line.center().y);
+    text_in(ui.painter(), at, Align2::LEFT_CENTER, label, 17.0, Weight::Regular, argb(LABEL), room);
     let bar = Rect::from_min_max(
         pos2(row.left() + 10.0, row.top() + 2.0 + 28.0 + 3.5),
         pos2(row.right() - 10.5, row.top() + 2.0 + 28.0 + 23.5),

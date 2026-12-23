@@ -7,6 +7,10 @@
 //! - Strokes: laid by their rule pixel by pixel ([`Canvas::lay_by_rule_in_fragments`]), each kept
 //!   twice: in 8 bits a channel, as everything else reads it, and in half floats packed into
 //!   integers ([`BuiltUp`]), as it builds up (so faint stamps add up as they would in half floats).
+//!   Where strokes are in half floats (a GPU without compute passes only for its smudge windows:
+//!   see `window_check.rs`), only those building up gradually or towards their transfer are laid
+//!   so, where the GPU lays them as the plain pass does (see `rule_check.rs`); the rest go through
+//!   the plain pass, as with compute passes.
 //! - Smudges, wet paint and paint laid in place: the compute passes' work done a fragment a cell,
 //!   plot texel or pixel ([`Canvas::lay_window_in_fragments`]), in a window of textures as the
 //!   compute passes' is of buffers, and what the brush carries in integer textures ([`Held`]).
@@ -16,10 +20,10 @@
 use procraft_engine::geom::IRect;
 
 use super::{
-    Aside, Canvas, Carry, Kept, LAYER_FORMAT, LIQUIFY_LEAST_RADIUS, LiquifyStamp, LiquifyUniform, RULE_LISTS_KEPT,
-    SMUDGE_GRID, SMUDGE_REACH, SMUDGE_UNIFORM_SIZE, SmudgeUniform, StampInstance, UNIFORM_SIZE, UniformData,
-    WET_PASS_SIZE, WET_PLOT_MOST, WET_PLOTS_TEXELS, by_rule, carry_hand_overs, copy_at, extent, quad_reach, rule_lists,
-    smudge, texture,
+    Aside, Canvas, Carry, Kept, LAYER_FORMAT, LIQUIFY_LEAST_RADIUS, LiquifyStamp, LiquifyUniform, Listed, Listing,
+    RULE_LISTS_KEPT, SMUDGE_GRID, SMUDGE_REACH, SMUDGE_UNIFORM_SIZE, SmudgeUniform, StampInstance, UNIFORM_SIZE,
+    UniformData, WET_PASS_SIZE, WET_PLOT_MOST, WET_PLOTS_TEXELS, by_rule, carry_hand_overs, copy_at, extent,
+    quad_reach, rule_lists, smudge, texture,
 };
 use crate::Gpu;
 
@@ -143,6 +147,12 @@ pub(super) const CARRY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32
 pub(super) const AMOUNT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 
 impl FragmentPipelines {
+    /// Whether strokes are kept in 8 bits here (their half floats beside them), as on a GPU that
+    /// can't draw into half floats: every stroke is then laid by its rule in these passes.
+    pub(super) fn in_eight_bits(&self) -> bool {
+        self.stroke_format == LAYER_FORMAT
+    }
+
     /// The pipelines for strokes in `stroke_format`.
     pub(super) fn new(
         device: &wgpu::Device,
@@ -646,6 +656,10 @@ impl Canvas {
         let pipelines = std::sync::Arc::clone(&self.pipelines);
         let Some(fragments) = pipelines.fragments.as_ref() else { return };
         let Some(rule_pass) = usize::try_from(rule).ok().and_then(|r| fragments.rule.get(r)) else { return };
+        // (a test's GPU laying nothing here, as a moto g56's PowerVR did: see `rule_check.rs`)
+        if gpu.rule_fault() == super::RuleFault::Blank {
+            return;
+        }
         let part = super::RULE_PART;
         let outs = self.fragments.rule_out.get_or_insert_with(|| {
             [fragments.stroke_format, BUILT_FORMAT].map(|format| {
@@ -685,7 +699,9 @@ impl Canvas {
                 while x0 < bounds.x1 {
                     let whole = IRect { x0, y0, x1: (x0 + step).min(bounds.x1), y1: (y0 + step).min(bounds.y1) };
                     x0 += step;
-                    for (rect, words) in rule_lists(chunk, 0, whole, rule, most) {
+                    for Listed { rect, words, .. } in
+                        rule_lists(chunk, 0, whole, Listing { rule, ..Default::default() }, most)
+                    {
                         let Some(bind) =
                             self.fragment_rule_list(gpu, (&words, &stamps), &binds, &fragments.rule_layout)
                         else {
@@ -699,6 +715,7 @@ impl Canvas {
                                 ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                             })
                         };
+                        crate::work_said::pass_begun();
                         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("stamp rule in fragments"),
                             color_attachments: &[
@@ -980,6 +997,7 @@ fn draw_in(
             })
         })
         .collect();
+    crate::work_said::pass_begun();
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
         color_attachments: &attachments,
@@ -1043,6 +1061,10 @@ impl Canvas {
         reach: IRect,
         (brush, second): (&wgpu::BindGroup, Option<&wgpu::TextureView>),
     ) -> bool {
+        // (a test's GPU laying nothing here, as a moto g56's PowerVR did: see `place_check.rs`)
+        if gpu.place_fault() == super::PlaceFault::Blank {
+            return true;
+        }
         let device = &gpu.device;
         // the paper as it is now, which each wet stamp takes as it lays
         let paper = self.paper_look();

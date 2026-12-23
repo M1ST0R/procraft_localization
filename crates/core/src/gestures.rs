@@ -71,6 +71,15 @@ fn modify_tap_does(purpose: Option<GesturePurpose>) -> ModifyTap {
     }
 }
 
+/// The tool once the eyedropper lets go, `tool` the one before: a colour taken (`taken`), the paint
+/// tool, whatever way it was picked (a touch held, □, a pen's button or squeeze) and from whatever
+/// tool (the eraser's or smudge's colour is the brush's); called off, the tool it was. The app
+/// closes its panels as the tool changes, as choosing it does.
+#[uniffi::export]
+pub fn tool_after_pick(tool: crate::ToolKind, taken: bool) -> crate::ToolKind {
+    if taken { crate::ToolKind::Paint } else { tool }
+}
+
 /// Whether the modify button shows lit (the accent): while the eyedropper its tap opened waits for
 /// a touch (`picking`), and, Tap □ set to drawing assist, while the current layer is assisted.
 #[uniffi::export]
@@ -212,6 +221,20 @@ pub fn gesture_purpose_title(purpose: GesturePurpose) -> String {
 #[uniffi::export]
 pub fn gesture_purpose_heading(purpose: GesturePurpose) -> String {
     crate::tr(purpose_entry(purpose).3).to_owned()
+}
+
+/// What the app says of a stroke that erased or smudged (`purpose`) with the brush chosen, as the pen
+/// (`pen`) or a finger is set to on that page (see [`crate::TouchCommand::StrokeTurned`]): the way to
+/// the page stands beside it.
+#[uniffi::export]
+pub fn stroke_turned_notice(purpose: GesturePurpose, pen: bool) -> String {
+    let said = match (purpose, pen) {
+        (GesturePurpose::Smudge, true) => crate::message!("The pen is set to smudge"),
+        (GesturePurpose::Smudge, false) => crate::message!("Touch is set to smudge"),
+        (_, true) => crate::message!("The pen is set to erase"),
+        (_, false) => crate::message!("Touch is set to erase"),
+    };
+    crate::tr(said).to_owned()
 }
 
 /// The pages in order.
@@ -581,6 +604,7 @@ impl GestureSettings {
             pen_second_button_does: None,
             pen_button_runs: None,
             pen_second_button_runs: None,
+            system_palms: crate::touch::SYSTEM_PALMS,
         }
     }
 }
@@ -598,6 +622,18 @@ fn name(p: GesturePurpose, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Discord: the eyedropper and the tool. A colour taken puts the paint tool in hand, from the
+    /// eraser and smudge too (the reference's end of a pick chooses its paint tool); called off,
+    /// the tool stays.
+    #[test]
+    fn a_colour_picked_puts_the_paint_tool_in_hand() {
+        use crate::ToolKind as T;
+        for tool in [T::Paint, T::Erase, T::Smudge] {
+            assert_eq!(tool_after_pick(tool, true), T::Paint, "{tool:?}");
+            assert_eq!(tool_after_pick(tool, false), tool, "{tool:?}");
+        }
+    }
 
     /// Tap □ does what each page that offers it says: switched on in Assisted Drawing it turns the
     /// layer's drawing assist over (it did nothing: the apps' taps knew no such page).

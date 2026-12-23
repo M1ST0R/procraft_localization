@@ -37,6 +37,14 @@ object PluginStore {
         val app = context.applicationContext
         keptPlugins(app, prefs(app)).also { it.useFolderAccess(SystemFolders(app), File(app.cacheDir, "folders").path) }
     }
+
+    private val registryOnce = Once<io.github.artcraftandroid.procraft.core.PluginRegistry>()
+
+    /** The plugin store's list and downloads over [plugins] (Browse on the Plugins page), its files in `filesDir/plugin-store`; one for the process, as the plugins are. */
+    fun registry(context: Context): io.github.artcraftandroid.procraft.core.PluginRegistry = registryOnce.get {
+        val app = context.applicationContext
+        io.github.artcraftandroid.procraft.core.PluginRegistry(plugins(app), File(app.filesDir, "plugin-store").path, AndroidRegistryNetwork)
+    }
 }
 
 /** A thing made once, the first time it is asked for, then the same one every time. */
@@ -50,7 +58,13 @@ class Once<T : Any> {
 object PluginValues {
     fun keepOn(prefs: SharedPreferences, onKey: String, on: Boolean) = prefs.edit().putBoolean(onKey, on).apply()
 
+    /** A plugin turned off as broken, kept as off on the disk before this returns (not for the main thread); false if it couldn't be. */
+    fun keepOffNow(prefs: SharedPreferences, onKey: String): Boolean = prefs.edit().putBoolean(onKey, false).commit()
+
     fun keepSwitch(prefs: SharedPreferences, key: String, on: Boolean) = prefs.edit().putBoolean(key, on).apply()
+
+    /** A texture control's value as it landed. */
+    fun keepTexture(prefs: SharedPreferences, key: String, value: Int) = prefs.edit().putInt(key, value).apply()
 
     /** A slider's value as it landed: a count kept as a whole number. */
     fun keepSlider(prefs: SharedPreferences, slider: io.github.artcraftandroid.procraft.core.PluginSlider, landed: Float) {

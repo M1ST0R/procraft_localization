@@ -2962,7 +2962,7 @@ impl State {
             let [r, g, b, _] = canvas.read_composite_pixel(gpu, tx, ty)?;
             Some(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b))
         });
-        Some(crate::pick::Pick { rgb, side, pixels })
+        Some(crate::pick::Pick { rgb, side, pixels, from_layer: false })
     }
 
     /// A tool that works on the texture, not through the camera (a transform, Liquify, Clone), is
@@ -3184,10 +3184,10 @@ impl State {
         if self.scene.as_ref().is_some_and(|s| s.why_blocked().is_some() || s.placing.is_some()) {
             return;
         }
-        let (brush, mut style, diameter) = self.stroke_brush(tool, current);
         // the brush shows as big as on the texture fitted to the window
         let size = self.window_size;
         let zoom = View::fit((self.doc.width(), self.doc.height()), size).zoom();
+        let (brush, mut style, diameter) = self.stroke_brush_scaled(tool, current, zoom);
         let diameter = diameter * zoom;
         self.strokes = self.strokes.wrapping_add(1);
         self.info.strokes = self.info.strokes.saturating_add(1);
@@ -6275,9 +6275,12 @@ f 1/1 2/2",
             more(turned_after, first_stroke),
             more(five_more, turned_after),
         );
-        assert!(turned <= settled, "turning held {:.1} MB more", more(turned, settled));
+        // (but the few KB the log's own timings are read back into, made as frames overlap)
+        let log = procraft_gpu::PASS_TIMES_BYTES;
+        assert!(log < 1 << 20, "the log's timings take {:.1} MB", mb(log));
+        assert!(turned <= settled + log, "turning held {:.1} MB more", more(turned, settled));
         assert!(
-            turned_after <= first_stroke,
+            turned_after <= first_stroke + log,
             "turning after a stroke held {:.1} MB more",
             more(turned_after, first_stroke)
         );

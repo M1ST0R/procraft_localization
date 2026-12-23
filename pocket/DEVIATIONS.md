@@ -21,6 +21,10 @@ differs on purpose, in plain words.
 
 ## Panels and rows
 
+- **Actions has a seventh tab, Plugins.** After Help: the plugins' list, with the plugin store
+  reached from it, where the app's other interface keeps it too. Where the seven don't fit the
+  sheet's row as measured, they share it evenly, narrower and as far apart as measured, their icons
+  kept and a long name drawn smaller to fit (the phone's six scroll at their measured width).
 - **A card's title row drags it too.** Pulled up, a tool's card (Animation Settings, Frame
   options, Crop & Resize, the Drawing Guide) goes up or down by its title's row as by its grabber;
   only the grabber was seen dragged.
@@ -36,8 +40,14 @@ differs on purpose, in plain words.
   size; there is no face painting, so there is no preset for it.
 - **No cloud storage row.** Prefs has no row for keeping brushes in a cloud; Pocket keeps them on
   the phone.
-- **Help lists only what Pocket has.** Restore brush libraries, Community, Handbook and Advanced
-  settings. There is no support chat and no store review row.
+- **Help lists only what Pocket has.** Restore brush libraries, Community, Handbook, Advanced
+  settings and Share log (the app's log handed on, as the full interface's Help does). There is no
+  support chat and no store review row.
+- **A selection being made shows as in the full interface.** The lasso's dashed path and the dot
+  that closes it, a rectangle or ellipse as it is dragged, the paths of the shapes joined, the cross
+  where Automatic picks its colour and its threshold (in the message bar's place) weren't watched on
+  the phone, so both interfaces draw them alike. With the Selection tool open two quick taps are
+  two points of a path: QuickMenu doesn't open there.
 - **The native format is ProCraft's.** Share › Share Image lists ProCraft first, then the other
   formats.
 - **The side bar's Pressure drag card's "+" does nothing.** Each brush's Pressure (per tool) starts
@@ -61,6 +71,10 @@ differs on purpose, in plain words.
 - **Share library shows the Exporting card.** While the library's file is written (the whole
   library: about a minute on a phone), with Cancel, as the tablet app does. Rename library types
   the new name in the title's place. Deleting a brush asks in Pocket's own words.
+- **A library's "+" is the tablet app's.** On a library's page it offers Create new brush (at the
+  top of the set shown, opened in the brush studio, where Cancel throws it away again), Create new
+  set and Import from Files. A library with no sets yet offers a set first and says, in the full
+  interface's words, how to fill it. What the phone's own page "+" offers was not seen.
 - **Recolor does nothing yet.** A QuickMenu button can be set to any of the phone's 56 actions and
   each does its work, but Recolor: the phone's Recolor bar hasn't been measured. On a dark
   interface a menu's name typed in place is white (the phone's dark typing wasn't read).

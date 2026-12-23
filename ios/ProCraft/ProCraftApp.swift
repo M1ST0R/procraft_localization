@@ -83,6 +83,12 @@ final class OpenCanvas {
     /// An artwork opened from the gallery (or made, or brought in): the gallery zooms into it from
     /// its cell, if it has one showing.
     func open(_ artwork: OpenArtwork) {
+        // another is open by now (a photo or a big artwork was still being read): never put in its place,
+        // the canvas would go on showing that one while the bars and the saves are this one's
+        guard model == nil else {
+            keepAside(artwork)
+            return
+        }
         let model = CanvasModel(session: artwork.session, dir: artwork.dir)
         model.onClose = { OpenCanvas.shared.close() }
         GalleryZoomer.shared.open(artwork.session, dir: artwork.dir, window: Interface.shared.window, pixels: pixels)
@@ -92,6 +98,24 @@ final class OpenCanvas {
         if let format = artwork.animated {
             exportOnly = true
             startExport(format, on: model)
+        }
+    }
+
+    /// A new `artwork` that came while another is open saved into the gallery beside it (one opened
+    /// from there is there already).
+    private func keepAside(_ artwork: OpenArtwork) {
+        let document = URL(fileURLWithPath: artwork.dir).appendingPathComponent("artwork.json").path
+        guard !FileManager.default.fileExists(atPath: document) else { return }
+        Gallery.closingSaves += 1
+        DispatchQueue.global(qos: .userInitiated).async {
+            var failure: String?
+            do {
+                try onBigStack { Result { try artwork.session.save(dir: artwork.dir) } }.get()
+            } catch {
+                failure = "\(error)"
+                AppLog.error("save", "keeping an artwork read while another was open: \(error)")
+            }
+            DispatchQueue.main.async { Gallery.artworkKept(failure: failure) }
         }
     }
 
@@ -517,6 +541,13 @@ enum ScreenCapture {
         model.toggle(.actions)
     }
 
+    /// The actions panel on its Plugins tab, the plugins' list.
+    private static func pluginsTab(_ model: CanvasModel) {
+        actionsPage = .main
+        model.actionsTab = actionsPluginsTab
+        model.toggle(.actions)
+    }
+
     /// The colour panel in `mode`, what `shows` opens open.
     private static func colors(_ model: CanvasModel, _ mode: ColorMode, shows: String? = nil) {
         colorsShows = shows
@@ -722,10 +753,10 @@ enum ScreenCapture {
             model.reference.setMode(.image)
         case "prefs-plugins":
             importPlugins()
-            prefs(model, .plugins)
+            pluginsTab(model)
         case "prefs-plugin-on":
             _ = apply("Touch position offset")
-            prefs(model, .plugins)
+            pluginsTab(model)
         case "plugin-offer":
             if let folder = pluginFiles {
                 PluginsModel.shared.offer(URL(fileURLWithPath: folder + "/extract-lines.procraft-plugin")) { _ in }

@@ -144,6 +144,8 @@ pub(crate) struct Hooks {
     /// Whether any of them holds a value of the app's (`app.hold`, [`crate::app_values`]): all a
     /// feature asking pays for while none does.
     v2_holds: std::sync::atomic::AtomicBool,
+    /// The names the plugins started go by, by id: a stop says whose.
+    names: Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl std::fmt::Debug for Hooks {
@@ -161,15 +163,34 @@ impl Hooks {
         self.working.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Writes down that `id` stopped, for the list and for the next start.
+    /// Writes down that `id` stopped, for the list and for the next start; and says so once, naming
+    /// it and where it is turned on again (its brushes, say, draw as the app reads them meanwhile).
     fn note_stop(&self, working: &mut Working, id: String, stop: Stop) {
         log::warn!("a plugin stopped: {id}: {stop:?}");
         if let Some(store) = &self.store {
             plugin_file::note_stopped(store, &id, stop.text());
         }
+        let why = crate::plugin_run::stop_message(stop);
+        working.untold = Some(match self.name_of(&id) {
+            Some(name) => {
+                crate::trf("{0} stopped. {1} Turn it on again in Actions › Plugins.", &[("0", &name), ("1", &why)])
+            }
+            None => crate::trf("A plugin stopped. {0}", &[("0", &why)]),
+        });
         working.stopped.push((id, stop));
-        working.untold = Some(crate::trf("A plugin stopped. {0}", &[("0", &crate::plugin_run::stop_message(stop))]));
         self.changed();
+    }
+
+    /// Plugin `id` goes by `name` (as its card shows it).
+    pub(crate) fn name(&self, id: &str, name: &str) {
+        let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        if names.get(id).is_none_or(|was| was != name) {
+            names.insert(id.to_owned(), name.to_owned());
+        }
+    }
+
+    fn name_of(&self, id: &str) -> Option<String> {
+        self.names.lock().unwrap_or_else(|e| e.into_inner()).get(id).filter(|n| !n.trim().is_empty()).cloned()
     }
 
     /// The plugin whose copy of its code is at `at` comes off, every copy, having stopped: where
@@ -423,6 +444,16 @@ impl Hooks {
         (self.has(Hook::PinPanels)
             && self.through(Hook::PinPanels, false, |running, said| Ok(said | running.pin_panels()?)))
             || self.held_on("panels.stay_open")
+    }
+
+    /// Whether a plugin has the pictures laid round the canvas show.
+    pub(crate) fn pictures_shown(&self) -> bool {
+        self.held_on("pictures.shown")
+    }
+
+    /// Whether a plugin has the eyedropper read them where they lie.
+    pub(crate) fn picks_pictures(&self) -> bool {
+        self.held_on("eyedropper.pictures")
     }
 
     /// The clear hook: whether the interface keeps clear of the status bar and the screen's cutouts
@@ -1081,6 +1112,31 @@ impl Hooks {
         found
     }
 
+    /// The version 2 plugins on that are still starting (just turned on, or as the app starts) and
+    /// whose manifest has a brush engine reading files whose names end `ending` (any for none), its
+    /// engines not yet on: what an import of such a file waits for, so that the file goes to the
+    /// engine and not only through the app's own reading.
+    pub(crate) fn engines_starting(&self, ending: Option<&str>) -> Vec<Arc<crate::plugin_host::HostShared>> {
+        let mut hosts = self.v2_hosts();
+        hosts.retain(|h| {
+            let reads = h.store.as_deref().is_some_and(|store| {
+                crate::plugin_file::read_brush_engines(store, &h.id, &h.version)
+                    .iter()
+                    .any(|e| ending.is_none_or(|x| e.accepts.iter().any(|a| a == x)))
+            });
+            reads && self.still_starting(h)
+        });
+        hosts
+    }
+
+    /// Whether version 2 plugin `host` (one [`Hooks::engines_starting`] gave) is still starting:
+    /// still the one running, not settled, and its brush engines not on yet.
+    pub(crate) fn still_starting(&self, host: &Arc<crate::plugin_host::HostShared>) -> bool {
+        let running = self.v2_host(&host.id).is_some_and(|r| Arc::ptr_eq(&r, host));
+        let engines_on = self.working().on.iter().any(|p| p.id == host.id && !p.brush_engines.is_empty());
+        running && !engines_on && !host.idle()
+    }
+
     /// What brush engine `key` (`<id>.<key>`) is called, if its plugin is on.
     pub(crate) fn engine_label(&self, key: &str) -> Option<String> {
         let working = self.working();
@@ -1500,6 +1556,7 @@ impl CanvasSession {
         let look = hooks.view_look();
         let dim = hooks.view_dim_others();
         let smooth = hooks.view_smooth();
+        let (pictures, picks_pictures) = (hooks.pictures_shown(), hooks.picks_pictures());
         lap.mark("view");
         let sets = plugins.brush_sets();
         lap.mark("brush sets");
@@ -1554,6 +1611,11 @@ impl CanvasSession {
         }
         if st.plugin_surround != surround {
             st.plugin_surround = surround;
+            changed = true;
+        }
+        st.board.picks = picks_pictures;
+        if st.board.on != pictures {
+            st.board.on = pictures;
             changed = true;
         }
         let id = |p: &Option<Arc<crate::surround::SurroundPicture>>| p.as_ref().map(|p| p.id);
@@ -4079,7 +4141,10 @@ pub(crate) mod tests {
         let pasted = s.paste(picture).unwrap();
         assert_ne!(pasted, mask, "a new layer, as anything pasted");
         assert_eq!(s.layers().len(), layers + 1);
-        assert_eq!(s.take_failure().as_deref(), Some("A plugin stopped. Switched off: it crashed."));
+        assert_eq!(
+            s.take_failure().as_deref(),
+            Some("A plugin stopped. Switched off: it crashed. Turn it on again in Actions › Plugins.")
+        );
         assert_eq!(card(&plugins).problem.as_deref(), Some("Switched off: it crashed."));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4200,7 +4265,10 @@ pub(crate) mod tests {
         let plugins = filling(&s, &dir, module);
         pour_at(&s, 30.0, 30.0);
         assert!(red_at(&s, 30, 30) && red_at(&s, 199, 199), "the fill stays unclosed");
-        assert_eq!(s.take_failure().as_deref(), Some(format!("A plugin stopped. {reason}").as_str()));
+        assert_eq!(
+            s.take_failure().as_deref(),
+            Some(format!("A plugin stopped. {reason} Turn it on again in Actions › Plugins.").as_str())
+        );
         let stopped = card(&plugins);
         assert!(!stopped.on);
         assert_eq!(stopped.problem.as_deref(), Some(reason));
@@ -4493,7 +4561,10 @@ pub(crate) mod tests {
                 .apply(procraft_engine::geom::Vec2::new(10.0, 20.0));
             assert_eq!(at[0].pos, plain, "the sample goes through unchanged");
         }
-        assert_eq!(s.take_failure().as_deref(), Some("A plugin stopped. Switched off: it crashed."));
+        assert_eq!(
+            s.take_failure().as_deref(),
+            Some("A plugin stopped. Switched off: it crashed. Turn it on again in Actions › Plugins.")
+        );
         assert_eq!(s.take_failure(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }

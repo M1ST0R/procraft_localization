@@ -7,17 +7,20 @@
 //!   the studio follow (fields 3 to 5: its pattern, texture and blur shape, each a width, a height
 //!   and a byte of coverage a pixel, the MD5 of the picture's own pixels, and how many of them a
 //!   pixel of it stands for).
-//! - Loading: the data read again, and how the brush looks to the app: its tips (a round one at a
-//!   few softnesses for its blur, the hardest all or nothing with anti-aliasing off, spread by its attached blur shape if it has one, and its attached
-//!   pattern), its attached texture, how its dabs build up, its blend mode, and for a Watercolor
+//! - Loading: the data read again, and how the brush looks to the app: its tips (a round one, or a
+//!   square one if its pattern is one white pixel, at a few softnesses for its blur, the hardest all
+//!   or nothing with anti-aliasing off, spread by its attached blur shape if it has one, and its
+//!   attached pattern), its attached texture, how its dabs build up, its blend mode, and for a Watercolor
 //!   brush that it moves paint.
 
 use crate::format::{Ibis, Kind, switch};
 use crate::rec::{Record, fields, u32_of};
+use procraft_plugin::serde_json::json;
 
 /// What a brush is called that keeps its base brush's name (which isn't in its code).
 pub const UNNAMED: &str = "Untitled Brush";
-/// How many round tips there are, from hard to fully soft, and how many pixels across.
+/// How many plain tips (round or square) there are, from hard to fully soft, and how many pixels
+/// across.
 pub const SOFT_TIPS: u32 = 6;
 const TIP_SIDE: u32 = 64;
 /// The tip of a brush's own pattern, when the person attached one.
@@ -128,14 +131,67 @@ pub fn load(data: &[u8]) -> Option<Brush> {
 /// and data (field 2).
 pub fn import(_name: &str, bytes: &[u8]) -> Vec<u8> {
     let mut out = Record::new();
-    for b in brushes_in(bytes) {
-        let name = if b.name.trim().is_empty() { UNNAMED.to_owned() } else { b.name.trim().to_owned() };
+    let brushes = brushes_in(bytes);
+    for b in &brushes {
+        let name = shown_name(b);
         let mut r = Record::new();
-        r.field(1, name.as_bytes()).field(2, &data_of(&b, &[None, None, None]));
+        r.field(1, name.as_bytes()).field(2, &data_of(b, &[None, None, None]));
         out.field(1, &r.bytes());
+    }
+    for said in not_held(&brushes) {
+        out.field(2, said.as_bytes());
     }
     out.bytes()
 }
+
+fn shown_name(b: &Ibis) -> &str {
+    if b.name.trim().is_empty() { UNNAMED } else { b.name.trim() }
+}
+
+/// Marks a text for translation: the app puts it in its language.
+macro_rules! message {
+    ($source:literal) => {
+        $source
+    };
+}
+
+/// What an import says of the brushes that name pictures no code holds and the plugin doesn't have
+/// (their makers' own): which brushes, which pictures, and what they draw with in their place. Each
+/// a text for the app to translate.
+fn not_held(brushes: &[Ibis]) -> Vec<String> {
+    let lacks = |b: &Ibis, slot: usize| b.pictures()[slot].is_some_and(|d| !crate::pictures::carried(&d, slot));
+    let named = |lacking: &dyn Fn(&Ibis) -> bool| {
+        let names: Vec<&str> = brushes.iter().filter(|b| lacking(b)).map(shown_name).collect();
+        let more = if names.len() > NAMES_SAID { ", \u{2026}" } else { "" };
+        let said = names.iter().take(NAMES_SAID).map(|n| n.chars().take(40).collect()).collect::<Vec<String>>();
+        (!said.is_empty()).then(|| said.join(", ") + more)
+    };
+    let page = json!({ "message": message!("Pictures and sharing") });
+    let mut out = Vec::new();
+    if let Some(names) = named(&|b| lacks(b, 0)) {
+        let text = message!(
+            "{0}: the tip's picture isn't in the QR code, which only names it, so a plain round tip stands in. To use the picture, attach it in the brush studio under {1}."
+        );
+        out.push(json!([text, [names, page]]));
+    }
+    if let Some(names) = named(&|b| lacks(b, 1) || lacks(b, 2)) {
+        let mut which = Vec::new();
+        if brushes.iter().any(|b| lacks(b, 1)) {
+            which.push(message!("Texture"));
+        }
+        if brushes.iter().any(|b| lacks(b, 2)) {
+            which.push(message!("Blur shape"));
+        }
+        let text = message!(
+            "{0}: not in the QR code, which only names it: {1}. The brush draws without it. To use the picture, attach it in the brush studio under {2}."
+        );
+        out.push(json!([text, [names, { "messages": which }, page]]));
+    }
+    out.iter().map(|m| format!("@procraft:i18n:{m}")).collect()
+}
+
+/// The most brushes [`not_held`] names.
+const NAMES_SAID: usize = 8;
 
 /// The brushes of the codes in a picture file, in the order they are read.
 pub fn brushes_in(bytes: &[u8]) -> Vec<Ibis> {
@@ -243,28 +299,45 @@ pub fn digest(rgba: &[u8], colour: bool) -> [u8; 16] {
     md5::compute(&held).0
 }
 
-/// The hard round tip of a brush with anti-aliasing off: each pixel whose middle is within the
-/// round paints fully, the rest not at all (no rim smoothed).
-fn aliased_tip() -> Mask {
+/// What a brush without a picture for its pattern stamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outline {
+    Round,
+    Square,
+}
+
+impl Outline {
+    /// How far out (`x`, `y`) lies from its middle: on its rim at the distance its sides are at.
+    fn reach(self, x: f32, y: f32) -> f32 {
+        match self {
+            Outline::Round => (x * x + y * y).sqrt(),
+            Outline::Square => x.abs().max(y.abs()),
+        }
+    }
+}
+
+/// The hard tip of a brush with anti-aliasing off: each pixel whose middle is within its outline
+/// paints fully, the rest not at all (no rim smoothed).
+fn aliased_tip(outline: Outline) -> Mask {
     let half = TIP_SIDE as f32 / 2.0;
     let pixels = (0..TIP_SIDE * TIP_SIDE)
         .map(|i| {
             let (x, y) = ((i % TIP_SIDE) as f32 + 0.5 - half, (i / TIP_SIDE) as f32 + 0.5 - half);
-            if x * x + y * y <= half * half { 255 } else { 0 }
+            if outline.reach(x, y) <= half { 255 } else { 0 }
         })
         .collect();
     Mask::plain(TIP_SIDE, TIP_SIDE, pixels)
 }
 
-/// A round tip `k` of [`SOFT_TIPS`]: 0 hard (its rim smoothed over a pixel), the last soft from its
+/// A plain tip `k` of [`SOFT_TIPS`]: 0 hard (its rim smoothed over a pixel), the last soft from its
 /// middle out.
-fn round_tip(k: u32) -> Mask {
+fn plain_tip(outline: Outline, k: u32) -> Mask {
     let soft = (k as f32 / (SOFT_TIPS - 1) as f32).max(1.5 / TIP_SIDE as f32);
     let half = TIP_SIDE as f32 / 2.0;
     let pixels = (0..TIP_SIDE * TIP_SIDE)
         .map(|i| {
             let (x, y) = ((i % TIP_SIDE) as f32 + 0.5 - half, (i / TIP_SIDE) as f32 + 0.5 - half);
-            let r = (x * x + y * y).sqrt() / half;
+            let r = outline.reach(x, y) / half;
             let u = ((1.0 - r) / soft).clamp(0.0, 1.0);
             (255.0 * u * u * (3.0 - 2.0 * u)).round() as u8
         })
@@ -275,10 +348,10 @@ fn round_tip(k: u32) -> Mask {
 /// How many pixels a side a tip spread by a blur shape is made at.
 const SHAPED_SIDE: u32 = 32;
 
-/// Round tip `k` of [`SOFT_TIPS`] blurred by the shape the person attached: a hard round as much
-/// smaller as its blur takes, spread by the shape (as wide across as the round lost), so that the
-/// softest is the shape itself.
-fn shaped_tip(k: u32, shape: &Mask) -> Mask {
+/// Plain tip `k` of [`SOFT_TIPS`] blurred by the shape the person attached: a hard one as much
+/// smaller as its blur takes, spread by the shape (as wide across as it lost), so that the softest is
+/// the shape itself.
+fn shaped_tip(outline: Outline, k: u32, shape: &Mask) -> Mask {
     let soft = k as f32 / (SOFT_TIPS - 1) as f32;
     let half = SHAPED_SIDE as f32 / 2.0;
     let side = ((soft * SHAPED_SIDE as f32).round() as u32).max(1);
@@ -290,17 +363,17 @@ fn shaped_tip(k: u32, shape: &Mask) -> Mask {
         })
         .collect();
     if kernel.is_empty() {
-        return round_tip(k);
+        return plain_tip(outline, k);
     }
     let r = (half * (1.0 - soft)).max(0.5);
     let mut sums = vec![0.0_f32; (SHAPED_SIDE * SHAPED_SIDE) as usize];
     for (i, s) in sums.iter_mut().enumerate() {
         let (x, y) = ((i as u32 % SHAPED_SIDE) as f32 + 0.5 - half, (i as u32 / SHAPED_SIDE) as f32 + 0.5 - half);
-        *s = kernel.iter().filter(|(dx, dy, _)| (x - dx).powi(2) + (y - dy).powi(2) <= r * r).map(|k| k.2).sum();
+        *s = kernel.iter().filter(|(dx, dy, _)| outline.reach(x - dx, y - dy) <= r).map(|k| k.2).sum();
     }
     let most = sums.iter().copied().fold(0.0, f32::max);
     if most <= 0.0 {
-        return round_tip(k);
+        return plain_tip(outline, k);
     }
     Mask::plain(SHAPED_SIDE, SHAPED_SIDE, sums.iter().map(|s| (255.0 * s / most).round() as u8).collect())
 }
@@ -377,7 +450,8 @@ const ERASER: u16 = 6;
 impl Brush {
     /// The brush as it draws: each picture its code names and the person hasn't attached is our
     /// own drawing of it if the plugin carries one ([`crate::pictures`]); any other stays a plain
-    /// round tip and no texture, as a code alone can't bring a picture its brush's maker drew.
+    /// round tip and no texture, as a code alone can't bring a picture its brush's maker drew. A
+    /// pattern of one white pixel is no picture to look for: it stamps a square ([`Ibis::square`]).
     pub fn with_built_in(mut self) -> Brush {
         let named = self.ibis.pictures();
         for (k, slot) in self.pictures.iter_mut().enumerate() {
@@ -392,11 +466,12 @@ impl Brush {
     pub fn look(&self) -> Vec<u8> {
         let mut look = Record::new();
         let aliased = self.ibis.switches() & switch::ANTI_ALIASING == 0;
+        let outline = if self.ibis.square() { Outline::Square } else { Outline::Round };
         for k in 0..SOFT_TIPS {
             let tip = match &self.pictures[2] {
-                Some(shape) if k > 0 => shaped_tip(k, shape),
-                _ if k == 0 && aliased => aliased_tip(),
-                _ => round_tip(k),
+                Some(shape) if k > 0 => shaped_tip(outline, k, shape),
+                _ if k == 0 && aliased => aliased_tip(outline),
+                _ => plain_tip(outline, k),
             };
             look.field(1, &tip.record());
         }
@@ -485,6 +560,49 @@ pub mod tests {
         assert!(import("x.png", b"not a picture").is_empty());
     }
 
+    /// A picture a brush's maker drew is in no code, only its digest: the import names the brushes it
+    /// is missing from and what stands in (#622: "it just imports a default brush"). Pictures the
+    /// plugin has, and one white pixel (none), say nothing.
+    #[test]
+    fn an_import_says_whose_pictures_a_code_only_names() {
+        use crate::format::tests::{PEN, naming};
+        let of = |name: &str, pattern: [u8; 16], texture: Option<[u8; 16]>| {
+            let mut d = naming(chunk(0, name, &[], FRESH_A, FRESH_B), pattern);
+            if let Some(t) = texture {
+                d[0xb4..0xc4].copy_from_slice(&t);
+            }
+            code_of(&d)
+        };
+        let said = |codes: &[Vec<u8>]| -> Vec<String> {
+            let codes: Vec<&[u8]> = codes.iter().map(Vec::as_slice).collect();
+            let (w, h, px) = picture_of(&codes, 3);
+            let made = import("brushes.png", &grey_png(w, h, &px));
+            assert_eq!(fields(&made).filter(|(id, _)| *id == 1).count(), codes.len(), "every brush still comes in");
+            fields(&made).filter(|(id, _)| *id == 2).map(|(_, v)| String::from_utf8(v.to_vec()).unwrap()).collect()
+        };
+        assert!(said(&[of("Pen A", PEN, None)]).is_empty(), "a picture the plugin has");
+        assert!(said(&[of("Square", crate::format::NO_PICTURE, None)]).is_empty(), "one white pixel");
+        let paws = said(&[of("Paws", [0x5a; 16], None), of("Pen A", PEN, None), of("", [0x5b; 16], None)]);
+        assert_eq!(paws.len(), 1, "once for them all: {paws:?}");
+        assert!(paws[0].starts_with("@procraft:i18n:[") && paws[0].contains("a plain round tip stands in"), "{paws:?}");
+        assert!(paws[0].contains(&format!("\"Paws, {UNNAMED}\"")) && !paws[0].contains("Pen A"), "{paws:?}");
+        let rough = said(&[of("Rough", PEN, Some([0xa5; 16]))]);
+        assert_eq!(rough.len(), 1);
+        assert!(rough[0].contains("draws without it") && rough[0].contains("[\"Texture\"]"), "{rough:?}");
+    }
+
+    /// The engine takes pictures by every ending the app reads codes in: PNG and JPEG, and WebP,
+    /// GIF and BMP as pictures saved from the web or sent on often are (#572).
+    #[test]
+    fn the_engine_takes_pictures_saved_from_the_web() {
+        let manifest: procraft_plugin::serde_json::Value =
+            procraft_plugin::serde_json::from_str(include_str!("../manifest.json")).unwrap();
+        let accepts = manifest["brush_engines"][0]["accepts"].as_array().unwrap();
+        for ending in ["png", "jpg", "jpeg", "webp", "gif", "bmp"] {
+            assert!(accepts.iter().any(|a| a == ending), "{ending}");
+        }
+    }
+
     /// A PNG of RGBA pixels (`alpha`: with its alpha, else RGB), `w` × `h`.
     fn colour_png(w: usize, h: usize, rgba: &[u8], alpha: bool) -> Vec<u8> {
         let mut out = Vec::new();
@@ -550,8 +668,8 @@ pub mod tests {
         assert!(look.contains(&(2, vec![1])), "constant opacity: built up to its opacity");
         assert!(!look.iter().any(|(i, _)| *i == 9));
         // the hard tip is solid to its rim, the softest fades from its middle
-        let hard = round_tip(0);
-        let soft = round_tip(SOFT_TIPS - 1);
+        let hard = plain_tip(Outline::Round, 0);
+        let soft = plain_tip(Outline::Round, SOFT_TIPS - 1);
         let mid = (TIP_SIDE * (TIP_SIDE / 2) + TIP_SIDE / 2) as usize;
         let near_rim = (TIP_SIDE * (TIP_SIDE / 2) + TIP_SIDE - 3) as usize;
         assert!(hard.pixels[mid] == 255 && hard.pixels[near_rim] > 200);
@@ -577,7 +695,7 @@ pub mod tests {
             let tips: Vec<Mask> =
                 fields(&b.look()).filter(|(i, _)| *i == 1).map(|(_, v)| Mask::read(v).unwrap()).collect();
             assert_eq!(tips.len(), SOFT_TIPS as usize);
-            assert_eq!(tips[1..], (1..SOFT_TIPS).map(round_tip).collect::<Vec<_>>()[..]);
+            assert_eq!(tips[1..], (1..SOFT_TIPS).map(|k| plain_tip(Outline::Round, k)).collect::<Vec<_>>()[..]);
             tips[0].clone()
         };
         let (hard, smooth) = (tip(FRESH_A & !switch::ANTI_ALIASING), tip(FRESH_A));

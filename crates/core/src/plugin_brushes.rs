@@ -65,6 +65,8 @@ mod field {
     pub const MADE_NAME: u16 = 1;
     pub const MADE_DATA: u16 = 2;
     pub const MADE_THUMBNAIL: u16 = 3;
+    /// What to tell the person of the file beside them.
+    pub const SAID: u16 = 2;
     /// A look: its tips (each width, height, pixels), how its dabs build up, its blend mode,
     /// whether it erases, its texture and its second stroke.
     pub const TIP: u16 = 1;
@@ -733,12 +735,14 @@ impl ImportTrouble {
     }
 }
 
-/// What the engines on made of a brush file: the brushes; if one couldn't, its label and why;
+/// What the engines on made of a brush file: the brushes; what one says of them (its label, its
+/// words in the interface's language); if one couldn't, its label and why;
 /// whether the file is a pack of brushes (a zip) rather than one; and the most memory an import's
 /// copy of a plugin's code came to (bytes).
 #[derive(Debug, Default)]
 pub(crate) struct EnginesMade {
     pub made: Vec<MadeBrush>,
+    pub said: Option<(String, String)>,
     pub trouble: Option<(String, ImportTrouble)>,
     pub pack: bool,
     pub memory: usize,
@@ -769,11 +773,15 @@ pub(crate) fn make_brushes_following(
     limits: ImportLimits,
 ) -> Option<EnginesMade> {
     let ending = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    let cancelled = || following.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    // a plugin on whose engine reads the file, still starting (the file opened with the app, or
+    // brought in as the plugin was turned on), is waited for: else the app's own reading alone
+    // took it
+    wait_for_starting(hooks, ending.as_deref(), &cancelled, STARTING_WAIT);
     let engines = hooks.engines_reading(ending.as_deref());
     if engines.is_empty() {
         return None;
     }
-    let cancelled = || following.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
     let mut out = EnginesMade::default();
     for (plugin, running, index, key) in engines {
         let label = hooks.engine_label(&key).unwrap_or_default();
@@ -792,8 +800,10 @@ pub(crate) fn make_brushes_following(
         };
         out.pack |= record.get(span.0..span.0 + 4) == Some(&b"PK\x03\x04"[..]);
         let started = std::time::Instant::now();
+        let mut messages = crate::i18n::PluginMessages::default();
         let answer = match hooks.copier(&plugin) {
             Some(copy) => copy(limits.memory).and_then(|mut copied| {
+                messages = copied.messages();
                 let answer = copied.brush_import(index, record, span, (limits.steps, limits.time), following);
                 out.memory = out.memory.max(copied.memory_used());
                 log::info!(
@@ -817,7 +827,16 @@ pub(crate) fn make_brushes_following(
             }
         };
         match answer {
-            Ok(answer) => out.made.extend(read_made(&answer, &key)),
+            Ok(answer) => {
+                out.made.extend(read_made(&answer, &key));
+                for words in read_said(&answer) {
+                    let words: String = messages.text(words).chars().take(MOST_SAID).collect();
+                    match &mut out.said {
+                        Some((_, said)) => *said = format!("{said}\n\n{words}"),
+                        None => out.said = Some((label.clone(), words)),
+                    }
+                }
+            }
             Err(stop) => {
                 log::warn!("{key} couldn't make brushes of {name}: {stop:?}");
                 out.trouble = Some((label, ImportTrouble::of(stop)));
@@ -825,6 +844,43 @@ pub(crate) fn make_brushes_following(
         }
     }
     Some(out)
+}
+
+/// The longest an import waits for a plugin still starting whose brush engine reads the file
+/// (compiling its code on a slow phone under load takes seconds); past it the file comes in as
+/// the app read it.
+const STARTING_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Waits, up to `most` or until `cancelled`, while a plugin on is still starting whose brush engine
+/// reads files whose names end `ending` (see [`Hooks::engines_starting`]).
+fn wait_for_starting(hooks: &Hooks, ending: Option<&str>, cancelled: &dyn Fn() -> bool, most: std::time::Duration) {
+    let started = std::time::Instant::now();
+    let mut starting = hooks.engines_starting(ending);
+    while !starting.is_empty() && !cancelled() && started.elapsed() < most {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        starting.retain(|h| hooks.still_starting(h));
+    }
+    if let Some(host) = starting.first() {
+        log::warn!("an import went on without {} (still starting)", host.id);
+    } else if started.elapsed() >= std::time::Duration::from_millis(5) {
+        log::info!("an import waited {:?} for a brush engine to start", started.elapsed());
+    }
+}
+
+/// The most characters of one thing an engine says of a file.
+const MOST_SAID: usize = 800;
+/// The most things an engine says of a file.
+const MOST_SAYINGS: usize = 4;
+
+/// What the record an engine answered an import with says to tell the person.
+fn read_said(record: &[u8]) -> Vec<String> {
+    fields(record)
+        .filter(|(f, _)| *f == field::SAID)
+        .filter_map(|(_, value)| std::str::from_utf8(value).ok())
+        .filter(|words| !words.trim().is_empty())
+        .take(MOST_SAYINGS)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The brushes in the record an engine `key` answered an import with.
@@ -853,10 +909,23 @@ pub(crate) fn read_made(record: &[u8], key: &str) -> Vec<MadeBrush> {
 /// `brushes` (as the app read a file) with what engines `made` of it: each such brush joins the one
 /// of its name not yet joined, or comes in on a round brush after them.
 pub(crate) fn join_made(brushes: &mut Vec<Brush>, made: Vec<MadeBrush>) {
+    join_made_shown(brushes, made, crate::tr);
+}
+
+/// [`join_made`], the app's own reading having named a brush as the interface's language shows
+/// its engine's name (`shown`: an unnamed brush's stand-in name, which an engine leaves in English):
+/// in another language than English it joined none, and the brush came in twice, once drawn by
+/// the built-in reader.
+fn join_made_shown(brushes: &mut Vec<Brush>, made: Vec<MadeBrush>, shown: impl Fn(&str) -> &str) {
     let mut joined = vec![false; brushes.len()];
     for m in made {
         let engine = Some(OutsideBrush { engine: m.engine, data: m.data.into() });
-        let at = brushes.iter().zip(&joined).position(|(b, &j)| !j && b.name.trim() == m.name.trim());
+        let name = m.name.trim();
+        let at = brushes
+            .iter()
+            .zip(&joined)
+            .position(|(b, &j)| !j && b.name.trim() == name)
+            .or_else(|| brushes.iter().zip(&joined).position(|(b, &j)| !j && b.name.trim() == shown(name).trim()));
         match at.and_then(|i| brushes.get_mut(i).map(|b| (i, b))) {
             Some((i, b)) => {
                 b.engine = engine;
@@ -1600,8 +1669,13 @@ pub(crate) fn engine_stroke(
         let rect = procraft_engine::geom::IRect::new(x0, y0, x0 + side, y0 + side);
         let (width, height) = canvas.size();
         let got = rect.intersect(procraft_engine::geom::IRect::from_size(width, height));
-        let pixels = canvas.read_layer_part(gpu, layer, got).ok()?;
         let mut square = vec![0_u8; (side * side * 4) as usize];
+        // a stroke starting off the canvas has nothing under it there: clear (none read, and no row
+        // of no pixels to go through)
+        if got.is_empty() {
+            return Some((x0, y0, side as u32, square));
+        }
+        let pixels = canvas.read_layer_part(gpu, layer, got).ok()?;
         for (row, line) in pixels.chunks_exact((got.width() * 4) as usize).enumerate() {
             for (column, p) in line.as_chunks::<4>().0.iter().enumerate() {
                 let (sx, sy) = (got.x0 - x0 + column as i32, got.y0 - y0 + row as i32);
@@ -1906,7 +1980,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
         assert_eq!(plugins.install(packed), None);
-        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
+        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita tools").unwrap().id;
         assert!(plugins.set_on(id.clone(), true));
         // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
         crate::plugin_migrate_tests::settled(&plugins);
@@ -2343,6 +2417,347 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A QR code pen whose pattern is one white pixel (our own code: no anti-aliasing, its ends 40 %
+    /// thick), tapped through the bundled plugin: an upright square, as wide as it is tall, inked to
+    /// its corners, as the app the brushes come from draws such a pen; not a round dot, nor one the
+    /// ends' 40 % makes a sixth of the size.
+    #[test]
+    fn a_qr_code_pen_of_one_white_pixel_taps_an_upright_square() {
+        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let s = crate::CanvasSession::new(200, 120);
+        {
+            let mut st = s.shared.lock();
+            st.window_size = (200, 120);
+            st.view = Some(procraft_engine::view::View::fit((200, 120), (200, 120)));
+            st.gpu = Some(gpu);
+            st.ensure_canvas();
+        }
+        let dir = std::env::temp_dir().join(format!("procraft-qr-square-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
+        let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "ibis-brushes").unwrap().1;
+        assert_eq!(plugins.install(packed.to_vec()), None);
+        let id = plugins.plugins().into_iter().find(|p| p.name == "ibisPaint brushes").unwrap().id;
+        assert!(plugins.set_on(id, true));
+        crate::plugin_migrate_tests::settled(&plugins);
+        s.use_plugins(Arc::clone(&plugins));
+        let code = procraft_engine::base64::decode("SVBCWgACI0RjZGBiYmBgrGQAkgwM6gJAgtHxAwMDCNudOXMWhO0bGBhAGARslK9zgdgrFJhEYGLoAJc4PoCux27mzFlASmCpP4PjyofRrPyqR5I/3i7xxCrG7pxflJdaVAzS+B8I7IG0rc+Zsw4LsNqFzVA8gAmnIHLA4BDD4IM9Bw1YiHv/1QMA").unwrap();
+        let q = qrcode::QrCode::with_error_correction_level(&code, qrcode::EcLevel::M).unwrap();
+        let (scale, margin) = (4, 16);
+        let side = q.width() * scale + 2 * margin;
+        let mut grey = vec![255_u8; side * side];
+        for y in 0..q.width() * scale {
+            for x in 0..q.width() * scale {
+                if q[(x / scale, y / scale)] == qrcode::Color::Dark {
+                    grey[(margin + y) * side + margin + x] = 0;
+                }
+            }
+        }
+        let png = crate::brush_files::sized_gray_png(side as u32, side as u32, &grey);
+        let read = crate::read_brushes(png, Some("square.png".to_owned())).unwrap();
+        let set = s.add_brushes_read(read, 0).unwrap();
+        assert!(s.select_brush(set, 0));
+        s.wait_for_look();
+        let layer = s.add_layer();
+        s.set_color(0.0, 0.0, 0.0);
+        let at = |time_ms: f64| crate::PenSample {
+            x: 100.5,
+            y: 60.5,
+            pressure: 1.0,
+            tilt: 0.0,
+            orientation: 0.0,
+            time_ms,
+            roll: 0.0,
+        };
+        s.stroke_begin(crate::PointerKind::Stylus, vec![at(0.0)]);
+        s.stroke_end(vec![]);
+        let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let on: Vec<(usize, usize)> =
+            (0..200 * 120).filter(|i| px[i * 4 + 3] > 127).map(|i| (i % 200, i / 200)).collect();
+        let soft = px.as_chunks::<4>().0.iter().filter(|p| p[3] != 0 && p[3] != 255).count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!on.is_empty(), "the tap laid ink");
+        let span = |v: Vec<usize>| v.iter().max().unwrap() + 1 - v.iter().min().unwrap();
+        let (wide, tall) = (span(on.iter().map(|p| p.0).collect()), span(on.iter().map(|p| p.1).collect()));
+        println!("the tap: {wide} x {tall}, {} inked, {soft} soft", on.len());
+        assert!(wide >= 8 && wide == tall, "{wide} x {tall}");
+        assert_eq!(on.len(), wide * tall, "inked to its corners");
+        assert_eq!(soft, 0, "without anti-aliasing every pixel whole or clear");
+    }
+
+    /// A session on a canvas `w` × `h` with the QR code brushes plugin as the app comes with it, on,
+    /// and the brush of `code` (a QR code's bytes) chosen; none without a GPU. With the plugins and
+    /// the folder they are kept in.
+    fn qr_session(
+        name: &str,
+        w: u32,
+        h: u32,
+        code: &[u8],
+    ) -> Option<(Arc<crate::CanvasSession>, Arc<crate::Plugins>, std::path::PathBuf)> {
+        let gpu = procraft_gpu::Gpu::headless().ok()?;
+        let s = crate::CanvasSession::new(w, h);
+        {
+            let mut st = s.shared.lock();
+            st.window_size = (w, h);
+            st.view = Some(procraft_engine::view::View::fit((w, h), (w, h)));
+            st.gpu = Some(gpu);
+            st.ensure_canvas();
+        }
+        let dir = std::env::temp_dir().join(format!("procraft-qr-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
+        let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "ibis-brushes").unwrap().1;
+        assert_eq!(plugins.install(packed.to_vec()), None);
+        let id = plugins.plugins().into_iter().find(|p| p.name == "ibisPaint brushes").unwrap().id;
+        assert!(plugins.set_on(id, true));
+        crate::plugin_migrate_tests::settled(&plugins);
+        s.use_plugins(Arc::clone(&plugins));
+        let q = qrcode::QrCode::with_error_correction_level(code, qrcode::EcLevel::M).unwrap();
+        let (scale, margin) = (4, 16);
+        let side = q.width() * scale + 2 * margin;
+        let mut grey = vec![255_u8; side * side];
+        for y in 0..q.width() * scale {
+            for x in 0..q.width() * scale {
+                if q[(x / scale, y / scale)] == qrcode::Color::Dark {
+                    grey[(margin + y) * side + margin + x] = 0;
+                }
+            }
+        }
+        let png = crate::brush_files::sized_gray_png(side as u32, side as u32, &grey);
+        let read = crate::read_brushes(png, Some(format!("{name}.png"))).unwrap();
+        let set = s.add_brushes_read(read, 0).unwrap();
+        assert!(s.select_brush(set, 0));
+        s.wait_for_look();
+        Some((s, plugins, dir))
+    }
+
+    /// The QR code brushes' engine, as the plugin's card names it.
+    const IBIS_ENGINE: &str = "io.github.artcraftandroid.ibis-brushes.ibis";
+
+    /// A QR code pen at the least spacing there is (1 % of its width, counted as at least 3 px, its
+    /// width falling with speed and pressure: our own code, like one a person shared whose plugin was
+    /// switched off as too slow on their phone), flicked with a light pen faster and faster: no call
+    /// of its strokes spends a quarter of what one may (each dab took about 11,000 steps, and a call
+    /// laying some 3,700 of them took all a call may: the app switched the plugin off, and its
+    /// brushes drew as the app reads them), and the plugin stays on.
+    #[test]
+    fn a_qr_code_pen_at_its_least_spacing_flicked_fast_stays_well_within_what_a_call_may_spend() {
+        let code = procraft_engine::base64::decode("SVBCWgACI0RjZGBiYmBgrGQAkgwM6gJAgtEJSDp+YGCwO3PmrL3PmbMOQEEQBgEb5etc9g0MDCsUmGRANAiAaHsGBICJ4wP7jY2N7SVnzsKlx24mWE5gwwtLs8yjt6+0fAlxmPipyg0kttSfwXHlw2hWftUjyR9vl3gysDvnF+WlFhWDNP4HApBjbEEOX4DVbkwD8AImnIJgjzfgFcPggz0HDFgQhrj3Xz0A").unwrap();
+        let Some((s, plugins, dir)) = qr_session("least-spacing", 1200, 800, &code) else { return };
+        let _ = s.add_layer();
+        s.set_color(0.0, 0.0, 0.0);
+        for speed in [3000.0_f32, 8000.0, 20_000.0, 40_000.0] {
+            // a light pen across and back, 120 samples a second
+            let at = |k: usize| {
+                let t = k as f32 / 120.0;
+                let d = (speed * t) % 2000.0;
+                crate::PenSample {
+                    x: 100.0 + if d < 1000.0 { d } else { 2000.0 - d },
+                    y: 400.0,
+                    pressure: 0.35,
+                    tilt: 0.0,
+                    orientation: 0.0,
+                    time_ms: f64::from(t) * 1000.0,
+                    roll: 0.0,
+                }
+            };
+            s.stroke_begin(crate::PointerKind::Stylus, vec![at(0)]);
+            for k in 1..60 {
+                s.stroke_add(vec![at(k)]);
+            }
+            s.stroke_end(vec![]);
+        }
+        let hooks = plugins.hooks();
+        let (_, running, _) = hooks.engine(IBIS_ENGINE).expect("the plugin still on");
+        let most = crate::hooks::at_work(&running).most_stroke_spent();
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("the most a call of these strokes spent: {most} steps of the {} a call may", 40_000_000);
+        assert!(most > 0, "it drew");
+        assert!(most < 10_000_000, "a quarter of a call's at most: {most}");
+    }
+
+    /// A Watercolor QR code brush (one users shared, made a Watercolor brush) started off the canvas,
+    /// where there is nothing under it to pick up, draws on in; it took the app down (Discord).
+    #[test]
+    fn a_watercolor_qr_code_brush_started_off_the_canvas_draws_on_in() {
+        let code = procraft_engine::base64::decode("SVBCWgABrnhjZGBiYmBgVGBgYgDRliDs8ICBwfEDA4P9di5bEHZgYGAAYRCwC6l6aN/AwLBCQUAWRIMAjIYBdD42sN/qoYe9OJctLj12M2fOAlICSx8qSe5Vr7c7kP5L09R+30+wmD+D48qH0az8qkeSP94u8WTgurDwwu6LEy9sv9gN0vv///9su1a5HbY+Z846LMBqPaYZaMBuStVDZP7///9uAAA=").unwrap();
+        let mut body = miniz_oxide::inflate::decompress_to_vec(&code[8..]).unwrap();
+        body[0x0a..0x0c].copy_from_slice(&1_u16.to_be_bytes());
+        let code = [&code[..8], &miniz_oxide::deflate::compress_to_vec(&body, 6)[..]].concat();
+        let Some((s, _plugins, dir)) = qr_session("off-canvas", 200, 120, &code) else { return };
+        let layer = s.add_layer();
+        s.set_color(0.0, 0.0, 0.0);
+        let at = |x: f32| crate::PenSample {
+            x,
+            y: 60.0,
+            pressure: 1.0,
+            tilt: 0.0,
+            orientation: 0.0,
+            time_ms: f64::from(x + 60.0) * 2.0,
+            roll: 0.0,
+        };
+        s.stroke_begin(crate::PointerKind::Stylus, vec![at(-60.0)]);
+        s.stroke_add((-59..=150).map(|x| at(x as f32)).collect());
+        s.stroke_end(vec![]);
+        let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let inked = (0..200).filter(|&x| px[(60 * 200 + x) * 4 + 3] > 0).count();
+        assert!(inked > 100, "it drew on into the canvas: {inked} pixels of its row");
+    }
+
+    /// A plugin the app switches off says so once, by its name, why, and where it is turned on again;
+    /// turned on there, it runs again and its brushes are its engine's again.
+    #[test]
+    fn a_plugin_switched_off_as_too_slow_says_whose_it_is_and_where_it_is_turned_on_again() {
+        let dir = std::env::temp_dir().join(format!("procraft-qr-stopped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
+        let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "ibis-brushes").unwrap().1;
+        assert_eq!(plugins.install(packed.to_vec()), None);
+        let id = plugins.plugins().into_iter().find(|p| p.name == "ibisPaint brushes").unwrap().id;
+        assert!(plugins.set_on(id.clone(), true));
+        crate::plugin_migrate_tests::settled(&plugins);
+        let hooks = plugins.hooks();
+        assert!(hooks.engine(IBIS_ENGINE).is_some());
+        hooks.stopped(&id, Stop::TooSlow);
+        assert_eq!(
+            hooks.take_said().as_deref(),
+            Some("ibisPaint brushes stopped. Switched off: it took too long. Turn it on again in Actions › Plugins."),
+        );
+        assert_eq!(hooks.take_said(), None, "said once");
+        let card = |plugins: &crate::Plugins| plugins.plugins().into_iter().find(|p| p.id == id).unwrap();
+        let off = card(&plugins);
+        assert_eq!((off.on, off.problem.as_deref()), (false, Some(Stop::TooSlow.text())));
+        assert!(hooks.engine(IBIS_ENGINE).is_none(), "its brushes draw as the app reads them meanwhile");
+        // turned on again where it says
+        assert!(plugins.set_on(id.clone(), true));
+        crate::plugin_migrate_tests::settled(&plugins);
+        let on = card(&plugins);
+        assert_eq!((on.on, on.problem), (true, None));
+        assert!(plugins.hooks().engine(IBIS_ENGINE).is_some(), "its engine draws its brushes again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// QR code brushes with a blend mode (#591), drawn through the bundled plugin in orange across a
+    /// clear layer and across pale blue paint on it: Multiply and Darken lay the colour itself where
+    /// the layer is clear, as either mode does over nothing; over the paint a plain brush multiplies
+    /// it, or keeps the darker of each channel. A Watercolor brush, which lays its paint in place
+    /// mixed with what is there, lays the colour where the layer is clear and the colour mixed with
+    /// the paint over it. None lays black.
+    #[test]
+    fn a_qr_code_brush_with_a_blend_mode_lays_its_colour_not_black() {
+        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let s = crate::CanvasSession::new(200, 120);
+        {
+            let mut st = s.shared.lock();
+            st.window_size = (200, 120);
+            st.view = Some(procraft_engine::view::View::fit((200, 120), (200, 120)));
+            st.gpu = Some(gpu);
+            st.ensure_canvas();
+        }
+        let dir = std::env::temp_dir().join(format!("procraft-qr-blend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
+        let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "ibis-brushes").unwrap().1;
+        assert_eq!(plugins.install(packed.to_vec()), None);
+        let id = plugins.plugins().into_iter().find(|p| p.name == "ibisPaint brushes").unwrap().id;
+        assert!(plugins.set_on(id, true));
+        crate::plugin_migrate_tests::settled(&plugins);
+        s.use_plugins(Arc::clone(&plugins));
+        // the brush of a code users shared ("Tears", a Double brush), made a plain (Mono, 0) or a
+        // Watercolor (1) brush with blend mode Multiply (2) or Darken (13), built up over its
+        // dabs (constant opacity off) and, as a Watercolor, mixing in nothing it picks up, fully
+        // opaque and dragging nothing
+        let code = procraft_engine::base64::decode("SVBCWgABrnhjZGBiYmBgVGBgYgDRliDs8ICBwfEDA4P9di5bEHZgYGAAYRCwC6l6aN/AwLBCQUAWRIMAjIYBdD42sN/qoYe9OJctLj12M2fOAlICSx8qSe5Vr7c7kP5L09R+30+wmD+D48qH0az8qkeSP94u8WTgurDwwu6LEy9sv9gN0vv///9su1a5HbY+Z846LMBqPaYZaMBuStVDZP7///9uAAA=").unwrap();
+        let body = miniz_oxide::inflate::decompress_to_vec(&code[8..]).unwrap();
+        let named = usize::from(u16::from_be_bytes([body[0xc4], body[0xc5]]));
+        let blend_at = 0xc6 + named + if named > 0 { 2 } else { 0 };
+        let picture = |kind: u16, blend: u16| {
+            let mut b = body.clone();
+            b[0x0a..0x0c].copy_from_slice(&kind.to_be_bytes());
+            b[blend_at..blend_at + 2].copy_from_slice(&blend.to_be_bytes());
+            let switches = u32::from_be_bytes(b[0x38..0x3c].try_into().unwrap()) & !(1 << 27);
+            b[0x38..0x3c].copy_from_slice(&switches.to_be_bytes());
+            for at in [0x6c, 0x70, 0x74] {
+                b[at..at + 4].copy_from_slice(&0.0_f32.to_be_bytes());
+            }
+            let c = [&code[..8], &miniz_oxide::deflate::compress_to_vec(&b, 6)[..]].concat();
+            let q = qrcode::QrCode::with_error_correction_level(&c, qrcode::EcLevel::M).unwrap();
+            let (scale, margin) = (4, 16);
+            let side = q.width() * scale + 2 * margin;
+            let mut grey = vec![255_u8; side * side];
+            for y in 0..q.width() * scale {
+                for x in 0..q.width() * scale {
+                    if q[(x / scale, y / scale)] == qrcode::Color::Dark {
+                        grey[(margin + y) * side + margin + x] = 0;
+                    }
+                }
+            }
+            crate::brush_files::sized_gray_png(side as u32, side as u32, &grey)
+        };
+        let (orange, paint) = ([229_u8, 127, 51], [200_u8, 220, 255]);
+        // a pixel's colour, unpremultiplied, and its alpha
+        let straight = |p: &[u8]| -> ([f32; 3], u8) {
+            let a = f32::from(p[3]).max(1.0) / 255.0;
+            ([0, 1, 2].map(|k| f32::from(p[k]) / a), p[3])
+        };
+        let near = |c: [f32; 3], want: [u8; 3], by: f32| (0..3).all(|k| (c[k] - f32::from(want[k])).abs() <= by);
+        for (kind, blend) in [(0_u16, 2_u16), (0, 13), (1, 2), (1, 13)] {
+            let read = crate::read_brushes(picture(kind, blend), Some("blend.png".to_owned())).unwrap();
+            let set = s.add_brushes_read(read, 0).unwrap();
+            assert!(s.select_brush(set, 0));
+            s.wait_for_look();
+            // the paint on the layer's left half; the stroke across both halves
+            let layer = s.add_layer();
+            {
+                let mut st = s.shared.lock();
+                let rect = procraft_engine::geom::IRect::new(0, 0, 100, 120);
+                let pale = [paint[0], paint[1], paint[2], 255];
+                st.rewrite_layer(procraft_engine::document::LayerId(layer), rect, pale.repeat(100 * 120));
+            }
+            let [r, g, b] = orange.map(|v| f32::from(v) / 255.0);
+            s.set_color(r, g, b);
+            let at = |x: f32| crate::PenSample {
+                x,
+                y: 60.0,
+                pressure: 1.0,
+                tilt: 0.0,
+                orientation: 0.0,
+                time_ms: f64::from(x) * 2.0,
+                roll: 0.0,
+            };
+            s.stroke_begin(crate::PointerKind::Stylus, vec![at(20.0)]);
+            s.stroke_add((21..=180).map(|x| at(x as f32)).collect());
+            s.stroke_end(vec![]);
+            let px = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+            let pixel = |x: usize, y: usize| px[(y * 200 + x) * 4..(y * 200 + x) * 4 + 4].to_vec();
+            let (clear, clear_alpha) = straight(&pixel(140, 60));
+            let over = pixel(60, 60);
+            println!("kind {kind} blend {blend}: on the clear layer {:?}, over the paint {over:?}", pixel(140, 60));
+            let what = format!("kind {kind}, blend {blend}");
+            assert!(
+                clear_alpha >= 128 && near(clear, orange, 6.0),
+                "{what}: the colour where the layer is clear, {clear:?}"
+            );
+            assert_eq!(over[3], 255, "{what}");
+            let over = [over[0], over[1], over[2]].map(f32::from);
+            if kind == 0 {
+                let want: [u8; 3] = std::array::from_fn(|k| match blend {
+                    2 => ((u32::from(orange[k]) * u32::from(paint[k]) + 127) / 255) as u8,
+                    _ => orange[k].min(paint[k]),
+                });
+                assert!(near(over, want, 4.0), "{what}: over the paint {over:?}, not {want:?}");
+            } else {
+                let between = (0..3).all(|k| {
+                    let (lo, hi) = (orange[k].min(paint[k]), orange[k].max(paint[k]));
+                    over[k] >= f32::from(lo) - 6.0 && over[k] <= f32::from(hi) + 6.0
+                });
+                assert!(between, "{what}: over the paint the colour mixed with it, {over:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A Double brush a tester shared as a picture of its code ("for design"), brought in as the app
     /// brings a picture in and drawn through the bundled plugin, with the colour black and a salmon
     /// second colour (#C67766), then with the salmon as the colour: its body is the brush's own pale
@@ -2455,7 +2870,7 @@ pub(crate) mod tests {
         let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
         let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "krita-brushes").unwrap().1;
         assert_eq!(plugins.install(packed.to_vec()), None);
-        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
+        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita tools").unwrap().id;
         assert!(plugins.set_on(id, true));
         // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
         crate::plugin_migrate_tests::settled(&plugins);
@@ -2538,7 +2953,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
         assert_eq!(plugins.install(packed), None);
-        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
+        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita tools").unwrap().id;
         assert!(plugins.set_on(id.clone(), true));
         // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
         crate::plugin_migrate_tests::settled(&plugins);
@@ -2711,7 +3126,7 @@ pub(crate) mod tests {
         let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
         let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "krita-brushes").unwrap().1;
         assert_eq!(plugins.install(packed.to_vec()), None);
-        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
+        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita tools").unwrap().id;
         assert!(plugins.set_on(id, true));
         // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
         crate::plugin_migrate_tests::settled(&plugins);
@@ -2797,7 +3212,7 @@ pub(crate) mod tests {
         let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
         let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "krita-brushes").unwrap().1;
         assert_eq!(plugins.install(packed.to_vec()), None);
-        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
+        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita tools").unwrap().id;
         assert!(plugins.set_on(id, true));
         // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
         crate::plugin_migrate_tests::settled(&plugins);
@@ -2863,7 +3278,7 @@ pub(crate) mod tests {
         let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
         let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "krita-brushes").unwrap().1;
         assert_eq!(plugins.install(packed.to_vec()), None);
-        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
+        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita tools").unwrap().id;
         assert!(plugins.set_on(id, true));
         // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
         crate::plugin_migrate_tests::settled(&plugins);
@@ -2904,7 +3319,7 @@ pub(crate) mod tests {
         let store = || crate::Plugins::with_store(dir.to_string_lossy().into_owned());
         let plugins = store();
         assert_eq!(plugins.install(packed.to_vec()), None);
-        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
+        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita tools").unwrap().id;
         assert!(plugins.set_on(id.clone(), true));
         // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
         crate::plugin_migrate_tests::settled(&plugins);
@@ -2967,7 +3382,7 @@ pub(crate) mod tests {
         let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
         let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "krita-brushes").unwrap().1;
         assert_eq!(plugins.install(packed.to_vec()), None);
-        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
+        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita tools").unwrap().id;
         assert!(plugins.set_on(id.clone(), true));
         // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
         crate::plugin_migrate_tests::settled(&plugins);
@@ -3100,6 +3515,42 @@ pub(crate) mod tests {
         assert!(brushes[1].engine.is_some());
     }
 
+    /// Discord: an ibisPaint brush without a name of its own, read in German. The app's own reading
+    /// names it in the interface's language ("Unbenannter Pinsel"), its engine in English
+    /// ("Untitled Brush"): the engine's joins it, one brush coming in (it came in twice, the first
+    /// drawn by the built-in reader as a round brush). A name of its own still joins only itself.
+    #[test]
+    fn a_made_brush_joins_the_one_read_under_its_name_as_the_interface_shows_it() {
+        fn german(name: &str) -> &str {
+            if name == "Untitled Brush" { "Unbenannter Pinsel" } else { name }
+        }
+        fn english(name: &str) -> &str {
+            name
+        }
+        let made = |name: &str| MadeBrush { engine: "a.b.c".into(), name: name.into(), data: vec![1], thumbnail: None };
+        let mut brushes = vec![
+            Brush { name: "Unbenannter Pinsel".into(), ..Brush::round_pen() },
+            Brush { name: "Pencil".into(), ..Brush::round_pen() },
+        ];
+        join_made_shown(&mut brushes, vec![made("Untitled Brush"), made("Pencil")], german);
+        assert_eq!(brushes.len(), 2, "{:?}", brushes.iter().map(|b| &b.name).collect::<Vec<_>>());
+        assert!(brushes.iter().all(|b| b.engine.is_some()));
+        assert_eq!(brushes[0].name, "Unbenannter Pinsel");
+        // two unnamed: each joins one
+        let mut brushes = vec![
+            Brush { name: "Unbenannter Pinsel".into(), ..Brush::round_pen() },
+            Brush { name: "Unbenannter Pinsel".into(), ..Brush::round_pen() },
+        ];
+        join_made_shown(&mut brushes, vec![made("Untitled Brush"), made("Untitled Brush")], german);
+        assert_eq!(brushes.len(), 2);
+        assert!(brushes.iter().all(|b| b.engine.is_some()));
+        // as English shows it: as before
+        let mut brushes = vec![Brush { name: "Untitled Brush".into(), ..Brush::round_pen() }];
+        join_made_shown(&mut brushes, vec![made("Untitled Brush")], english);
+        assert_eq!(brushes.len(), 1);
+        assert!(brushes[0].engine.is_some());
+    }
+
     /// A Krita tip turned by its angle points where Krita draws it, by the plugin's engine and by the
     /// app's own reading of the preset alike: Krita turns a tip counter-clockwise on the canvas
     /// (whose rows run down) by its angle, so a bar from the tip's middle to its right edge points up
@@ -3121,7 +3572,7 @@ pub(crate) mod tests {
         let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
         let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "krita-brushes").unwrap().1;
         assert_eq!(plugins.install(packed.to_vec()), None);
-        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
+        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita tools").unwrap().id;
         s.use_plugins(Arc::clone(&plugins));
         // a tip 40 pixels a side, a picture (see-through): a bar 8 rows thick from its middle to its
         // right edge, nothing on its left, with a notch up from the bar's end
@@ -3214,7 +3665,7 @@ pub(crate) mod tests {
     }
 
     /// An engine's module: `import` and `load` the bodies of its import and load (a made brush called
-    /// N is at 512, a look of one tip a pixel big at 600, what it is handed at 1024: its file's name,
+    /// N is at 512, what it says of the file after it, a look of one tip a pixel big at 600, what it is handed at 1024: its file's name,
     /// then its bytes).
     fn engine_module(import: &str, load: &str) -> Vec<u8> {
         wat::parse_str(format!(
@@ -3223,6 +3674,7 @@ pub(crate) mod tests {
             (memory (export "memory") 2)
             (global $out (mut i32) (i32.const 512))
             (data (i32.const 512) "\01\00\0e\00\00\00\01\00\01\00\00\00N\02\00\01\00\00\00d")
+            (data (i32.const 532) "\02\00\1e\00\00\00N: its tip is not in the file.")
             (data (i32.const 600) "\01\00\1b\00\00\00\01\00\04\00\00\00\01\00\00\00\02\00\04\00\00\00\01\00\00\00\03\00\01\00\00\00\ff")
             (func (export "procraft_brush_in") (param i32) (result i32) (i32.const 1024))
             (func (export "procraft_brush_out") (result i32) (global.get $out))
@@ -3237,6 +3689,8 @@ pub(crate) mod tests {
 
     /// Makes the brush N.
     const MAKES: &str = "(i32.const 20)";
+    /// Makes the brush N, and says something of the file.
+    const SAYS: &str = "(i32.const 56)";
     /// Asks for 300 MB more memory (drawing may have 256 at most), then makes N.
     const GROWS: &str = "(drop (memory.grow (i32.const 4800))) (i32.const 20)";
     /// Never ends.
@@ -3284,6 +3738,7 @@ pub(crate) mod tests {
             brushes: vec![named("N"), named("Other")],
             file: Some(("Pens.pens".to_owned(), BrushFileBytes::Memory(bytes.into()))),
             note: None,
+            missed: None,
         }
     }
 
@@ -3320,6 +3775,89 @@ pub(crate) mod tests {
         assert_eq!((running.spent(), running.memory_used()), (0, 2 << 16), "the import went on a copy");
         // a load (drawing) asking the same is refused: it has what it always had
         assert_eq!(running.brush_load(index, b"d"), Err(Stop::Memory));
+    }
+
+    /// What of a file the app couldn't read (a picture's QR codes it saw but couldn't read) is still
+    /// said once an engine has made the file's brushes, after what came in (#572).
+    #[test]
+    fn what_the_app_couldnt_read_is_said_after_what_an_engine_made() {
+        let hooks = pens_on(MAKES, MAKES);
+        let engines = crate::brush_files::BrushEngines::of(Some(Arc::clone(&hooks)));
+        let missed = "1 more QR code in this picture couldn't be read.";
+        let read = match pens_read(b"pens") {
+            crate::ReadBrushes::Set { name, brushes, file, note, .. } => {
+                crate::ReadBrushes::Set { name, brushes, file, note, missed: Some(missed.to_owned()) }
+            }
+            _ => panic!("not a set"),
+        };
+        let reading = crate::BrushFileReading::default();
+        let made = engines.make_within(read, &reading, limits(512 << 20, Duration::from_secs(60)));
+        assert!(matches!(made, crate::ReadBrushes::Set { missed: None, .. }), "said once");
+        assert_eq!(
+            reading.notice().as_deref(),
+            Some(format!("2 brushes imported, 1 drawn by the built-in reader. {missed}").as_str())
+        );
+    }
+
+    /// What an engine says of a file (a picture a brush names that the file doesn't hold) is told once
+    /// the brushes are in, under the engine's name: an alert, not a notice passing by (#622).
+    #[test]
+    fn what_an_engine_says_of_a_file_is_told_under_its_name() {
+        let hooks = pens_on(SAYS, MAKES);
+        let within = limits(512 << 20, Duration::from_secs(60));
+        let (brushes, notice) = pens_made(&hooks, b"pens", &crate::BrushFileReading::default(), within);
+        assert!(brushes[0].engine.is_some() && brushes.len() == 2);
+        assert_eq!(
+            notice,
+            "Pens\n2 brushes imported, 1 drawn by the built-in reader.\n\nN: its tip is not in the file."
+        );
+    }
+
+    /// A QR code brush whose tip is a picture its maker drew, through the plugin as it ships: the
+    /// code holds only the picture's digest, so the import says which brush lacks it, what stands
+    /// in and where to attach it; one the plugin has every picture of just comes in (#622).
+    #[test]
+    fn a_qr_code_brush_whose_tip_is_not_in_its_code_says_so() {
+        let dir = std::env::temp_dir().join(format!("procraft-qr-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
+        let packed = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "ibis-brushes").unwrap().1;
+        assert_eq!(plugins.install(packed.to_vec()), None);
+        let id = plugins.plugins().into_iter().find(|p| p.name == "ibisPaint brushes").unwrap().id;
+        assert!(plugins.set_on(id, true));
+        crate::plugin_migrate_tests::settled(&plugins);
+        let s = crate::CanvasSession::new(64, 64);
+        s.use_plugins(Arc::clone(&plugins));
+        let said = |png: Vec<u8>| {
+            let read = crate::read_any_brushes(&png, Some("brush.png".to_owned())).unwrap();
+            let reading = crate::BrushFileReading::default();
+            let crate::ReadBrushes::Set { brushes, .. } = s.brush_engines().make_following(read, &reading) else {
+                panic!()
+            };
+            assert!(brushes.iter().all(|b| b.engine.is_some()), "the plugin's brushes");
+            (reading.notice_title(), reading.notice().unwrap_or_default())
+        };
+        // made up: a plain brush whose pattern's digest is 16 bytes no picture has
+        let code = procraft_engine::base64::decode("SVBCWgABhwRjZGBiYmBglGUAkgwM2tJAgsXhAAOD4wIGBvsGVAwCNsrXuUDsFQoCogw4AEwtKQBdjwOELxCFBkBiS/0ZHFc+jGblVz2S/PF2iScDe4SLgk9mXipIx38gsAfStj5nzjoswGoXpgEEwP///24DAA==").unwrap();
+        let q = qrcode::QrCode::with_error_correction_level(&code, qrcode::EcLevel::M).unwrap();
+        let (scale, margin) = (4, 16);
+        let side = q.width() * scale + 2 * margin;
+        let mut grey = vec![255_u8; side * side];
+        for y in 0..q.width() * scale {
+            for x in 0..q.width() * scale {
+                if q[(x / scale, y / scale)] == qrcode::Color::Dark {
+                    grey[(margin + y) * side + margin + x] = 0;
+                }
+            }
+        }
+        let (title, words) = said(crate::brush_files::sized_gray_png(side as u32, side as u32, &grey));
+        assert_eq!(title.as_deref(), Some("ibisPaint brushes"));
+        assert!(words.starts_with("1 brush imported.\n\nXD Line: the tip's picture isn't in the QR code"), "{words}");
+        assert!(words.contains("a plain round tip stands in") && words.contains("Pictures and sharing"), "{words}");
+        // a brush of pictures the plugin draws itself
+        let known = include_bytes!("../../../plugins/ibis-brushes/src/fixtures/rough-night-outline.png");
+        assert_eq!(said(known.to_vec()), (None, "1 brush imported.".to_owned()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An import too big for the memory an import has on this device, a file bigger than that, an
@@ -3629,7 +4167,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
         let plugins = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
         assert_eq!(plugins.install(packed), None);
-        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
+        let id = plugins.plugins().into_iter().find(|p| p.name == "Krita tools").unwrap().id;
         assert!(plugins.set_on(id, true));
         // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
         crate::plugin_migrate_tests::settled(&plugins);
@@ -3780,3 +4318,7 @@ pub(crate) mod tests {
 #[cfg(test)]
 #[path = "plugins/brush_engine_tests.rs"]
 mod brush_engine_tests;
+
+#[cfg(test)]
+#[path = "plugins/ibis_blend_tests.rs"]
+mod ibis_blend_tests;

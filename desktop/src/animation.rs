@@ -18,7 +18,7 @@ use procraft_core::{
 use crate::colours::HarmonyKind;
 use crate::compact_colours::{self, CompactColours};
 use crate::icons;
-use crate::look::{Look, Themed, Weight, argb, cubic_bezier, pc, text};
+use crate::look::{Look, Press, Themed, Weight, argb, cubic_bezier, pc, tap_or_hold, text};
 use crate::panel::{self, PANEL_TITLE};
 
 /// The bar is 657 wide on a wide window, 446 upright; 96 tall, 25 over the bottom edge.
@@ -206,10 +206,23 @@ impl AnimationBar {
                 Weight::Regular,
                 ink,
             );
-            if tapped(ui, add, "add") {
+            // tapped, a frame is added; held, the current one is duplicated
+            let row = Rect::from_min_max(pos2(add.left(), y - 15.0), pos2(add.right(), y + 15.0));
+            if let Some(press) = tap_or_hold(ui, row, ui.scope_id().with("add")) {
                 self.stop(session);
                 self.options_open = false;
-                if session.add_frame() == 0 {
+                let made = match press {
+                    Press::Tap => session.add_frame() != 0,
+                    Press::Hold => current.and_then(|c| Some((c, *frames.get(c)?))).is_none_or(|(c, id)| {
+                        // on a held place it splits there
+                        let first = slots.iter().position(|f| *f == c);
+                        match slot_of(&slots, c, self.held).zip(first).map_or(0, |(at, first)| at - first) {
+                            0 => session.duplicate_layer(id).is_some(),
+                            place => session.split_held_frame(id, place as u32).is_some(),
+                        }
+                    }),
+                };
+                if !made {
                     said = Some(Said::NoRoom);
                 }
             }
@@ -236,7 +249,7 @@ impl AnimationBar {
             self.options_open = false;
         }
         if self.settings_open && !pages {
-            let left = (settings_at - 145.0).clamp(0.0, width - 290.0);
+            let left = crate::panel::within(settings_at - 145.0, 0.0, width - 290.0);
             self.settings_popover(ctx, look, session, &settings, bar, left, settings_at - left, palettes, harmony);
         } else if self.options_open
             && let Some(index) = current
@@ -898,7 +911,7 @@ fn value_slider(ui: &Ui, row: Rect, label: &str, value: &str, fraction: f32, id:
     let x = left + fraction.clamp(0.0, 1.0) * bar.width();
     ui.painter().rect_filled(Rect::from_min_max(pos2(left, y - 1.5), pos2(right, y + 1.5)), 0, argb(SLIDE_TRACK));
     ui.painter().rect_filled(Rect::from_min_max(pos2(left, y - 1.5), pos2(x, y + 1.5)), 0, argb(pc::ACCENT));
-    let knob_x = (x - 8.0).clamp(left, right - 16.0);
+    let knob_x = crate::panel::within(x - 8.0, left, right - 16.0);
     ui.painter().rect_filled(Rect::from_min_size(pos2(knob_x, y - 5.0), vec2(16.0, 10.0)), 5, Color32::WHITE);
     (response.is_pointer_button_down_on() || response.clicked())
         .then(|| response.interact_pointer_pos())

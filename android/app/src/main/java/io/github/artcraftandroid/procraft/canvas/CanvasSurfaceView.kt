@@ -49,6 +49,12 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
     /** The pen is hovering over the canvas. */
     private var penHovering = false
 
+    /** When the system last told of the pen hovering (uptime ms). */
+    private var hoverSeenAt = 0L
+
+    /** The hover is a touch's at no pressure, over when the touches say so ([TouchCommand.CursorGone]). */
+    private var touchHovers = false
+
     /** How the pen hovering was last held (its lean's way; Android tells no barrel), for its cursor. */
     private var hoverPen: io.github.artcraftandroid.procraft.core.CursorPen? = null
 
@@ -185,9 +191,24 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
     /** When the last pointer landed on the canvas (event time, ms). */
     private var landedAt = 0L
 
-    /** Whether pointer [i] of [e] is a palm (see [palmContact]). */
-    private fun isPalm(e: MotionEvent, i: Int): Boolean =
-        palmContact(e.getToolType(i), kindOf(e, i), e.getTouchMajor(i), resources.displayMetrics.xdpi)
+    /** The log has said a touch was taken for a palm (see [isPalm]). */
+    private var palmTold = false
+
+    /**
+     * Whether pointer [i] of [e] is a palm (see [palmContact]). The first taken for one is said in the
+     * log, with its size: a screen that gives fingertips a palm's size would leave every gesture
+     * undone (#588), and a report's log shows it.
+     */
+    private fun isPalm(e: MotionEvent, i: Int): Boolean {
+        val major = e.getTouchMajor(i)
+        val xdpi = resources.displayMetrics.xdpi
+        val palm = palmContact(e.getToolType(i), kindOf(e, i), major, xdpi)
+        if (palm && !palmTold) {
+            palmTold = true
+            AppLog.i(TAG, "a touch taken for a palm: tool %d, %.1f px across (%.1f mm at %.0f dpi)".format(java.util.Locale.ROOT, e.getToolType(i), major, major / xdpi.coerceAtLeast(1f) * 25.4f, xdpi))
+        }
+        return palm
+    }
 
     /** Hands [e] to the shared touches and does what they ask. */
     private fun route(e: MotionEvent, s: CanvasSession) {
@@ -285,6 +306,8 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         }
         if (e.actionMasked == MotionEvent.ACTION_MOVE && !edgeSwipes.takes(strokePointer)) predict(s)
         obey(out)
+        // the touch ended, lifted or taken back by the system: a shape dragged out shows no more
+        if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) vm.selectTouchEnded()
         scheduleTouchTick(s)
         scheduleEdgeTick()
     }
@@ -371,12 +394,19 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
                 if (vm.adjustment == Adjustment.CLONE) vm.followClonePuck()
             }
             TouchCommand.CursorGone -> {
-                vm.showCursor(null)
+                // (a finger's gesture over, the pen still held above the glass: its cursor stays, where it went
+                // and faded in afresh at each one)
+                val since = android.os.SystemClock.uptimeMillis() - hoverSeenAt
+                if (!hoverStays(vm.cursorHovering && penHovering, touchHovers, since)) vm.showCursor(null)
+                touchHovers = false
                 vm.transformHeld = null
             }
             // a pen touching at no pressure before it presses (some begin their touches above the glass; one
             // not known to give a pressure waits a moment for one, then paints at full pressure): as it hovering there
-            is TouchCommand.PenHovers -> hovered(Offset(c.x, c.y), height = 0f)
+            is TouchCommand.PenHovers -> {
+                touchHovers = true
+                hovered(Offset(c.x, c.y), height = 0f)
+            }
             // a fill on a text layer: it takes one once rasterized
             TouchCommand.TextLayer -> vm.askRasterize = true
             // a stroke or tap on a text layer lifted: on text, that text is edited (its layer made current); elsewhere it
@@ -385,6 +415,9 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             TouchCommand.BrushChanged -> vm.brushTouched()
             // a pen gesture chose another tool: the top bar lights it
             TouchCommand.ToolChanged -> vm.penButtonDone()
+            // a stroke made with another tool than the one chosen (the pen set to erase): lit while it goes on; and said
+            is TouchCommand.StrokeTool -> vm.strokeTool = c.tool
+            is TouchCommand.StrokeTurned -> vm.strokeTurned(c.purpose, c.pen)
             // Recolor's reticle dragged or tapped elsewhere (its fills on the view model's fill thread)
             is TouchCommand.RecolorMoved -> vm.recolorMoveTo(Offset(c.x, c.y))
             is TouchCommand.RecolorTapped -> vm.recolorTap(Offset(c.x, c.y))
@@ -429,6 +462,8 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             is TouchCommand.GuideNodeTapped -> vm.guideNodeMenu = CanvasViewModel.GuideNodeMenu(c.point?.toInt(), Offset(c.x, c.y))
             // Crop and Resize: the touch moved its frame or let it go
             TouchCommand.CropChanged -> vm.cropTouched()
+            // the pictures laid round the canvas arranged by hand: the undo button takes it back
+            TouchCommand.PicturesArranged -> vm.picturesArranged()
         }
         // Automatic Full Screen: the bars step aside while a stroke is laid
         vm.followAutoBars()
@@ -624,23 +659,33 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
 
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
         joined.handed(e.actionMasked)
-        return super.dispatchTouchEvent(e)
+        // (without the fingers on the interface over the canvas)
+        return joined.own(e) {
+            vm.canvasHoldsTouch = it.actionMasked != MotionEvent.ACTION_UP && it.actionMasked != MotionEvent.ACTION_CANCEL
+            super.dispatchTouchEvent(it)
+        }
     }
 
+    /** A pen's hover the window gave the canvas alone (see [PenHoversAside]). */
+    private val hoverAside: (MotionEvent) -> Boolean = { e -> PenHoversAside.hoverOn(this, e) }
+
     /** The events of the canvas's place on the screen, for a touch it joins late (see [JoinedTouch]). */
-    private val joinedTouch: (MotionEvent) -> Unit = { e -> joined.heard(e) { onTouchEvent(it) } }
+    private val joinedTouch: (MotionEvent, Boolean) -> Unit = { e, here -> joined.heard(e, here) { onTouchEvent(it) } }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         vm.penKeyHeard = penKeyHeard
         vm.canvasTouch = passedTouch
         vm.canvasJoined = joinedTouch
+        vm.canvasHover = hoverAside
     }
 
     override fun onDetachedFromWindow() {
         if (vm.penKeyHeard === penKeyHeard) vm.penKeyHeard = null
         if (vm.canvasTouch === passedTouch) vm.canvasTouch = null
         if (vm.canvasJoined === joinedTouch) vm.canvasJoined = null
+        if (vm.canvasHover === hoverAside) vm.canvasHover = null
+        vm.canvasHoldsTouch = false
         joined.forget()
         letGoTouches()
         super.onDetachedFromWindow()
@@ -659,6 +704,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
     private fun letGoTouches() {
         removeCallbacks(touchTick)
         palms.clear()
+        vm.selectTouchEnded()
         val s = session ?: return
         try {
             obey(s.touchCancel())
@@ -695,8 +741,12 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
                 // (told each time: a session opened meanwhile knows it too); a hand already down is set aside
                 session?.setTouchPenHovering(true)?.let(::obey)
+                // this screen senses a pen above the glass: Brush cursor visibility counts from now on
+                vm.penHoverSeen()
                 hoverPen = io.github.artcraftandroid.procraft.core.CursorPen(penWay(wayKnown(e), e.getOrientation(0)), 0f)
                 hoverHeight = penHeight(e)
+                hoverSeenAt = android.os.SystemClock.uptimeMillis()
+                touchHovers = false
                 hovered(Offset(e.x, e.y), hoverHeight)
             }
             MotionEvent.ACTION_HOVER_EXIT -> {
@@ -803,6 +853,11 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             AppLog.i(TAG, "its axes: ${axes.joinToString().ifEmpty { "none said" }}")
             // what each of the axes its strokes read ranges over, and whether the system would predict for it
             AppLog.i(TAG, penRangesFacts(penRanges(device, e.source), systemPredicts(context, e.deviceId, e.source)))
+            // how high it says it is, which fades its hovering cursor (see penHeight)
+            device?.getMotionRange(MotionEvent.AXIS_DISTANCE, e.source)?.let { r ->
+                val distance = e.getAxisValue(MotionEvent.AXIS_DISTANCE, i)
+                AppLog.i(TAG, "its distance: $distance, of ${r.min} to ${r.max}; taken for a height of ${penHeight(distance, r.min, r.max) ?: "none"}")
+            }
             // and the keys its buttons may come as, and whether the system hands its buttons on at all
             val has = device?.hasKeys(*PEN_BUTTON_KEYS)
             val keys = PEN_BUTTON_KEYS.filterIndexed { k, _ -> has?.getOrNull(k) == true }.map { android.view.KeyEvent.keyCodeToString(it) }

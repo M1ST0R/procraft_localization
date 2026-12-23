@@ -599,7 +599,9 @@ fun GalleryScreen(vm: CanvasViewModel) {
         val newArrow = maxWidth - 49.dp - newLeft
         MenuPresence(newCanvas, androidx.compose.ui.graphics.TransformOrigin(newArrow / NewCanvasWidth, 0f)) { look ->
             NewCanvasPanel(
-                Modifier.offset(x = newLeft, y = 56.5.dp + headerDrop).then(look), arrowX = newArrow, presets = vm.canvasPresets,
+                // (no taller than the screen leaves it under its top, 4 above the foot: a phone on its side cut its foot off)
+                Modifier.offset(x = newLeft, y = 56.5.dp + headerDrop).heightIn(max = (maxHeight - 56.5.dp - headerDrop - 4.dp).coerceAtLeast(120.dp)).then(look),
+                arrowX = newArrow, presets = vm.canvasPresets,
                 // Custom Canvas opens over the list, which is still there when it closes
                 onCustom = { vm.openCustomCanvas() },
                 onEdit = { vm.openCustomCanvas(it) },
@@ -686,7 +688,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
             MenuPresence(sharing != null, place.origin) { look ->
                 // (under Select's Share, down with the title row; beside a swiped artwork, where it is)
                 val down = if (from == null) headerDrop else 0.dp
-                ImageFormats(Modifier.offset(x = place.left, y = place.top + down).then(look), place.side, place.arrowAt) { format ->
+                ImageFormats(Modifier.offset(x = place.left, y = place.top + down).heightIn(max = formatsMost(maxHeight, place.top + down)).then(look), place.side, place.arrowAt) { format ->
                     sharing = null
                     swiped = null
                     val animated = CanvasViewModel.Animated.entries.firstOrNull { it.title == format }
@@ -730,14 +732,14 @@ fun GalleryScreen(vm: CanvasViewModel) {
         ) { CustomCanvasScreen(vm) { newCanvas = false } }
         // only a slow artwork (a big one) shows it is being opened; a quick one just zooms in
         var slowOpening by remember { mutableStateOf(false) }
-        LaunchedEffect(vm.opening) {
+        LaunchedEffect(vm.opening || vm.picturesComing > 0) {
             slowOpening = false
-            if (vm.opening) {
+            if (vm.opening || vm.picturesComing > 0) {
                 delay(SLOW_OPENING_MS)
                 slowOpening = true
             }
         }
-        if (vm.opening && slowOpening) {
+        if ((vm.opening || vm.picturesComing > 0) && slowOpening) {
             Box(Modifier.fillMaxSize().background(Color(0x66000000)), contentAlignment = Alignment.Center) {
                 Text(tr("Opening…"), color = Pc.Text, fontSize = 17.sp)
             }
@@ -1417,9 +1419,11 @@ private fun formatsPlace(from: androidx.compose.ui.geometry.Rect?, screenWidth: 
     val gap = 2.dp
     val centreY = from.center.y.dp
     val top = (centreY - FormatsHeight / 2).coerceIn(2.dp, (screenHeight - 2.dp - FormatsHeight).coerceAtLeast(2.dp))
-    val arrowAt = (centreY - top).coerceIn(Pc.PopoverCorner + Pc.ArrowHeight, FormatsHeight - Pc.PopoverCorner - Pc.ArrowHeight)
+    // (on a screen shorter than they are, as tall as it leaves them: see [formatsMost])
+    val tall = minOf(FormatsHeight, formatsMost(screenHeight, top))
+    val arrowAt = (centreY - top).coerceIn(Pc.PopoverCorner + Pc.ArrowHeight, (tall - Pc.PopoverCorner - Pc.ArrowHeight).coerceAtLeast(Pc.PopoverCorner + Pc.ArrowHeight))
     val total = FormatsWidth + Pc.ArrowHeight
-    val y = arrowAt / FormatsHeight
+    val y = arrowAt / tall
     // on the side of the pill with more room (right of a pill left of the middle), the other if
     // that side is too narrow
     val roomRight = screenWidth - 2.dp - from.right.dp - gap
@@ -1432,14 +1436,17 @@ private fun formatsPlace(from: androidx.compose.ui.geometry.Rect?, screenWidth: 
     }
 }
 
-/** Share's formats, the animated ones last: a tap on one shares in it. */
+/** Share's formats, the animated ones last: a tap on one shares in it. Held shorter than they are ([modifier]), they scroll. */
 @Composable
 private fun ImageFormats(modifier: Modifier, side: ArrowSide, arrowAt: Dp, onPick: (String) -> Unit) {
     Popover(FormatsWidth, arrowAt, modifier, fill = Pc.GalleryPopover, side = side) {
         Box(Modifier.height(FormatsTitleHeight).padding(start = 22.dp), contentAlignment = Alignment.CenterStart) {
             Text(tr("Image Format"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold)
         }
-        Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp).clip(RoundedCornerShape(18.dp)).background(Pc.ActionsGroup)) {
+        Column(
+            Modifier.weight(1f, fill = false).padding(start = 10.dp, end = 10.dp, bottom = 10.dp).clip(RoundedCornerShape(18.dp)).background(Pc.ActionsGroup)
+                .kineticVerticalScroll(rememberScrollState()),
+        ) {
             for ((i, format) in CanvasViewModel.SHARE_FORMATS.withIndex()) {
                 if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
                 Box(Modifier.fillMaxWidth().height(FormatsRow).clickable { onPick(format) }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
@@ -1651,10 +1658,12 @@ private fun ArtworkPreview(list: List<Artwork>, version: Int, start: Int, playin
             value = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(a.thumbnail.path)?.asImageBitmap() }
         }
         // the artwork itself, as large as it shows: drawn whole on a thread of its own (the
-        // thumbnail, 512 pixels, enlarged till then)
-        val sharp by produceState<ImageBitmap?>(null, a.dir.path, version, box) {
+        // thumbnail, 512 pixels, enlarged till then). Again only for another size: a window that
+        // changed and shows it as large opened it once more beside the first
+        val drawn = if (previewLoads(a, box)) previewSide(a, box) else null
+        val sharp by produceState<ImageBitmap?>(null, a.dir.path, version, drawn) {
             value = null
-            if (box.width > 0 && box.height > 0) value = withContext(Dispatchers.Default) { previewPicture(a, box) }
+            if (drawn != null) value = withContext(Dispatchers.Default) { previewPicture(a, drawn) }
         }
         // an animated artwork plays as its settings say, its thumbnail showing until its frames are read
         val side = androidx.compose.ui.platform.LocalConfiguration.current.let { with(androidx.compose.ui.platform.LocalDensity.current) { maxOf(it.screenWidthDp, it.screenHeightDp).dp.roundToPx() } }
@@ -1710,16 +1719,16 @@ private fun previewSide(a: Artwork, box: IntSize): UInt {
 private fun previewLoads(a: Artwork, box: IntSize): Boolean = box.width > 0 && box.height > 0 && previewSide(a, box) > THUMBNAIL_SIDE
 
 /**
- * [a] as Preview shows it filling [box] (pixels): the whole picture at a pixel of its own a screen
- * pixel, as its thumbnail is made (the shared core's `artwork_preview_png`), never larger than the
- * screen. None where its thumbnail shows as much, it plays, opening it ended the app before (it
- * isn't opened again unasked), or it can't be drawn. Slow: the artwork is opened whole, then let go.
+ * [a] as Preview shows it, [side] pixels on its longest side ([previewSide]): the whole picture at
+ * a pixel of its own a screen pixel, as its thumbnail is made (the shared core's
+ * `artwork_preview_png`). None where it plays, opening it ended the app before (it isn't opened
+ * again unasked), it can't be drawn, or another was asked for meanwhile. Slow: the artwork is opened
+ * whole, then let go.
  */
-private fun previewPicture(a: Artwork, box: IntSize): ImageBitmap? {
+private fun previewPicture(a: Artwork, side: UInt): ImageBitmap? {
     val dir = a.dir.path
-    if (!previewLoads(a, box)) return null
     if (io.github.artcraftandroid.procraft.core.artworkPlays(dir) || io.github.artcraftandroid.procraft.core.openingEndedApp(dir)) return null
-    val png = io.github.artcraftandroid.procraft.core.artworkPreviewPng(dir, previewSide(a, box)) ?: return null
+    val png = io.github.artcraftandroid.procraft.core.artworkPreviewPng(dir, side) ?: return null
     return BitmapFactory.decodeByteArray(png, 0, png.size)?.asImageBitmap()
 }
 
@@ -1949,9 +1958,9 @@ private fun NewCanvasPanel(
                 onClipboard,
             )
         }
-        // the presets scroll past 376 tall
+        // the presets scroll past 376 tall, or past the room the panel has left after the kinds under them
         Column(
-            Modifier.padding(start = 9.dp, end = 9.dp, top = 9.5.dp, bottom = if (kinds.isEmpty()) 30.dp else 0.dp).heightIn(max = 376.dp).clip(RoundedCornerShape(24.dp)).background(Pc.LightRow)
+            Modifier.weight(1f, fill = false).padding(start = 9.dp, end = 9.dp, top = 9.5.dp, bottom = if (kinds.isEmpty()) 30.dp else 0.dp).heightIn(max = 376.dp).clip(RoundedCornerShape(24.dp)).background(Pc.LightRow)
                 .kineticVerticalScroll(rememberScrollState()),
         ) {
             presets.forEachIndexed { i, p ->
@@ -1998,6 +2007,9 @@ private fun AboutApp(onRecover: () -> Unit, onShareLog: () -> Unit, onClose: () 
         }.getOrDefault("")
     }
     Box(Modifier.fillMaxSize().background(AboutVeil).pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } }) {
+        // it all scrolls on a screen shorter than it (a phone on its side: Recovery and the version out of reach)
+        Box(Modifier.fillMaxSize().kineticVerticalScroll(rememberScrollState())) {
+        Box(Modifier.fillMaxWidth().height(AboutButtonTop + 38.dp + 24.dp)) {
         Column(Modifier.fillMaxWidth().padding(top = 95.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             // the launcher icon: its field, and its picture drawn at the adaptive icon's full size
             Box(Modifier.size(300.dp).clip(RoundedCornerShape(67.dp)).background(AboutIconField), contentAlignment = Alignment.Center) {
@@ -2022,6 +2034,8 @@ private fun AboutApp(onRecover: () -> Unit, onShareLog: () -> Unit, onClose: () 
             contentAlignment = Alignment.Center,
         ) {
             Text(tr("Start Gallery Recovery"), color = AboutButtonInk, fontSize = 15.sp, maxLines = 1)
+        }
+        }
         }
         Box(
             Modifier.align(Alignment.TopEnd).padding(top = 31.dp, end = 31.5.dp).size(22.5.dp).clip(CircleShape).background(AboutClose)

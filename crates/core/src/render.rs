@@ -80,6 +80,10 @@ fn told(shared: &Shared, e: &procraft_gpu::GpuError) -> bool {
 /// one made for the window (`reopening`: after the session's was lost or refused its canvas, the
 /// artwork then opened again on it).
 fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
+    // (the window gone already: nothing more is made for it)
+    if shared.lock().stop {
+        return Ended::Stopped;
+    }
     // the session's own device lost (perhaps while the app was away): a new one first
     if shared.lock().gpu.as_ref().is_some_and(Gpu::is_lost) {
         return Ended::Lost;
@@ -163,6 +167,10 @@ fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
         }
     };
     drop(kept);
+    // the window gone as the device was made: the canvas is made with the next one
+    if shared.lock().stop {
+        return Ended::Stopped;
+    }
     // (reopening on one made meanwhile for the session, as an export's)
     let device = device.or_else(|| reopening.then(|| shared.lock().gpu.clone()).flatten());
     match device {
@@ -206,15 +214,18 @@ fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
     };
     let Some((queue, gpu)) = queue else { return Ended::Stopped };
 
+    let overlap = crate::frame_loop::overlaps(gpu.is_gl(), gpu.is_weak());
     let mut screen = WindowScreen {
         surface,
         queue,
         gpu,
         caps: None,
         config: None,
-        shown: None,
+        in_flight: crate::frame_loop::InFlight::new(overlap),
         #[cfg(target_os = "android")]
         refreshes: crate::window::Refreshes::start(),
+        #[cfg(target_os = "ios")]
+        told: Arc::clone(&shared.refreshes),
     };
     let mut pipelines_kept = false;
     let ended = crate::frame_loop::draw_loop(shared, &mut screen, || {
@@ -237,11 +248,15 @@ struct WindowScreen {
     gpu: Gpu,
     caps: Option<wgpu::SurfaceCapabilities>,
     config: Option<wgpu::SurfaceConfiguration>,
-    /// The work sent up to the last frame shown, until the GPU is through it (see
-    /// [`crate::frame_loop::Screen::behind`]).
-    shown: Option<procraft_gpu::Sent>,
+    /// The work sent up to the frames shown, until the GPU is through it (see
+    /// [`crate::frame_loop::Screen::behind`]): on OpenGL ES, and on weak GPUs, a frame is drawn while
+    /// the GPU is still at the last one, where that laid light work (see [`crate::frame_loop::InFlight`]).
+    in_flight: crate::frame_loop::InFlight<procraft_gpu::Sent>,
     #[cfg(target_os = "android")]
     refreshes: Option<crate::window::Refreshes>,
+    /// The screen's refreshes as the iPad app's display link tells them (see `told_refreshes.rs`).
+    #[cfg(target_os = "ios")]
+    told: Arc<crate::told_refreshes::ToldRefreshes>,
 }
 
 impl crate::frame_loop::Screen for WindowScreen {
@@ -270,7 +285,11 @@ impl crate::frame_loop::Screen for WindowScreen {
 
     fn present(&mut self, image: wgpu::SurfaceTexture) {
         self.queue.present(image);
-        self.shown = Some(self.gpu.sent());
+        self.in_flight.shown(self.gpu.sent());
+    }
+
+    fn laid(&mut self, light: bool) {
+        self.in_flight.laid(light);
     }
 
     #[cfg(target_os = "android")]
@@ -278,14 +297,31 @@ impl crate::frame_loop::Screen for WindowScreen {
         self.refreshes.as_ref().and_then(|r| r.timeline(drawing))
     }
 
+    #[cfg(target_os = "ios")]
+    fn refreshes(&mut self, drawing: bool) -> Option<crate::pacing::Timeline> {
+        self.told.timeline(drawing, std::time::Instant::now())
+    }
+
+    // (the layer's three images are just what frames timed to the refreshes need)
+    #[cfg(target_os = "ios")]
+    fn image_waits_miss(&self) -> bool {
+        true
+    }
+
+    #[cfg(target_os = "android")]
+    fn shows_after(&mut self) -> Option<Duration> {
+        self.refreshes.as_ref().and_then(crate::window::Refreshes::shows_after)
+    }
+
     fn behind(&mut self) -> bool {
         // (looked at by a poll that waits for nothing, as `gpu_idle`; a device lost is behind no
         // more: nothing more comes of it)
-        let behind = self.shown.as_ref().is_some_and(|s| !self.gpu.is_lost() && !self.gpu.finished(s));
-        if !behind {
-            self.shown = None;
+        if self.gpu.is_lost() {
+            self.in_flight.forget();
+            return false;
         }
-        behind
+        let gpu = &self.gpu;
+        self.in_flight.behind(|sent| gpu.finished(sent))
     }
 
     fn gpu_idle(&mut self) -> bool {
@@ -298,11 +334,18 @@ impl crate::frame_loop::Screen for WindowScreen {
 
 /// Keeps the device's pipelines for the next run (see [`Gpu::keep_pipelines`]): the screen's,
 /// which a canvas's first frame makes, with the canvases'. On a thread of its own (it writes a
-/// file).
+/// file), which makes the device's checks for dual strokes and paint laid in place too, if it was
+/// made with the window and not ahead of it (see [`Gpu::check_carry_ahead`],
+/// [`Gpu::check_in_place_ahead`]).
 fn keep_pipelines(shared: &Shared) {
     let Some(gpu) = shared.lock().gpu.clone() else { return };
     let thread = std::thread::Builder::new().name("procraft-keep-pipelines".to_owned());
-    if let Err(e) = thread.spawn(move || gpu.keep_pipelines()) {
+    let after_first_frame = move || {
+        gpu.keep_pipelines();
+        gpu.check_carry_ahead();
+        gpu.check_in_place_ahead();
+    };
+    if let Err(e) = thread.spawn(after_first_frame) {
         log::warn!("keeping the pipelines: {e}");
     }
 }
