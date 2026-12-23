@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraft.ui
 
+import androidx.compose.ui.graphics.nativePaint
+
 import android.graphics.BlurMaskFilter
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
@@ -119,7 +121,7 @@ internal fun DrawScope.nodeShadow(at: Offset, radius: Float) {
     drawIntoCanvas { canvas ->
         val paint = Paint().apply {
             color = NodeShadow
-            asFrameworkPaint().maskFilter = BlurMaskFilter(1.dp.toPx(), BlurMaskFilter.Blur.NORMAL)
+            nativePaint.maskFilter = BlurMaskFilter(1.dp.toPx(), BlurMaskFilter.Blur.NORMAL)
         }
         canvas.drawCircle(at, radius + 0.5.dp.toPx(), paint)
     }
