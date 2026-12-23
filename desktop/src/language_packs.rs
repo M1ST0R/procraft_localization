@@ -324,7 +324,7 @@ fn save_pack(pack: &LanguagePack) -> Result<(), String> {
 }
 
 fn export_pack(pack: &LanguagePack, reveal: bool) -> Result<(), String> {
-    let Some(path) = rfd::FileDialog::new()
+    let Some(path) = crate::files::dialog()
         .add_filter("ProCraft language pack", &["procraft-lang"])
         .set_file_name(format!("{}.procraft-lang", pack.id))
         .save_file()
@@ -1255,7 +1255,7 @@ pub fn show(ctx: &egui::Context) {
                             state.making_new = !state.making_new;
                         }
                         if ui.button(tr("Import .procraft-lang")).clicked()
-                            && let Some(path) = rfd::FileDialog::new()
+                            && let Some(path) = crate::files::dialog()
                                 .add_filter("ProCraft language pack", &["procraft-lang"])
                                 .pick_file()
                         {
