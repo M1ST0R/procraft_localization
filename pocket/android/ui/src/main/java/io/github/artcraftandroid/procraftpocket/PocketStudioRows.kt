@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import androidx.compose.ui.graphics.nativePaint
+
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -203,7 +205,7 @@ fun StudioSlider(name: String, value: Float, text: String, both: Boolean, onChan
             drawIntoCanvas { canvas ->
                 val paint = Paint().apply { color = c.accent }
                 val blur = s.shadowSigma?.let { blurRadiusFor(it.toPx()) } ?: StudioSliderSize.ShadowBlur.toPx()
-                paint.asFrameworkPaint().setShadowLayer(blur, 0f, 0f, s.shadow.toArgb())
+                paint.nativePaint.setShadowLayer(blur, 0f, 0f, s.shadow.toArgb())
                 canvas.drawRoundRect(left, y - thumb.height / 2f, left + thumb.width, y + thumb.height / 2f, corner, corner, paint)
             }
         }
