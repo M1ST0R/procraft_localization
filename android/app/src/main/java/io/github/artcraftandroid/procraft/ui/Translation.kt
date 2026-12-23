@@ -1474,6 +1474,8 @@ private val russianUi = mapOf(
     "Share Log" to "Поделиться журналом",
 )
 
+internal fun builtInRussianUiStrings(): Map<String, String> = russianUi
+
 internal fun languageCatalog(): List<String> = russianUi.keys.sorted()
 
 private val artworkCount = Regex("""^([0-9]+) artworks$""")
@@ -1487,6 +1489,11 @@ private val layerSetCount = Regex("""^([0-9]+) of ([0-9]+)$""")
 
 internal fun localizeUiText(source: String): String {
     LanguagePacks.override(source)?.takeIf { it != source }?.let { return it }
+    // This final Compose boundary only adds the Russian overlay. It must not turn a deliberately
+    // selected English (or another locale) into Russian.
+    if (LanguagePacks.currentId() != "builtin:ru" ||
+        io.github.artcraftandroid.procraft.languageShown().firstOrNull()?.substringBefore('-') != "ru"
+    ) return source
     russianUi[source]?.let { return it }
     if (source == source.uppercase()) {
         russianUi.entries.firstOrNull { it.key.uppercase() == source }?.let { return it.value }
@@ -1624,7 +1631,9 @@ internal fun Text(
     onTextLayout: (TextLayoutResult) -> Unit = {},
     style: TextStyle = LocalTextStyle.current,
 ) {
-    val localizedText = remember(text, LanguagePacks.revision) { localizeUiText(text) }
+    val localizedText = remember(text, LanguagePacks.revision, io.github.artcraftandroid.procraft.languageShown()) {
+        localizeUiText(text)
+    }
     val isRtl = remember(LanguagePacks.revision) {
         LanguagePacks.isRtlLocale(LanguagePacks.currentLocale())
     }
