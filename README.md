@@ -1,9 +1,16 @@
-> **Community editions maintained in this fork:** `main` adds built-in English/Russian, an integrated Language Manager, editable `.procraft-lang` packs and the Community Hub. The separate `russian` branch is a Russian-only edition without that manager. The two branches are maintained independently; neither is merged into the other.
+> **ProCraft Community Localization** — форк [ProCraft](https://github.com/bearcraft-studios/procraft) с русским интерфейсом и инструментами пользовательской локализации.
 >
-> Fork guides: [Community Language Packs](docs/COMMUNITY_LANGUAGE_PACKS_GUIDE.md) · [Builds and upstream updates](docs/UPSTREAM_AND_ANDROID_BUILDS.md) · [Fork CI artifacts](https://github.com/M1ST0R/procraft_localization/actions)
+> - **Русский язык встроен в `main`**: Android и Desktop используют актуальные переводы; для непереведённых строк сохраняется английский оригинал.
+> - **Community Language Packs**: создание, редактирование, импорт и экспорт `.procraft-lang` на Android и Desktop.
+> - **Language Manager и Community Hub**: управление встроенным и пользовательскими переводами внутри приложения.
 >
-> Official upstream project and releases: [bearcraft-studios/procraft](https://github.com/bearcraft-studios/procraft) · [upstream releases](https://github.com/bearcraft-studios/procraft/releases)
+> **Сборки:** [релизы этого форка](https://github.com/M1ST0R/procraft_localization/releases) · [GitHub Actions и тестовые артефакты](https://github.com/M1ST0R/procraft_localization/actions)
+>
+> **Документация:** [руководство по языковым пакетам](docs/COMMUNITY_LANGUAGE_PACKS_GUIDE.md) · [формат и ограничения](docs/COMMUNITY_LANGUAGE_PACKS.md) · [сборки и синхронизация с upstream](docs/UPSTREAM_AND_ANDROID_BUILDS.md)
+>
+> **Upstream:** [bearcraft-studios/procraft](https://github.com/bearcraft-studios/procraft) · [официальные релизы](https://github.com/bearcraft-studios/procraft/releases)
 
+---
 <p align="center">
   <img src="assets/app-icon/procraft-1024.png" alt="ProCraft's app icon: a paintbrush in a warm-to-cool blend, in a black outline, on a black tile" width="128">
 </p>
