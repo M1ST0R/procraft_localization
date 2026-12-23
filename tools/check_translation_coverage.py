@@ -182,7 +182,6 @@ print(
     f"{len(DESKTOP_COMPACT_OVERRIDES)} intentional compact Desktop labels; "
     "catalogs, translations and preview are synchronized."
 )
-, re.MULTILINE)
 KOTLIN_PAIR = re.compile(r'^\s*("(?:\\.|[^"\\])*")\s+to\s+("(?:\\.|[^"\\])*"),?\s*$', re.MULTILINE)
 PLACEHOLDER = re.compile(r"\{[A-Za-z][A-Za-z0-9_]*\}")
 DESKTOP_COMPACT_OVERRIDES = {
