@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraft.ui
 
+import androidx.compose.ui.graphics.nativePaint
+
 import io.github.artcraftandroid.procraft.tr
 import android.graphics.BlurMaskFilter
 import androidx.compose.animation.core.Animatable
@@ -88,7 +90,7 @@ fun Loupe(pick: PickState, current: Color, modifier: Modifier) {
         drawIntoCanvas { canvas ->
             val shadow = Paint().apply {
                 color = Color(0x40000000)
-                asFrameworkPaint().maskFilter = BlurMaskFilter(3.dp.toPx(), BlurMaskFilter.Blur.NORMAL)
+                nativePaint.maskFilter = BlurMaskFilter(3.dp.toPx(), BlurMaskFilter.Blur.NORMAL)
             }
             canvas.drawCircle(c + Offset(0f, 1.5.dp.toPx()), outer, shadow)
         }
