@@ -9,6 +9,10 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
     if let Some(translated) = crate::language_packs::translate_override(source) {
         return translated;
     }
+    // The fork's refined Russian overlay must not replace another language selected in the app.
+    if procraft_core::app_language() != "ru" {
+        return Cow::Borrowed(procraft_core::tr(source));
+    }
     let translated = match source {
         "2D Grid" => "Сетка 2D",
         "2D Guide visibility" => "Показать направляющую 2D",
@@ -1581,7 +1585,12 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Refresh" => "Обновить",
         _ => source,
     };
-    if translated == source { translate_dynamic(source) } else { Cow::Borrowed(translated) }
+    if translated != source {
+        Cow::Borrowed(translated)
+    } else {
+        let upstream = procraft_core::tr(source);
+        if upstream != source { Cow::Borrowed(upstream) } else { translate_dynamic(source) }
+    }
 }
 
 /// Short labels for the six narrow tabs in the Actions panel.
@@ -1589,6 +1598,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
 pub fn tab_label<'a>(source: &'a str) -> Cow<'a, str> {
     if let Some(translated) = crate::language_packs::translate_override(source) {
         return translated;
+    }
+    if procraft_core::app_language() != "ru" {
+        return Cow::Borrowed(procraft_core::tr(source));
     }
     match source {
         "Add" => Cow::Borrowed("Добавить"),
