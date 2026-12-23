@@ -1635,7 +1635,7 @@ impl Colours {
                     pos2(row.left() + 20.0, row.center().y),
                     Align2::LEFT_CENTER,
                     kind.label(),
-                    font_size,
+                    17.0,
                     Weight::Regular,
                     ink,
                 );

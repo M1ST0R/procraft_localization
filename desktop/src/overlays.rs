@@ -622,6 +622,8 @@ impl Overlays {
         // the kinds it can be shown as, the chosen one blue
         let each = if info.choices.len() > 2 { 154.0 } else { 116.0 };
         let row_w = each * info.choices.len() as f32 + 2.0 * (info.choices.len() as f32 + 1.0);
+        let each = if info.choices.len() > 2 { 154.0 } else { 116.0 };
+        let row_w = each * info.choices.len() as f32 + 2.0 * (info.choices.len() as f32 + 1.0);
         let row = Rect::from_center_size(pos2(bar.center().x, bar.bottom() + 20.0 + 16.0), vec2(row_w, 32.0));
         let mut chosen = None;
         strip_area("shape kinds", row, ctx, |ui| {
@@ -635,7 +637,11 @@ impl Overlays {
                 if *kind == info.kind {
                     ui.painter().rect_filled(cell, 14, argb(pc::ACCENT));
                 }
-                let words = crate::look::text_width(ui.painter(), label(*kind), 14.0, Weight::Regular);
+                let ink = modes_ink(*kind == info.kind);
+                let words =
+                    crate::look::layout_no_wrap(ui.painter(), label(*kind).into(), Weight::Regular.font(14.0), ink)
+                        .size()
+                        .x;
                 let start = cell.center().x - (28.0 + 6.0 + words) / 2.0;
                 look.icon(ui, icon(*kind), pos2(start + 14.0, cell.center().y), 28.0, ink);
                 text(

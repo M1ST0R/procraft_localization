@@ -338,7 +338,7 @@ fn button(
         pos2(cell.center().x, cell.top() + 22.0),
         Align2::CENTER_TOP,
         label,
-        font_size,
+        13.0,
         Weight::Regular,
         argb(words),
         94.0 - 4.0,

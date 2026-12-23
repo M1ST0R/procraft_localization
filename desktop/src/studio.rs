@@ -1559,7 +1559,7 @@ impl Studio {
                     let room = cell.width() - 12.0 - 32.0;
                     let face = (13.0, Weight::Regular, 0.0);
                     let translated_label = crate::translation::translate(label).into_owned();
-                    let (galley, cut) = crate::look::fitted(ui.painter(), translated_label.clone(), face, ink, room);
+                    let (galley, cut) = crate::look::fitted(ui.painter(), &translated_label, face, ink, room);
                     let size = galley.size();
                     let left = cell.center().x - (30.0 + 2.0 + size.x) / 2.0;
                     look.icon(ui, icon, pos2(left + 15.0, cell.center().y), 30.0, ink);
@@ -1802,8 +1802,12 @@ impl Studio {
         let response = ui.interact(area, ui.scope_id().with("pad"), Sense::click_and_drag());
         self.pad_input(ui, &response, area);
         // Drawing Pad
-        let drawing_pad = crate::translation::translate("Drawing Pad").into_owned();
-        let galley = ui.painter().layout_no_wrap(drawing_pad, Weight::SemiBold.font(16.0), argb(BUTTON_INK));
+        let galley = crate::look::layout_no_wrap(
+            ui.painter(),
+            tr("Drawing Pad").to_owned(),
+            Weight::SemiBold.font(16.0),
+            argb(BUTTON_INK),
+        );
         let button =
             Rect::from_min_size(area.min + vec2(21.0, 21.0), vec2(9.0 + 26.0 + 6.0 + galley.size().x + 13.0, 43.0));
         ui.painter().rect_filled(button, 21.5, argb(BUTTON));
@@ -1836,8 +1840,12 @@ impl Studio {
         );
         // a plugin's: the brush set at random
         if randomises {
-            let randomise = crate::translation::translate("Randomise").into_owned();
-            let galley = ui.painter().layout_no_wrap(randomise, Weight::Regular.font(17.0), argb(BUTTON_INK));
+            let galley = crate::look::layout_no_wrap(
+                ui.painter(),
+                tr("Randomise").to_owned(),
+                Weight::Regular.font(17.0),
+                argb(BUTTON_INK),
+            );
             let width = galley.size().x + 32.0;
             let button = Rect::from_min_size(pos2(cancel.left() - 13.0 - width, cancel.top()), vec2(width, 43.0));
             ui.painter().rect_filled(button, 21.5, argb(BUTTON));
@@ -2250,7 +2258,7 @@ fn studio_slider(
         argb(VALUE_OFF)
     };
     let shown = crate::translation::translate(&shown).into_owned();
-    let galley = ui.painter().layout_no_wrap(shown, Weight::Regular.font(16.0), ink);
+    let galley = crate::look::layout_no_wrap(ui.painter(), shown, Weight::Regular.font(16.0), ink);
     let pill_w = (galley.size().x + 26.0).max(73.0);
     let pill = Rect::from_min_size(pos2(line.right() - pill_w, line.top()), vec2(pill_w, 28.0));
     let fill = if typing {
