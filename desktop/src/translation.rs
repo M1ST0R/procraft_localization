@@ -1703,8 +1703,14 @@ fn artwork_word(number: &str, accusative: bool) -> &'static str {
 mod tests {
     use super::translate;
 
+    // These tests verify the fork's Russian overlay, independently of the runner's system locale.
+    fn use_russian_catalog() {
+        procraft_core::configure_app_language(vec!["ru".to_owned()]);
+    }
+
     #[test]
     fn canvas_information_is_translated() {
+        use_russian_catalog();
         assert_eq!(translate("Maximum layers"), "Максимальное количество слоёв");
         assert_eq!(translate("Pixel width"), "Ширина в пикселях");
         assert_eq!(translate("6 of 230"), "6 из 230");
@@ -1712,6 +1718,7 @@ mod tests {
 
     #[test]
     fn desktop_navigation_and_tool_labels_are_translated() {
+        use_russian_catalog();
         for (source, expected) in [
             ("Actions", "Действия"),
             ("Adjustments", "Коррекция"),
@@ -1758,6 +1765,7 @@ mod tests {
 
     #[test]
     fn narrow_actions_tabs_use_compact_russian_labels() {
+        use_russian_catalog();
         assert_eq!(super::tab_label("Share"), "Экспорт");
         assert_eq!(super::tab_label("Prefs"), "Настр.");
         assert_eq!(super::tab_label("Help"), "Справка");
@@ -1765,6 +1773,7 @@ mod tests {
 
     #[test]
     fn desktop_tool_headers_and_studio_controls_are_translated() {
+        use_russian_catalog();
         for (source, expected) in [
             ("Drawing Pad", "Поле рисования"),
             ("Randomise", "Случайно"),
@@ -1781,6 +1790,7 @@ mod tests {
 
     #[test]
     fn remaining_controls_and_gallery_actions_are_translated() {
+        use_russian_catalog();
         for (source, expected) in [
             ("cancel", "отмена"),
             ("import", "импорт"),
@@ -1812,6 +1822,7 @@ mod tests {
 
     #[test]
     fn requested_ui_labels_are_translated() {
+        use_russian_catalog();
         for (source, expected) in [
             ("Licenses", "Лицензии"),
             ("Language packs", "Языковые пакеты"),
@@ -1846,6 +1857,7 @@ mod tests {
 
     #[test]
     fn unknown_text_falls_back_to_english() {
+        use_russian_catalog();
         assert_eq!(translate("A future upstream label"), "A future upstream label");
     }
 }
