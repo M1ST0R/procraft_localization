@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraft.ui
 
+import androidx.compose.ui.graphics.nativePaint
+
 import io.github.artcraftandroid.procraft.tr
 import android.graphics.BlurMaskFilter
 import androidx.compose.animation.core.Animatable
@@ -1508,7 +1510,7 @@ private fun DrawScope.optionsShadow() {
     drawIntoCanvas { canvas ->
         val paint = androidx.compose.ui.graphics.Paint().apply {
             color = Color.Black.copy(alpha = 0.14f)
-            asFrameworkPaint().maskFilter = BlurMaskFilter(radius, BlurMaskFilter.Blur.NORMAL)
+            nativePaint.maskFilter = BlurMaskFilter(radius, BlurMaskFilter.Blur.NORMAL)
         }
         canvas.save()
         canvas.clipPath(outline, ClipOp.Difference)
