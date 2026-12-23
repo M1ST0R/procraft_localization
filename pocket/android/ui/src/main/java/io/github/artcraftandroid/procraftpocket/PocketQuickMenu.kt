@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import androidx.compose.ui.graphics.nativePaint
+
 import io.github.artcraftandroid.procraft.tr
 import android.graphics.BlurMaskFilter
 import android.os.Build
@@ -413,7 +415,7 @@ private fun QuickCard(k: QuickColours, cx: Dp, cy: Dp, content: @Composable () -
         Modifier.drawWithCache {
             val outline = shape.createOutline(Size(size.width, size.height), layoutDirection, this)
             val paint = Paint().apply { color = Color.Black.copy(alpha = s.ShadowAlpha) }
-            paint.asFrameworkPaint().maskFilter = BlurMaskFilter(blurRadiusFor(s.ShadowSigma.toPx()), BlurMaskFilter.Blur.NORMAL)
+            paint.nativePaint.maskFilter = BlurMaskFilter(blurRadiusFor(s.ShadowSigma.toPx()), BlurMaskFilter.Blur.NORMAL)
             onDrawBehind { drawIntoCanvas { it.drawOutline(outline, paint) } }
         }
     }
