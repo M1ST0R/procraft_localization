@@ -17,7 +17,10 @@ KOTLIN_DICTIONARY = ROOT / "android/app/src/main/java/io/github/artcraftandroid/
 PACK = ROOT / "examples/ru-community.procraft-lang"
 PREVIEW = ROOT / "examples/ru-community-preview.json"
 
-RUST_PAIR = re.compile(r'^\s*("(?:\\.|[^"\\])*")\s*=>\s*("(?:\\.|[^"\\])*"|\{\s*"(?:\\.|[^"\\])*"\s*\}),?\s*
+RUST_PAIR = re.compile(
+    r'^\s*("(?:\\.|[^"\\])*")\s*=>\s*("(?:\\.|[^"\\])*"|\{\s*"(?:\\.|[^"\\])*"\s*\}),?\s*$',
+    re.MULTILINE,
+)
 KOTLIN_PAIR = re.compile(r'^\s*("(?:\\.|[^"\\])*")\s+to\s+("(?:\\.|[^"\\])*"),?\s*$', re.MULTILINE)
 PLACEHOLDER = re.compile(r"\{[A-Za-z][A-Za-z0-9_]*\}")
 DESKTOP_COMPACT_OVERRIDES = {
