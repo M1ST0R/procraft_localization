@@ -622,8 +622,6 @@ impl Overlays {
         // the kinds it can be shown as, the chosen one blue
         let each = if info.choices.len() > 2 { 154.0 } else { 116.0 };
         let row_w = each * info.choices.len() as f32 + 2.0 * (info.choices.len() as f32 + 1.0);
-        let each = if info.choices.len() > 2 { 154.0 } else { 116.0 };
-        let row_w = each * info.choices.len() as f32 + 2.0 * (info.choices.len() as f32 + 1.0);
         let row = Rect::from_center_size(pos2(bar.center().x, bar.bottom() + 20.0 + 16.0), vec2(row_w, 32.0));
         let mut chosen = None;
         strip_area("shape kinds", row, ctx, |ui| {
