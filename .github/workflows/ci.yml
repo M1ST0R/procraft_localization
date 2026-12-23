@@ -185,7 +185,24 @@ jobs:
         run: ./gradlew --no-daemon :app:assembleFullRelease :app:lintFullRelease
       - name: Unit tests
         working-directory: android
-        run: ./gradlew --no-daemon :app:testFullDebugUnitTest -Pprocraft.abis=x86_64
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/android-unit-tests.log"
+          for attempt in 1 2 3; do
+            if ./gradlew --no-daemon :app:testFullDebugUnitTest -Pprocraft.abis=x86_64 2>&1 | tee "$log"; then
+              exit 0
+            fi
+            # Maven Central occasionally rate-limits GitHub-hosted runners. Retry only that
+            # transient failure; real test/build failures still fail the job immediately.
+            if ! grep -Fq 'Received status code 429 from server: Too Many Requests' "$log"; then
+              exit 1
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Maven Central kept returning HTTP 429 after three attempts."
+              exit 1
+            fi
+            sleep "$((attempt * 20))"
+          done
       - name: 16 KB pages
         run: |
           apk=android/app/build/outputs/apk/full/release/app-full-release.apk
