@@ -71,7 +71,7 @@ def fail(message: str) -> None:
 def load_pairs(pattern: re.Pattern[str], block: str, label: str) -> dict[str, str]:
     result: dict[str, str] = {}
     for key_literal, value_literal in pattern.findall(block):
-        if label == "Desktop" and value_literal.startswith("{"):
+        if label.startswith("Desktop") and value_literal.startswith("{"):
             match = re.search(r'"(?:\\.|[^"\\])*"', value_literal)
             if not match:
                 fail(f"{label} contains a malformed block translation")

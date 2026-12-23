@@ -132,7 +132,7 @@ impl Shown {
         let store = procraft_core::ArtworkStore::open(dir.to_string_lossy().into_owned());
         for name in [
             "Untitled Artwork", // i18n: literal
-            "Portrait study", // i18n: literal
+            "Portrait study",   // i18n: literal
         ] {
             let folder = store.new_folder(None);
             let json = format!(r#"{{"name":"{name}","document":{{"width":64,"height":48}}}}"#);
