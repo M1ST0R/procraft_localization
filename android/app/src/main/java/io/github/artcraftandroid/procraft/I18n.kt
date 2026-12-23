@@ -24,6 +24,7 @@ class ProCraftApplication : Application() {
 }
 
 private var preferred = emptyList<String>()
+private var preferredPackId: String? = null
 @Volatile private var messages = emptyMap<String, String>()
 
 /** The core's words for languages (its catalog), a stand-in's in the JVM's tests, which have no core. */
@@ -76,7 +77,8 @@ internal fun updateLanguage(context: Context, configuration: Configuration) {
         "builtin:ru" -> languageTags(context, configuration)
         else -> listOf(LanguagePacks.currentLocale())
     }
-    if (tags == preferred) return
+    val activePackId = LanguagePacks.currentId()
+    if (tags == preferred && activePackId == preferredPackId) return
     val catalog = languageCatalog(tags)
     // Keep the fork's reviewed Russian wording as an overlay, but only when the built-in
     // Russian language is active. English and other system/app languages stay upstream-native.
@@ -88,6 +90,7 @@ internal fun updateLanguage(context: Context, configuration: Configuration) {
         catalog
     }
     preferred = tags
+    preferredPackId = activePackId
 }
 
 /**
@@ -127,6 +130,7 @@ internal class LanguageFollower(private val activity: android.app.Activity) {
 internal fun forgetLanguage() {
     pickedBefore13 = null
     preferred = emptyList()
+    preferredPackId = null
     messages = emptyMap()
 }
 
