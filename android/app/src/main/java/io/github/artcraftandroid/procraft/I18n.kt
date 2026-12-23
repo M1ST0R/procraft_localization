@@ -7,6 +7,7 @@ import android.os.Build
 import androidx.core.app.LocaleManagerCompat
 import io.github.artcraftandroid.procraft.core.configureAppLanguage
 import io.github.artcraftandroid.procraft.ui.LanguagePacks
+import io.github.artcraftandroid.procraft.ui.builtInRussianUiStrings
 import kotlin.properties.ReadOnlyProperty
 import kotlin.reflect.KProperty
 
@@ -76,7 +77,16 @@ internal fun updateLanguage(context: Context, configuration: Configuration) {
         else -> listOf(LanguagePacks.currentLocale())
     }
     if (tags == preferred) return
-    messages = languageCatalog(tags)
+    val catalog = languageCatalog(tags)
+    // Keep the fork's reviewed Russian wording as an overlay, but only when the built-in
+    // Russian language is active. English and other system/app languages stay upstream-native.
+    messages = if (LanguagePacks.currentId() == "builtin:ru" &&
+        tags.firstOrNull()?.substringBefore('-') == "ru"
+    ) {
+        catalog + builtInRussianUiStrings()
+    } else {
+        catalog
+    }
     preferred = tags
 }
 
