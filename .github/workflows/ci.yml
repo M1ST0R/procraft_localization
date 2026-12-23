@@ -1,8 +1,7 @@
 name: CI
 
-# Run for pull requests and by hand (Actions > CI > Run workflow), not on every push to main. A
-# private copy pays for each minute, so there even a pull request's run skips every job.
-# contributors' pull requests, and by hand (Actions > CI > Run workflow); not every push to main
+# Run on pushes to main, pull requests targeting main, and manual dispatches. The larger build
+# jobs are skipped on private forks to avoid runner costs; translation and i18n checks still run.
 on:
   push:
     branches:
