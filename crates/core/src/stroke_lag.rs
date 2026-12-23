@@ -89,7 +89,7 @@ impl Times {
     /// "`median` ms median, `p95` ms p95, `most` ms at most".
     fn said(&self) -> String {
         let (median, p95) = self.median_and_p95();
-        format!("{} ms median, {} ms p95, {} ms at most", ms(median), ms(p95), ms(self.most))
+        format!("{} ms median, {} ms p95, {} ms at most", ms(median), ms(p95), ms(self.most)) // i18n: literal
     }
 }
 
@@ -486,15 +486,15 @@ impl Stroke {
         let took = self.began.map_or(0.0, |b| lift.saturating_duration_since(b).as_secs_f32());
         let mut line = format!("stroke with {}: {} samples in {took:.2} s", self.brush, self.samples);
         if self.delays.count == 0 {
-            line.push_str("; pen to paint: no sample painted");
+            line.push_str("; pen to paint: no sample painted"); // i18n: literal
         } else {
-            line.push_str(&format!("; pen to paint {}", self.delays.said()));
+            line.push_str(&format!("; pen to paint {}", self.delays.said())); // i18n: literal
         }
         line.push_str(&self.lift_said(now, all));
         let frames = self.frames.count;
         if frames == 0 {
             line.push_str(&format!(
-                "; no frame drawn before the lift; at most {} samples waiting at once; stamps made in {} ms on the \
+                "; no frame drawn before the lift; at most {} samples waiting at once; stamps made in {} ms on the \ // i18n: literal
                  processor, {} ms waiting for the GPU",
                 self.waiting_most,
                 ms(ms_of(self.stamps)),
@@ -504,7 +504,7 @@ impl Stroke {
             let (median, _) = self.frames.median_and_p95();
             let each = |d: Duration| ms(ms_of(d) / frames as f32);
             line.push_str(&format!(
-                "; {frames} frames, {} ms median, {} ms slowest; at most {} samples waiting at once, {} a frame; \
+                "; {frames} frames, {} ms median, {} ms slowest; at most {} samples waiting at once, {} a frame; \ // i18n: literal
                  stamps made in {} ms a frame on the processor, frames waiting {} ms for the GPU",
                 ms(median),
                 ms(self.frames.most),
@@ -515,12 +515,12 @@ impl Stroke {
             ));
             // (and for the window's image, where they did: the samples waited with them)
             if ms_of(self.image) / frames as f32 >= IMAGE_WAIT_SAID {
-                line.push_str(&format!(", {} ms for the window's image", each(self.image)));
+                line.push_str(&format!(", {} ms for the window's image", each(self.image))); // i18n: literal
             }
         }
         if self.thinned > 1 {
             line.push_str(&format!(
-                "; its end shown with 1 in {} of its stamps at the fewest, the GPU behind",
+                "; its end shown with 1 in {} of its stamps at the fewest, the GPU behind", // i18n: literal
                 self.thinned
             ));
         }
@@ -537,17 +537,17 @@ impl Stroke {
         let (queued, given) = lifted.queued;
         let mut left = match (queued * 100).checked_div(given.max(queued)) {
             None | Some(0) if queued == 0 => String::new(),
-            None | Some(0) => "lifted with under 1% of its stamps still to be laid, ".to_owned(),
-            Some(share) => format!("lifted with {share}% of its stamps still to be laid, "),
+            None | Some(0) => "lifted with under 1% of its stamps still to be laid, ".to_owned(), // i18n: literal
+            Some(share) => format!("lifted with {share}% of its stamps still to be laid, "), // i18n: literal
         };
         if lifted.again {
-            left.push_str("laid again from its start as it ended, ");
+            left.push_str("laid again from its start as it ended, "); // i18n: literal
         }
         let (frames, s) = (self.frames_since, if self.frames_since == 1 { "" } else { "s" });
         if all {
-            format!("; {left}all laid {since} ms after the lift, in {frames} frame{s}")
+            format!("; {left}all laid {since} ms after the lift, in {frames} frame{s}") // i18n: literal
         } else {
-            format!("; {left}not all laid {since} ms after the lift, as this is told")
+            format!("; {left}not all laid {since} ms after the lift, as this is told") // i18n: literal
         }
     }
 
@@ -555,22 +555,22 @@ impl Stroke {
     /// the frames' to the screen, with the whole way from the pen to the screen.
     fn ends_said(&self) -> String {
         let mut said = if self.to_app.count > 0 {
-            format!("; event to app {}", self.to_app.said())
+            format!("; event to app {}", self.to_app.said()) // i18n: literal
         } else {
-            "; event to app: no event times here".to_owned()
+            "; event to app: no event times here".to_owned() // i18n: literal
         };
         if self.to_screen.count == 0 {
-            said.push_str("; on screen: no refresh times here");
+            said.push_str("; on screen: no refresh times here"); // i18n: literal
             return said;
         }
         // (estimated: at the refresh after the compositor's latch that takes the frame)
-        let how = if self.estimated { "estimated" } else { "as told" };
+        let how = if self.estimated { "estimated" } else { "as told" }; // i18n: literal
         let (median, _) = self.to_screen.median_and_p95();
-        said.push_str(&format!("; on screen {} ms after handed over (median, {how})", ms(median)));
+        said.push_str(&format!("; on screen {} ms after handed over (median, {how})", ms(median))); // i18n: literal
         if self.pen_to_screen.count > 0 {
-            said.push_str(&format!("; pen to screen {}", self.pen_to_screen.said()));
+            said.push_str(&format!("; pen to screen {}", self.pen_to_screen.said())); // i18n: literal
         } else {
-            said.push_str("; pen to screen: no event times");
+            said.push_str("; pen to screen: no event times"); // i18n: literal
         }
         said
     }
@@ -593,9 +593,9 @@ pub(crate) fn tell_passes(passes: Option<&procraft_gpu::PassTimesSaid>, work: &p
 /// The line [`tell_passes`] logs.
 fn passes_line(passes: Option<&procraft_gpu::PassTimesSaid>, work: &procraft_gpu::WorkSaid) -> String {
     match passes {
-        Some(passes) => format!("that stroke's work on the GPU: {}; {}", passes.said(), work.said()),
+        Some(passes) => format!("that stroke's work on the GPU: {}; {}", passes.said(), work.said()), // i18n: literal
         None => format!(
-            "that stroke's work on the GPU: its passes aren't timed here ({} frames shown); {}",
+            "that stroke's work on the GPU: its passes aren't timed here ({} frames shown); {}", // i18n: literal
             work.frames,
             work.said()
         ),

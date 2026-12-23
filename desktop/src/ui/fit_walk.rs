@@ -130,7 +130,7 @@ impl Shown {
         let dir = std::env::temp_dir().join(format!("procraft-fit-walk-{}-{scale}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = procraft_core::ArtworkStore::open(dir.to_string_lossy().into_owned());
-        for name in ["Untitled Artwork", "Portrait study"] {
+        for name in ["Untitled Artwork", "Portrait study"] { // i18n: literal
             let folder = store.new_folder(None);
             let json = format!(r#"{{"name":"{name}","document":{{"width":64,"height":48}}}}"#);
             let _ = std::fs::write(std::path::Path::new(&folder).join("artwork.json"), json);
@@ -262,7 +262,7 @@ impl Shown {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let gpu = &self.gpu;
         let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("fit walk"),
+            label: Some("fit walk"), // i18n: literal
             size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
@@ -282,7 +282,7 @@ impl Shown {
         let uploads = renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, &jobs, &screen);
         {
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("fit walk"),
+                label: Some("fit walk"), // i18n: literal
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
@@ -498,9 +498,9 @@ fn table(found: &[Found]) -> String {
     let mut worst: BTreeMap<(String, String, String), (f32, f32, String)> = BTreeMap::new();
     for f in found {
         let kind = match &f.problem.fault {
-            fit_audit::Fault::OutOfBox(_) => "out of its box".to_owned(),
+            fit_audit::Fault::OutOfBox(_) => "out of its box".to_owned(), // i18n: literal
             fit_audit::Fault::Crosses(other) => format!("crosses \u{201c}{other}\u{201d}"),
-            fit_audit::Fault::OverIcon => "over an icon".to_owned(),
+            fit_audit::Fault::OverIcon => "over an icon".to_owned(), // i18n: literal
             fit_audit::Fault::Cut => "cut".to_owned(),
         };
         let at = (f.view.clone(), f.language.clone(), format!("{} ({kind})", f.problem.words));
@@ -521,7 +521,7 @@ fn table(found: &[Found]) -> String {
 /// The walk, in this process (run by [`every_piece_of_text_keeps_to_its_room_in_every_language`]
 /// in a process of its own).
 #[test]
-#[ignore = "run in a process of its own by every_piece_of_text_keeps_to_its_room_in_every_language"]
+#[ignore = "run in a process of its own by every_piece_of_text_keeps_to_its_room_in_every_language"] // i18n: literal
 fn fit_walk() {
     if std::env::var_os("PROCRAFT_FIT_WALK").is_none() {
         return;

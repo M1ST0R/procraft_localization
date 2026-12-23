@@ -257,7 +257,7 @@ pub fn log_main_thread_wait(ms: u64, doing: String) {
         log::warn!(target: "freeze", "{line}");
     }
     // with the touches' last presses and lifts (see `touch_ring.rs`)
-    crate::touch_ring::write("as the app's thread was kept from its input");
+    crate::touch_ring::write("as the app's thread was kept from its input"); // i18n: literal
 }
 
 /// The waits not yet told, told now.

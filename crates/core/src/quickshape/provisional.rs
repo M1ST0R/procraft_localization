@@ -106,7 +106,7 @@ impl ShapeAside {
             doc.height(),
             began.elapsed().as_millis(),
             canvas.texture_bytes() >> 20,
-            if ahead { "ahead, as it snapped, kept for the next" } else { "as the drag began" }
+            if ahead { "ahead, as it snapped, kept for the next" } else { "as the drag began" } // i18n: literal
         );
         Some(ShapeAside { canvas, doc, layer, k, of, let_go: false })
     }

@@ -589,7 +589,7 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             let note = shared.frame_notes.said(Instant::now());
             log::warn!("{}{note}", slow_frame_line(took, gpu_waited));
             // with the touches' last presses and lifts (see `touch_ring.rs`)
-            crate::touch_ring::write("with a slow frame");
+            crate::touch_ring::write("with a slow frame"); // i18n: literal
         }
         // (and those a stroke that lagged asked for, the canvas let go)
         crate::touch_ring::write_wanted();

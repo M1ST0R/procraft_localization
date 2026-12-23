@@ -2940,7 +2940,7 @@ impl Shared {
             self.holder.said()
         );
         // with the touches' last presses and lifts (see `touch_ring.rs`)
-        touch_ring::write("as a call waited long for the canvas");
+        touch_ring::write("as a call waited long for the canvas"); // i18n: literal
         let started = std::time::Instant::now();
         let guard = self.state.lock();
         log::warn!(
@@ -3518,7 +3518,7 @@ fn canvas_of_opened(
         );
         // (a device lost soon after this was lost by its opening: see `device::lost`; the log of
         // a device lost says what was sent to the GPU since)
-        gpu.queue.note_step("canvas made");
+        gpu.queue.note_step("canvas made"); // i18n: literal
         device::canvas_made();
         log_notes::canvas_made(Some(((w, h), ids.len())));
         log_notes::canvas_on_gpu(&c);
@@ -4457,7 +4457,7 @@ impl Shared {
             // the touches' last presses and lifts after a stroke that lagged, once the canvas is
             // let go (see `touch_ring.rs`)
             if ended.lagged {
-                touch_ring::want("after a stroke that lagged");
+                touch_ring::want("after a stroke that lagged"); // i18n: literal
             }
         }
         // (what its renders were counted to lay goes with it, on any GPU)

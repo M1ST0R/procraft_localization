@@ -228,7 +228,7 @@ impl Ring {
             Seen::CalledOff => {
                 self.down = [None; POINTERS_MOST];
                 if let Some(press) = self.press.as_mut() {
-                    press.did.get_or_insert("called off by the system");
+                    press.did.get_or_insert("called off by the system"); // i18n: literal
                 }
                 self.push(blank(What::CalledOff, 0, None, now));
             }
@@ -286,7 +286,7 @@ impl Ring {
             }
             press.last = did;
             if what == What::TakenBack {
-                press.did.get_or_insert("taken back by the system");
+                press.did.get_or_insert("taken back by the system"); // i18n: literal
             }
         }
         self.push(Entry {
@@ -323,8 +323,8 @@ impl Ring {
         self.written = self.noted;
         self.last_write = Some(now);
         let n = entries.len();
-        let older = if left_out > 0 { format!(", {left_out} before them left out") } else { String::new() };
-        let mut out = format!("the last {n} touches ({} in this run so far{older}), oldest first, {why}:", self.noted);
+        let older = if left_out > 0 { format!(", {left_out} before them left out") } else { String::new() }; // i18n: literal
+        let mut out = format!("the last {n} touches ({} in this run so far{older}), oldest first, {why}:", self.noted); // i18n: literal
         for e in &entries {
             let ago = now.saturating_duration_since(e.at).as_secs_f32();
             let _ = write!(out, "\n    -{ago:.1} s  ");
@@ -339,7 +339,7 @@ fn kind_said(kind: Option<PointerKind>) -> &'static str {
     match kind {
         Some(PointerKind::Finger) => "finger",
         Some(PointerKind::Stylus) => "pen",
-        Some(PointerKind::StylusEraser) => "pen's eraser",
+        Some(PointerKind::StylusEraser) => "pen's eraser", // i18n: literal
         Some(PointerKind::Mouse) => "mouse",
         None => "pointer",
     }
@@ -356,7 +356,7 @@ fn place_said(place: (f32, f32)) -> String {
 
 /// How late after its event a touch was taken, as the log says it: nothing where it isn't known.
 fn late_said(late: f32) -> String {
-    if late.is_finite() { format!(", taken {late:.1} ms after its event") } else { String::new() }
+    if late.is_finite() { format!(", taken {late:.1} ms after its event") } else { String::new() } // i18n: literal
 }
 
 /// What entry `e` says.
@@ -384,10 +384,10 @@ fn tell(e: &Entry, out: &mut String) {
 fn nothing_line(press: &Press, now: Instant, more: u32) -> String {
     let held = now.saturating_duration_since(press.since).as_millis();
     let pointers = if press.pointers > 1 { format!(", {} pointers", press.pointers) } else { String::new() };
-    let more = if more > 0 { format!(" ({more} more since the last such line)") } else { String::new() };
+    let more = if more > 0 { format!(" ({more} more since the last such line)") } else { String::new() }; // i18n: literal
     let last = if press.last.is_empty() { String::new() } else { format!(" ({})", press.last) };
     format!(
-        "a press started nothing: a {}{} for {held} ms{pointers}{}{last}{more}",
+        "a press started nothing: a {}{} for {held} ms{pointers}{}{last}{more}", // i18n: literal
         kind_said(Some(press.kind)),
         place_said(press.place),
         late_said(press.late)
@@ -418,7 +418,7 @@ pub(crate) fn took(seen: Option<Seen>, out: &[TouchCommand]) {
             log::info!(target: "touches", "{line}");
         }
         if noted.write {
-            write("after a gesture that did nothing");
+            write("after a gesture that did nothing"); // i18n: literal
         }
     }
     write_wanted();

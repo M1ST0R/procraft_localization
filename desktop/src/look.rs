@@ -682,7 +682,7 @@ fn fit_layout(
     }
     (size.to_bits(), tracking.to_bits(), room.to_bits(), painter.ctx().pixels_per_point().to_bits()).hash(&mut hasher);
     let key = hasher.finish();
-    let id = egui::Id::unique("sizes text fits at");
+    let id = egui::Id::unique("sizes text fits at"); // i18n: literal
     type Sizes = HashMap<u64, Option<f32>>;
     let known = painter.ctx().data_mut(|data| data.get_temp_mut_or_default::<Sizes>(id).get(&key).copied());
     let fits = known.unwrap_or_else(|| {
@@ -724,7 +724,7 @@ pub fn whole_in_a_tip(painter: &Painter, rect: Rect, words: &str) {
     if !rect.contains(at) || !painter.clip_rect().contains(at) || over {
         return;
     }
-    let id = egui::Id::unique(("words cut short", words));
+    let id = egui::Id::unique(("words cut short", words)); // i18n: literal
     let tip = egui::Tooltip::always_open(ctx.clone(), painter.layer_id(), id, egui::PopupAnchor::Pointer);
     let _ = tip.show(|ui| ui.label(words));
 }

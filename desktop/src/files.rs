@@ -107,7 +107,7 @@ pub fn app_dir() -> PathBuf {
 /// Shows a passing message with an OK button.
 pub fn say(text: &str) {
     let text = crate::translation::translate(text);
-    message().set_level(MessageLevel::Info).set_title("ProCraft").set_description(text.as_ref()).show();
+    message().set_level(MessageLevel::Info).set_title("ProCraft").set_description(text.as_ref()).show(); // i18n: literal
 }
 
 /// Whether the file at `path` holds brushes, by its name (a zip by what it holds): ours (a brush,

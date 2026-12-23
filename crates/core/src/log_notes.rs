@@ -282,14 +282,14 @@ pub(crate) fn stroke_note(st: &State) -> Option<String> {
     let current = st.doc.current();
     let place = st.doc.layers().iter().position(|l| l.id == current).map_or(0, |i| i + 1);
     let layer = st.doc.layer(current).map(layer_flags).unwrap_or_else(|| vec!["gone".to_owned()]);
-    let selection = if st.selection.is_some() { ", inside a selection" } else { "" };
+    let selection = if st.selection.is_some() { ", inside a selection" } else { "" }; // i18n: literal
     let api = match st.gpu.as_ref().map(procraft_gpu::Gpu::backend) {
-        Some(procraft_gpu::wgpu::Backend::Vulkan) => "Vulkan",
+        Some(procraft_gpu::wgpu::Backend::Vulkan) => "Vulkan", // i18n: literal
         Some(procraft_gpu::wgpu::Backend::Gl) => "OpenGL",
-        Some(procraft_gpu::wgpu::Backend::Metal) => "Metal",
+        Some(procraft_gpu::wgpu::Backend::Metal) => "Metal", // i18n: literal
         Some(procraft_gpu::wgpu::Backend::Dx12) => "Direct3D 12",
-        Some(_) => "another graphics API",
-        None => "no GPU",
+        Some(_) => "another graphics API", // i18n: literal
+        None => "no GPU", // i18n: literal
     };
     Some(stroke_line_start(
         &BrushNote::of_tool(st, tool, None),
@@ -324,17 +324,17 @@ fn layer_flags(layer: &procraft_engine::document::Layer) -> Vec<String> {
     let mut flags = Vec::new();
     match layer.kind {
         LayerKind::Paint => {}
-        LayerKind::Group => flags.push("a group".to_owned()),
-        LayerKind::Mask => flags.push("a mask".to_owned()),
+        LayerKind::Group => flags.push("a group".to_owned()), // i18n: literal
+        LayerKind::Mask => flags.push("a mask".to_owned()), // i18n: literal
     }
     if layer.plugin.is_some() {
-        flags.push("a plugin's".to_owned());
+        flags.push("a plugin's".to_owned()); // i18n: literal
     }
     if !layer.visible {
         flags.push("hidden".to_owned());
     }
     if layer.alpha_lock {
-        flags.push("alpha locked".to_owned());
+        flags.push("alpha locked".to_owned()); // i18n: literal
     }
     if layer.clipped {
         flags.push("clipped".to_owned());
@@ -356,12 +356,12 @@ fn layer_flags(layer: &procraft_engine::document::Layer) -> Vec<String> {
 fn stroke_line_start(brush: &BrushNote, laid: &StrokeLaid) -> String {
     let [r, g, b] = laid.colour.map(|c| if c.is_finite() { (c.clamp(0.0, 1.0) * 255.0).round() as u8 } else { 0 });
     let opacity = if laid.opacity.is_finite() { laid.opacity.clamp(0.0, 1.0) * 100.0 } else { f32::NAN };
-    let mut line = format!("{brush}, laid at {opacity:.0}% opacity");
+    let mut line = format!("{brush}, laid at {opacity:.0}% opacity"); // i18n: literal
     if brush.tool == ToolKind::Paint {
         let _ = write!(line, " in #{r:02X}{g:02X}{b:02X}");
     }
     if laid.alpha_lock {
-        line.push_str(" (alpha locked)");
+        line.push_str(" (alpha locked)"); // i18n: literal
     }
     let (place, of) = laid.layer;
     let _ = write!(line, " onto layer {place} of {of}");

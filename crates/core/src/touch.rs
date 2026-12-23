@@ -1434,33 +1434,33 @@ impl CanvasSession {
     pub(crate) fn doing(&self, id: u64) -> (&'static str, bool) {
         let t = self.touches();
         if t.palms.contains(&id) {
-            return ("the hand's, left alone", true);
+            return ("the hand's, left alone", true); // i18n: literal
         }
         if t.strokes(id) {
-            return ("a stroke", true);
+            return ("a stroke", true); // i18n: literal
         }
         let said = match t.mode {
             Mode::None => return ("nothing", false),
-            Mode::Idle => return ("nothing (the touches idle)", false),
-            Mode::Picture => "a picture placed on the model",
-            Mode::Pen => "beside the pen's stroke",
-            Mode::Finger => "beside a finger's stroke",
-            Mode::Gesture => "a gesture",
-            Mode::Pick => "the eyedropper",
-            Mode::Shape(_) | Mode::ShapePin | Mode::ShapeMove => "a shape edited",
-            Mode::Pour => "a fill",
-            Mode::Transform => "a transform",
-            Mode::Select => "a selection",
-            Mode::Adjust => "an adjustment",
-            Mode::Puck => "the clone source",
-            Mode::Opacity => "the layer's opacity",
+            Mode::Idle => return ("nothing (the touches idle)", false), // i18n: literal
+            Mode::Picture => "a picture placed on the model", // i18n: literal
+            Mode::Pen => "beside the pen's stroke", // i18n: literal
+            Mode::Finger => "beside a finger's stroke", // i18n: literal
+            Mode::Gesture => "a gesture", // i18n: literal
+            Mode::Pick => "the eyedropper", // i18n: literal
+            Mode::Shape(_) | Mode::ShapePin | Mode::ShapeMove => "a shape edited", // i18n: literal
+            Mode::Pour => "a fill", // i18n: literal
+            Mode::Transform => "a transform", // i18n: literal
+            Mode::Select => "a selection", // i18n: literal
+            Mode::Adjust => "an adjustment", // i18n: literal
+            Mode::Puck => "the clone source", // i18n: literal
+            Mode::Opacity => "the layer's opacity", // i18n: literal
             Mode::Recolor => "recolor",
-            Mode::Companion => "the companion's zoom or move",
-            Mode::Turn => "the model turned",
-            Mode::Hover => "hover's touch",
-            Mode::Held => "a touch by an open panel",
-            Mode::Guide => "the guide editor",
-            Mode::Crop => "crop and resize",
+            Mode::Companion => "the companion's zoom or move", // i18n: literal
+            Mode::Turn => "the model turned", // i18n: literal
+            Mode::Hover => "hover's touch", // i18n: literal
+            Mode::Held => "a touch by an open panel", // i18n: literal
+            Mode::Guide => "the guide editor", // i18n: literal
+            Mode::Crop => "crop and resize", // i18n: literal
             Mode::Arrange => "arranging pictures", // i18n: literal
             Mode::QuickMenu => "the quick menu",
         };

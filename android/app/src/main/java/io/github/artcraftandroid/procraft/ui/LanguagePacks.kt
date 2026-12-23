@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
+
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
@@ -268,7 +270,7 @@ private const val MAX_PACK_BYTES = 5 * 1024 * 1024
 private const val MAX_PACK_STRINGS = 20_000
 private const val MAX_PACK_JSON_DEPTH = 32
 private const val MAX_TEMPLATE_STRINGS = 128
-private const val PACK_CATALOG_VERSION = "procraft-ui-source-3"
+private const val PACK_CATALOG_VERSION = "procraft-ui-source-4"
 private const val PACK_APP_VERSION = "0.0.7-beta"
 
 private val PackInk get() = Pc.Text
@@ -1032,15 +1034,15 @@ internal fun LanguagePacksPage(onBack: () -> Unit) {
                     packs = LanguagePacks.installed(context)
                     selected = changed.id
                     editing = null
-                }.onFailure { error = it.message ?: "Could not save the pack." }
+                }.onFailure { error = it.message ?: tr("Could not save the pack.") }
             },
         )
         error?.let {
             AlertDialog(
                 onDismissRequest = { error = null },
-                title = { Text("Language pack") },
+                title = { Text(tr("Language pack")) },
                 text = { Text(it) },
-                confirmButton = { Button(onClick = { error = null }) { Text("OK") } },
+                confirmButton = { Button(onClick = { error = null }) { Text(tr("OK")) } },
             )
         }
         return
@@ -1055,56 +1057,53 @@ internal fun LanguagePacksPage(onBack: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "‹ Settings",
+            Text(tr("‹ Settings"),
                 color = PackBlue,
                 fontSize = 17.sp,
                 modifier = Modifier.clickable(onClick = onBack).padding(end = 12.dp),
             )
-            Text(
-                "Language packs",
+            Text(tr("Language packs"),
                 color = PackInk,
                 fontSize = 25.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
             )
         }
-        Text(
-            "Create, edit, import and export translations. Missing strings fall back to English.",
+        Text(tr("Create, edit, import and export translations. Missing strings fall back to English."),
             color = PackDim,
             fontSize = 13.sp,
         )
         Button(
             onClick = { showHub = true },
             modifier = Modifier.fillMaxWidth(),
-        ) { Text("Community translations") }
+        ) { Text(tr("Community translations")) }
         val installedIds = packs.mapTo(HashSet()) { it.id }
         val updateCount = hubEntries.count { it.id in installedIds && LanguagePacks.communityUpdateAvailable(context, it) }
         val newTranslationCount = hubEntries.count { it.id !in installedIds }
         if (catalogChecking) {
-            Text("Checking the translation catalogue…", color = PackDim, fontSize = 12.sp)
+            Text(tr("Checking the translation catalogue…"), color = PackDim, fontSize = 12.sp)
         }
         if (updateCount > 0) {
             Text(
-                "$updateCount translation update(s) available. Open Community translations to review them.",
+                tr("{0} translation update(s) available. Open Community translations to review them.", updateCount),
                 color = PackBlue,
                 fontSize = 13.sp,
             )
         } else if (newTranslationCount > 0) {
             Text(
-                "$newTranslationCount new community translation(s) available.",
+                tr("{0} new community translation(s) available.", newTranslationCount),
                 color = PackDim,
                 fontSize = 12.sp,
             )
         }
         if (catalogCheckFailed) {
-            Text("Could not check for updates. The last cached catalogue is still available.", color = PackDim, fontSize = 12.sp)
+            Text(tr("Could not check for updates. The last cached catalogue is still available."), color = PackDim, fontSize = 12.sp)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { createDialog = true }) { Text("New") }
-            Button(onClick = { importPicker.launch(arrayOf("*/*")) }) { Text("Import") }
+            Button(onClick = { createDialog = true }) { Text(tr("New")) }
+            Button(onClick = { importPicker.launch(arrayOf("*/*")) }) { Text(tr("Import")) }
         }
-        Text("BUILT-IN", color = PackDim, fontSize = 12.sp)
+        Text(tr("BUILT-IN"), color = PackDim, fontSize = 12.sp)
         PackChoice("English (source strings)", selected == "builtin:en") {
             runCatching { LanguagePacks.activate(context, "builtin:en") }
                 .onSuccess { selected = "builtin:en" }
@@ -1115,10 +1114,9 @@ internal fun LanguagePacksPage(onBack: () -> Unit) {
                 .onSuccess { selected = "builtin:ru" }
                 .onFailure { error = it.message ?: "Could not activate language." }
         }
-        Text("INSTALLED PACKS", color = PackDim, fontSize = 12.sp)
+        Text(tr("INSTALLED PACKS"), color = PackDim, fontSize = 12.sp)
         if (packs.isEmpty()) {
-            Text(
-                "No custom packs yet. Create one or import a .procraft-lang file.",
+            Text(tr("No custom packs yet. Create one or import a .procraft-lang file."),
                 color = PackDim,
                 fontSize = 14.sp,
             )
@@ -1144,20 +1142,20 @@ internal fun LanguagePacksPage(onBack: () -> Unit) {
             Button(
                 onClick = { selectedPack?.let { editing = it.copy(strings = LinkedHashMap(it.strings)) } },
                 enabled = selectedPack != null,
-            ) { Text("Edit") }
+            ) { Text(tr("Edit")) }
             Button(
                 onClick = { selectedPack?.let { exportPicker.launch("${it.id}.procraft-lang") } },
                 enabled = selectedPack != null,
-            ) { Text("Export") }
+            ) { Text(tr("Export")) }
             Button(
                 onClick = {
                     selectedPack?.let { pack ->
                         runCatching { LanguagePacks.share(context, pack) }
-                            .onFailure { error = it.message ?: "Could not share pack." }
+                            .onFailure { error = it.message ?: tr("Could not share pack.") }
                     }
                 },
                 enabled = selectedPack != null,
-            ) { Text("Share") }
+            ) { Text(tr("Share")) }
             Button(
                 onClick = {
                     selectedPack?.let { pack ->
@@ -1166,19 +1164,19 @@ internal fun LanguagePacksPage(onBack: () -> Unit) {
                                 packs = LanguagePacks.installed(context)
                                 selected = LanguagePacks.currentId()
                             }
-                            .onFailure { error = it.message ?: "Could not delete pack." }
+                            .onFailure { error = it.message ?: tr("Could not delete pack.") }
                     }
                 },
                 enabled = selectedPack != null,
-            ) { Text("Delete") }
+            ) { Text(tr("Delete")) }
         }
 
         error?.let {
             AlertDialog(
                 onDismissRequest = { error = null },
-                title = { Text("Language pack") },
+                title = { Text(tr("Language pack")) },
                 text = { Text(it) },
-                confirmButton = { Button(onClick = { error = null }) { Text("OK") } },
+                confirmButton = { Button(onClick = { error = null }) { Text(tr("OK")) } },
             )
         }
     }
@@ -1186,13 +1184,13 @@ internal fun LanguagePacksPage(onBack: () -> Unit) {
     if (createDialog) {
         AlertDialog(
             onDismissRequest = { createDialog = false },
-            title = { Text("Create translation") },
+            title = { Text(tr("Create translation")) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = newName,
                         onValueChange = { newName = it },
-                        label = { Text("Name") },
+                        label = { Text(tr("Name")) },
                         singleLine = true,
                         textStyle = packEditorTextStyle(LanguagePacks.currentLocale()),
                         colors = packFieldColors(),
@@ -1200,7 +1198,7 @@ internal fun LanguagePacksPage(onBack: () -> Unit) {
                     OutlinedTextField(
                         value = newLocale,
                         onValueChange = { newLocale = it },
-                        label = { Text("Language code (e.g. es-ES)") },
+                        label = { Text(tr("Language code (e.g. es-ES)")) },
                         singleLine = true,
                         textStyle = packEditorTextStyle("en"),
                         colors = packFieldColors(),
@@ -1208,7 +1206,7 @@ internal fun LanguagePacksPage(onBack: () -> Unit) {
                     OutlinedTextField(
                         value = newAuthor,
                         onValueChange = { newAuthor = it },
-                        label = { Text("Author (optional)") },
+                        label = { Text(tr("Author (optional)")) },
                         singleLine = true,
                         textStyle = packEditorTextStyle(LanguagePacks.currentLocale()),
                         colors = packFieldColors(),
@@ -1229,13 +1227,13 @@ internal fun LanguagePacksPage(onBack: () -> Unit) {
                                 newName = ""
                                 newLocale = ""
                                 newAuthor = ""
-                            }.onFailure { error = it.message ?: "Could not create the pack." }
+                            }.onFailure { error = it.message ?: tr("Could not create the pack.") }
                         }
-                        .onFailure { error = it.message ?: "Could not create the pack." }
-                }) { Text("Create") }
+                        .onFailure { error = it.message ?: tr("Could not create the pack.") }
+                }) { Text(tr("Create")) }
             },
             dismissButton = {
-                Button(onClick = { createDialog = false }) { Text("Cancel") }
+                Button(onClick = { createDialog = false }) { Text(tr("Cancel")) }
             },
         )
     }
@@ -1323,34 +1321,30 @@ private fun CommunityHubPage(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "‹ Language packs",
+            Text(tr("‹ Language packs"),
                 color = PackBlue,
                 fontSize = 16.sp,
                 modifier = Modifier.clickable(onClick = onBack).padding(end = 12.dp),
             )
-            Text(
-                "Community translations",
+            Text(tr("Community translations"),
                 color = PackInk,
                 fontSize = 23.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
             )
             Button(onClick = { refreshCatalog() }, enabled = !loading) {
-                Text(if (loading) "Loading…" else "Refresh")
+                Text(if (loading) tr("Loading…") else tr("Refresh"))
             }
         }
-        Text(
-            "Reviewed community translations. Packages are checked before installation.",
+        Text(tr("Reviewed community translations. Packages are checked before installation."),
             color = PackDim,
             fontSize = 13.sp,
         )
         status?.let { Text(it, color = PackBlue, fontSize = 12.sp) }
         if (loading && entries.isEmpty()) {
-            Text("Connecting to the community catalogue…", color = PackDim, fontSize = 14.sp)
+            Text(tr("Connecting to the community catalogue…"), color = PackDim, fontSize = 14.sp)
         } else if (entries.isEmpty()) {
-            Text(
-                "No translations are currently listed. Check back after new packs are reviewed.",
+            Text(tr("No translations are currently listed. Check back after new packs are reviewed."),
                 color = PackDim,
                 fontSize = 14.sp,
             )
@@ -1380,21 +1374,20 @@ private fun CommunityHubPage(
                         )
                         Text(entry.locale, color = PackBlue, fontSize = 12.sp)
                     }
-                    Text("by " + entry.author + " · v" + entry.version, color = PackDim, fontSize = 12.sp)
+                    Text(tr("by {0}", entry.author) + " · v" + entry.version, color = PackDim, fontSize = 12.sp)
                     Text(entry.description, color = PackInk, fontSize = 14.sp)
                     Text(
-                        entry.stringsCount.toString() + " translated strings · Updated " + entry.updatedAt,
+                        tr("{0} translated strings · Updated {1}", entry.stringsCount, entry.updatedAt),
                         color = PackDim,
                         fontSize = 12.sp,
                     )
                     if (updateAvailable) {
-                        Text("Update available", color = PackBlue, fontSize = 12.sp)
+                        Text(tr("Update available"), color = PackBlue, fontSize = 12.sp)
                     } else if (isInstalled) {
-                        Text("Installed version is up to date", color = PackDim, fontSize = 12.sp)
+                        Text(tr("Installed version is up to date"), color = PackDim, fontSize = 12.sp)
                     }
                     if (hasLocalChanges) {
-                        Text(
-                            "Local edits detected. Updates preserve them and keep a backup.",
+                        Text(tr("Local edits detected. Updates preserve them and keep a backup."),
                             color = PackDim,
                             fontSize = 12.sp,
                         )
@@ -1420,9 +1413,9 @@ private fun CommunityHubPage(
         error?.let {
             AlertDialog(
                 onDismissRequest = { error = null },
-                title = { Text("Community translations") },
+                title = { Text(tr("Community translations")) },
                 text = { Text(it) },
-                confirmButton = { Button(onClick = { error = null }) { Text("OK") } },
+                confirmButton = { Button(onClick = { error = null }) { Text(tr("OK")) } },
             )
         }
     }
@@ -1430,21 +1423,21 @@ private fun CommunityHubPage(
     pendingReplacement?.let { entry ->
         AlertDialog(
             onDismissRequest = { pendingReplacement = null },
-            title = { Text("Update installed translation?") },
+            title = { Text(tr("Update installed translation?")) },
             text = {
                 Text(
-                    "The app compares your installed pack with its previous Hub version. " +
-                        "Your local changes are preserved, conflicting local values win, and a backup is created before changed content is saved.",
+                    tr("The app compares your installed pack with its previous Hub version. ") +
+                        tr("Your local changes are preserved, conflicting local values win, and a backup is created before changed content is saved."),
                 )
             },
             confirmButton = {
                 Button(onClick = {
                     pendingReplacement = null
                     install(entry)
-                }) { Text("Update and merge") }
+                }) { Text(tr("Update and merge")) }
             },
             dismissButton = {
-                Button(onClick = { pendingReplacement = null }) { Text("Cancel") }
+                Button(onClick = { pendingReplacement = null }) { Text(tr("Cancel")) }
             },
         )
     }
@@ -1508,8 +1501,7 @@ private fun PackEditorPage(
             .padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "‹ Packs",
+            Text(tr("‹ Packs"),
                 color = PackBlue,
                 fontSize = 16.sp,
                 modifier = Modifier.clickable(onClick = onBack).padding(end = 12.dp),
@@ -1517,26 +1509,25 @@ private fun PackEditorPage(
             Column(modifier = Modifier.weight(1f)) {
                 Text(pack.name, color = PackInk, fontSize = 21.sp, fontWeight = FontWeight.Bold)
                 Text(
-                    "${pack.locale} · ${changed.size} translated strings",
+                    tr("{0} · {1} translated strings", pack.locale, changed.size),
                     color = PackDim,
                     fontSize = 12.sp,
                 )
             }
             Button(onClick = { onSave(pack.copy(strings = LinkedHashMap(changed))) }) {
-                Text("Save")
+                Text(tr("Save"))
             }
         }
         OutlinedTextField(
             value = search,
             onValueChange = { search = it },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("Search source strings") },
+            label = { Text(tr("Search source strings")) },
             singleLine = true,
             textStyle = packEditorTextStyle(pack.locale),
             colors = packFieldColors(),
         )
-        Text(
-            "Translate the English source below. Leave a field empty to use English fallback.",
+        Text(tr("Translate the English source below. Leave a field empty to use English fallback."),
             color = PackDim,
             fontSize = 12.sp,
             modifier = Modifier.padding(vertical = 6.dp),
@@ -1560,7 +1551,7 @@ private fun PackEditorPage(
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text("Translation") },
+                        label = { Text(tr("Translation")) },
                         minLines = 1,
                         textStyle = packEditorTextStyle(pack.locale),
                         colors = packFieldColors(),

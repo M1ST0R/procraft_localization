@@ -19,7 +19,7 @@ internal object AppStart {
      */
     fun begin(context: Context) {
         val exports = File(context.cacheDir, "exports")
-        Thread({ pruneExports(exports, System.currentTimeMillis()) }, "exports prune").start()
+        Thread({ pruneExports(exports, System.currentTimeMillis()) }, "exports prune").start() // i18n: literal
         setGpuRecordFolder(context.filesDir.path, installedBuild(context))
         AppLog.toGpuStart(context)
     }

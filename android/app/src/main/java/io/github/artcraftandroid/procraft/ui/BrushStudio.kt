@@ -1177,7 +1177,7 @@ internal fun PadMenuCard(pad: PadSettings, left: Dp, room: Dp, scroll: Modifier 
         Spacer(Modifier.height(18.dp))
         Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp)) {
             Text(tr("Preview size"), color = PadMenuText, fontSize = 16.sp, maxLines = 1, modifier = Modifier.weight(1f))
-            Text("${(pad.previewSize * 100).roundToInt()}%", color = PadMenuText, fontSize = 16.sp, maxLines = 1)
+            Text("${(pad.previewSize * 100).roundToInt()}%", color = PadMenuText, fontSize = 16.sp, maxLines = 1) // i18n: literal
         }
         PadSizeSlider(pad.previewSize, pad.setPreviewSize)
         Spacer(Modifier.height(18.dp))

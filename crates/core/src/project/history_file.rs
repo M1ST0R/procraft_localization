@@ -376,7 +376,7 @@ impl ProjectHistory {
                 "undo history: {} undo and {} redo steps not opened (they can't give back all they changed){}",
                 gone.undo + beyond.undo,
                 gone.redo + beyond.redo,
-                if across == Some(false) { ", nor the canvas across the crop" } else { "" }
+                if across == Some(false) { ", nor the canvas across the crop" } else { "" } // i18n: literal
             );
         }
     }
@@ -1095,7 +1095,7 @@ impl Sources<'_> {
             }
         }
         let piece = self.opened.iter().find_map(|h| h.piece(key));
-        piece.map(Started::Here).ok_or_else(|| reading_failed(GpuError::Readback("a piece of it is gone".into())))
+        piece.map(Started::Here).ok_or_else(|| reading_failed(GpuError::Readback("a piece of it is gone".into()))) // i18n: literal
     }
 
     /// The selections' coverage: the canvas's, and that of the one across a crop.
@@ -1595,7 +1595,7 @@ impl Written {
         let mut names = [None, None];
         for ((name, selection), size) in names.iter_mut().zip(selections).zip(sizes) {
             let (Some(selection), Some((w, h))) = (selection, size) else { continue };
-            let damaged = || writing_failed("a selection of it is damaged");
+            let damaged = || writing_failed("a selection of it is damaged"); // i18n: literal
             let raw = selection.raw(w as usize * h as usize).ok_or_else(damaged)?;
             let hash = super::pixels_hash(&raw);
             let there = match self.files.selections.get(&hash).or_else(|| coverage.get(&hash)) {
@@ -1692,7 +1692,7 @@ impl Written {
     fn side(&self, now: &HistoryNow, kept: Steps, selection: Option<String>) -> Result<Side, MobileError> {
         let file = |key: u64| {
             let name = self.files.file(key).cloned();
-            name.ok_or_else(|| writing_failed("a piece of it wasn't written"))
+            name.ok_or_else(|| writing_failed("a piece of it wasn't written")) // i18n: literal
         };
         let names = |stack: &[StepNow], kept: usize| -> Result<Vec<String>, MobileError> {
             nearest(stack, kept).rev().map(|s| file(s.key)).collect()
@@ -1787,7 +1787,7 @@ impl Made {
             let kept::Step { made, name, doc, pixels, selection, flip, stores } = step;
             let mut done = |p: Sorted| match p {
                 Sorted::Packed(p) => Ok(p),
-                Sorted::Small(_) => packed.next().flatten().ok_or_else(|| writing_failed("packing it stopped")),
+                Sorted::Small(_) => packed.next().flatten().ok_or_else(|| writing_failed("packing it stopped")), // i18n: literal
             };
             let pixels = pixels
                 .into_iter()
@@ -1885,7 +1885,7 @@ impl Sorted {
 }
 
 fn damaged() -> MobileError {
-    writing_failed("a step's pixels are damaged")
+    writing_failed("a step's pixels are damaged") // i18n: literal
 }
 
 /// The layers as they are when the step looked at is undone (or redone), followed back from what they

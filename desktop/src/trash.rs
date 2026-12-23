@@ -161,7 +161,7 @@ fn shell_said(code: i32, called_off: bool, there: bool) -> Result<(), Refused> {
     } else if code == 0 || called_off || CALLED_OFF.contains(&code) {
         Err(Refused::Kept)
     } else {
-        Err(Refused::CantTake(format!("the shell said {code:#x}")))
+        Err(Refused::CantTake(format!("the shell said {code:#x}"))) // i18n: literal
     }
 }
 

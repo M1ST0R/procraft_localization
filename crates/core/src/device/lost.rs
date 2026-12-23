@@ -52,7 +52,7 @@ const FAILED_SAYS: &str = "vulkan made no canvas";
 /// What [`LOST_RECORD`] says first where the start was on OpenGL ES by what is known of the GPU
 /// (its Vulkan driver known to lose the app's device, see [`start_known`]), not by a crash: a
 /// later build that no longer knows it tries Vulkan again (see [`start_for`]).
-const KNOWN_SAYS: &str = "vulkan known to lose";
+const KNOWN_SAYS: &str = "vulkan known to lose"; // i18n: literal
 
 /// The most devices a run loses before an artwork whose device was lost isn't reopened on another
 /// (it stays as last saved until it is opened again): a GPU that loses every one draws nothing
