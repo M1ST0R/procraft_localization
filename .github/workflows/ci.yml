@@ -16,7 +16,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Let the current platform matrix finish; a new push is queued rather than cancelling macOS work.
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -188,20 +189,22 @@ jobs:
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/android-unit-tests.log"
-          for attempt in 1 2 3; do
+          for attempt in 1 2 3 4 5; do
             if ./gradlew --no-daemon :app:testFullDebugUnitTest -Pprocraft.abis=x86_64 2>&1 | tee "$log"; then
               exit 0
             fi
-            # Maven Central occasionally rate-limits GitHub-hosted runners. Retry only that
-            # transient failure; real test/build failures still fail the job immediately.
-            if ! grep -Fq 'Received status code 429 from server: Too Many Requests' "$log"; then
+            # Retry only rate limiting from Maven repositories. Compilation and assertion
+            # failures must remain immediate failures, not be hidden by another attempt.
+            if ! grep -Eq 'HTTP 429|status code 429|Too Many Requests' "$log"; then
               exit 1
             fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "::error::Maven Central kept returning HTTP 429 after three attempts."
+            if [ "$attempt" -eq 5 ]; then
+              echo "::error::Maven repositories kept returning HTTP 429 after five attempts."
               exit 1
             fi
-            sleep "$((attempt * 20))"
+            delay=$((attempt * 30))
+            echo "::notice::Maven HTTP 429; retrying in ${delay}s (attempt $((attempt + 1)) of 5)."
+            sleep "$delay"
           done
       - name: 16 KB pages
         run: |

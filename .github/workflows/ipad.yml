@@ -14,6 +14,17 @@ on:
       - "Cargo.lock"
       - "tools/pack_plugin.py"
       - ".github/workflows/ipad.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - "crates/**"
+      - "plugins/**"
+      - "assets/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tools/pack_plugin.py"
+      - ".github/workflows/ipad.yml"
   workflow_dispatch:
 
 permissions:
