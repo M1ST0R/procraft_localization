@@ -1,6 +1,7 @@
 > **ProCraft Community Localization** — форк [ProCraft](https://github.com/bearcraft-studios/procraft) с русским интерфейсом и инструментами пользовательской локализации.
 >
-> - **Русский язык встроен в `main`**: Android и Desktop используют актуальные переводы; для непереведённых строк сохраняется английский оригинал.
+> - **Русский язык встроен в `main`**: Android и Desktop используют перевод форка поверх каталога upstream; для непереведённых строк сохраняется оригинал.
+> - **Язык приложения можно выбирать отдельно**: русский слой форка включается при выборе русского; English и остальные языки upstream остаются доступны. На Android выбор находится в Settings → Language, на Desktop — в Advanced Settings → Language; также доступен режим System.
 > - **Community Language Packs**: создание, редактирование, импорт и экспорт `.procraft-lang` на Android и Desktop.
 > - **Language Manager и Community Hub**: управление встроенным и пользовательскими переводами внутри приложения.
 >
