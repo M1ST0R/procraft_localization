@@ -1,5 +1,5 @@
 # The iPad app: relevant source changes and manual runs build an unsigned .ipa artifact.
-# This fork does not publish GitHub Releases. The monitoring/build checks never merge upstream.
+# This workflow uploads an artifact only; it does not publish a release or merge upstream.
 name: iPad
 
 on:
