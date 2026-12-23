@@ -41,13 +41,13 @@ bad() {
 # A release tag names gradle.properties' version; SemVer pre-releases stay prereleases.
 tag_prerelease=false
 [[ "$v" == *-* ]] && tag_prerelease=true
-good "release v$v" tag "v$v" "version=$v" "title=v$v" "prerelease=$tag_prerelease"
+good "release v$v" tag "v$v" "version=$v" "title=v$v" "prerelease=$tag_prerelease" "nightly=false"
 # a run by hand: a test build at gradle.properties' version
-good "test build" branch main "version=$v" "title=v$v" "prerelease=false"
-good "test build of a branch" branch some-branch "version=$v" "title=v$v" "prerelease=false"
+good "test build" branch main "version=$v" "title=v$v" "prerelease=false" "nightly=false"
+good "test build of a branch" branch some-branch "version=$v" "title=v$v" "prerelease=false" "nightly=false"
 for t in "v$v-nightly.20261205.1" "v$v-nightly.20261205.2" "v$v-nightly.20261205.12" "v$v-nightly.20261231.3" \
   "v$v-nightly.20270101.1" "v$v-nightly.20261130.1"; do
-  good "nightly $t" tag "$t" "version=${t#v}" "title=ProCraft $t (nightly)" "prerelease=true"
+  good "nightly $t" tag "$t" "version=${t#v}" "title=ProCraft $t (nightly)" "prerelease=true" "nightly=true"
 done
 # tags that are neither the version nor a nightly of it
 for t in "$v" "v$v.1" "v${v}x" "v$v-test.20261205.1" "v$v-Nightly.20261205.1" "v$v-nightly" \

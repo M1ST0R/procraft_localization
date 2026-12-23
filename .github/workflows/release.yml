@@ -106,6 +106,7 @@ jobs:
     outputs:
       title: ${{ steps.v.outputs.title }}
       prerelease: ${{ steps.v.outputs.prerelease }}
+      nightly: ${{ steps.v.outputs.nightly }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -559,10 +560,11 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TITLE: ${{ needs.apk.outputs.title }}
       PRERELEASE: ${{ needs.apk.outputs.prerelease }}
+      NIGHTLY: ${{ needs.apk.outputs.nightly }}
     steps:
       # a nightly's notes name the tag before it: the history and the tags, no files' history
       - uses: actions/checkout@v4
-        if: ${{ needs.apk.outputs.prerelease == 'true' }}
+        if: ${{ needs.apk.outputs.nightly == 'true' }}
         with:
           fetch-depth: 0
           filter: tree:0
@@ -578,12 +580,15 @@ jobs:
 
       - name: Draft the release
         run: |
-          if [ "$PRERELEASE" = true ]; then
-            # a nightly: a pre-release, never the latest, its notes the one line linking to the
-            # commits since the tag before it
+          if [ "$NIGHTLY" = true ]; then
+            # Nightlies get generated notes linking to the commits since the previous tag.
             bash packaging/nightly-notes.sh "$GITHUB_REF_NAME" "$GITHUB_SHA" >"$RUNNER_TEMP/notes.md"
             gh release create "$GITHUB_REF_NAME" --draft --prerelease --latest=false --verify-tag --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" -- dist/*
-            echo "Draft pre-release **$GITHUB_REF_NAME** is ready, its notes written: publish it." >>"$GITHUB_STEP_SUMMARY"
+            echo "Draft nightly pre-release **$GITHUB_REF_NAME** is ready: publish it." >>"$GITHUB_STEP_SUMMARY"
+          elif [ "$PRERELEASE" = true ]; then
+            # Beta, alpha and release-candidate tags are prereleases, not nightly builds.
+            gh release create "$GITHUB_REF_NAME" --draft --prerelease --latest=false --verify-tag --title "$TITLE" --notes "## What's Changed" -- dist/*
+            echo "Draft beta pre-release **$GITHUB_REF_NAME** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
           else
             gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "## What's Changed" -- dist/*
             echo "Draft **$GITHUB_REF_NAME** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
