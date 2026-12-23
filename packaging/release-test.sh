@@ -38,8 +38,10 @@ bad() {
   fi
 }
 
-# a release, as before: the tag names gradle.properties' version
-good "release v$v" tag "v$v" "version=$v" "title=v$v" "prerelease=false"
+# A release tag names gradle.properties' version; SemVer pre-releases stay prereleases.
+tag_prerelease=false
+[[ "$v" == *-* ]] && tag_prerelease=true
+good "release v$v" tag "v$v" "version=$v" "title=v$v" "prerelease=$tag_prerelease"
 # a run by hand: a test build at gradle.properties' version
 good "test build" branch main "version=$v" "title=v$v" "prerelease=false"
 good "test build of a branch" branch some-branch "version=$v" "title=v$v" "prerelease=false"

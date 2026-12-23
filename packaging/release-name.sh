@@ -43,6 +43,8 @@ if [ "${GITHUB_REF_TYPE:-}" = tag ]; then
     version="$listed$rest" title="ProCraft $tag (nightly)" prerelease=true
   else
     title="$tag"
+    # SemVer pre-release versions (beta, alpha, rc, etc.) must not be marked latest.
+    if [[ "$listed" == *-* ]]; then prerelease=true; fi
   fi
 fi
 {
