@@ -1474,9 +1474,9 @@ private val russianUi = mapOf(
     "Share Log" to "Поделиться журналом",
 )
 
-internal fun builtInRussianUiStrings(): Map<String, String> = russianUi
-
 internal fun languageCatalog(): List<String> = russianUi.keys.sorted()
+
+internal fun builtInRussianUiStrings(): Map<String, String> = russianUi
 
 private val artworkCount = Regex("""^([0-9]+) artworks$""")
 private val quickMenuName = Regex("""^QuickMenu ([0-9]+)$""")
