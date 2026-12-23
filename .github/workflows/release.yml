@@ -218,6 +218,7 @@ jobs:
     needs: stock-quick-looks
     name: Desktop (${{ matrix.name }})
     strategy:
+      fail-fast: false
       matrix:
         include:
           - name: windows-x64
