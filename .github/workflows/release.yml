@@ -1,6 +1,7 @@
 # Release pipeline: pushing a version tag (v0.0.1-beta, v0.2.0, v1.0.0-rc.1, …) builds, and makes a
 # draft GitHub release named after the tag (with an empty "What's Changed" section: fill it in on
-# GitHub and publish the draft) of:
+# GitHub and publish the draft). SemVer pre-release suffixes (-beta, -alpha, -rc.1, …) are marked
+# as prereleases and never latest; nightly tags are separately marked and get generated notes. It builds:
 #
 #   procraft-<version>-android-arm64.apk          64-bit ARM tablets, signed with the release key
 #   procraft-<version>-android-legacy-armeabi-v7a.apk   older 32-bit ARM tablets, signed likewise (named to list after arm64)

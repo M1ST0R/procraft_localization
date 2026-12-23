@@ -10,8 +10,9 @@
 #   nightly=     true only for a nightly (its notes are generated from the commit history)
 #
 # <version> is procraft.version in android/gradle.properties, the one place the version comes
-# from. A release is a pushed tag v<version>, which must name the version gradle.properties has. A
-# nightly is a pushed tag v<version>-nightly.<YYYYMMDD>.<n>: the same version, the day it was built
+# from. A release is a pushed tag v<version>, which must name the version gradle.properties has;
+# SemVer pre-release suffixes (beta, alpha, rc, etc.) make it a prerelease, never latest. A nightly
+# is a pushed tag v<version>-nightly.<YYYYMMDD>.<n>: the same version, the day it was built
 # and that day's build number (1, 2, ...); gradle.properties stays as it is. Any other tag refuses,
 # so nothing goes out under a number the app doesn't show. A run by hand (a test build) builds at
 # <version>.
