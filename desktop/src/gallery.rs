@@ -854,16 +854,11 @@ impl Gallery {
         );
         // The core chooses the adaptive actions; measure their translated labels here so Russian
         // and custom packs get enough width without changing the upstream action-selection rules.
-        let more_alone = fit.buttons.len() == 1
-            && fit.buttons.first().is_some_and(|button| button.action == GalleryAction::More);
+        let more_alone =
+            fit.buttons.len() == 1 && fit.buttons.first().is_some_and(|button| button.action == GalleryAction::More);
         if !more_alone {
             for button in &mut fit.buttons {
-                let measured = crate::look::text_width(
-                    ui.painter(),
-                    &button.label,
-                    16.0,
-                    Weight::Regular,
-                ) + 24.0;
+                let measured = crate::look::text_width(ui.painter(), &button.label, 16.0, Weight::Regular) + 24.0;
                 button.width = button.width.max(measured);
             }
         }
@@ -871,11 +866,7 @@ impl Gallery {
         let gap = if self.selecting { 13.0 } else { 12.0 };
         fit.capsule_left = screen.width() - 20.0 - 44.0 - gap - fit.capsule_width;
         fit.title_room = (fit.capsule_left - 12.0 - title_x).max(0.0);
-        fit.title_scale = if title_width > 0.0 {
-            (fit.title_room / title_width).clamp(0.3, 1.0)
-        } else {
-            1.0
-        };
+        fit.title_scale = if title_width > 0.0 { (fit.title_room / title_width).clamp(0.3, 1.0) } else { 1.0 };
         self.header_fit = Some(fit.clone());
         fit
     }

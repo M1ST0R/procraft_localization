@@ -1465,7 +1465,10 @@ impl Interface {
                     }
                 }
                 Some(Said::Licences) => self.licences = true,
-                Some(Said::LanguagePacks) => { self.language_packs = true; crate::language_packs::open(); }
+                Some(Said::LanguagePacks) => {
+                    self.language_packs = true;
+                    crate::language_packs::open();
+                }
                 Some(Said::Done) => self.settings = false,
                 None => {}
             }

@@ -823,7 +823,8 @@ impl Library {
                 (false, false) => name,
             };
             let translated_heading = crate::translation::translate(heading);
-            let (tapped, at) = panel::header_title(ui, look, body, translated_heading.as_ref(), 20.0, true, self.title_menu.is_open());
+            let (tapped, at) =
+                panel::header_title(ui, look, body, translated_heading.as_ref(), 20.0, true, self.title_menu.is_open());
             title_row = at;
             if tapped {
                 self.title_menu.open();
@@ -1056,7 +1057,8 @@ impl Library {
                 painter.rect_filled(at, 12, argb(pc::ACCENT).gamma_multiply(0.9));
                 self.preview_in(&painter, (b.set, b.index), at, true);
                 let translated_name = crate::translation::translate(&b.name);
-                let name = one_line(ui, translated_name.as_ref(), 14.0, Weight::SemiBold, Color32::WHITE, at.width() - 28.0);
+                let name =
+                    one_line(ui, translated_name.as_ref(), 14.0, Weight::SemiBold, Color32::WHITE, at.width() - 28.0);
                 crate::look::draw_layout(&painter, at.min + vec2(18.0, 11.0), name, Color32::WHITE);
                 // several going together: how many
                 if self.dragged_with.len() > 1 {
@@ -1089,7 +1091,14 @@ impl Library {
                 look.icon(ui, icon, pos2(at.left() + 24.0, at.center().y), 40.0, Color32::WHITE);
                 let left = at.left() + 4.0 + 40.0 + 1.0;
                 let translated_name = crate::translation::translate(&set.name);
-                let name = one_line(ui, translated_name.as_ref(), 14.0, Weight::SemiBold, Color32::WHITE, at.right() - 8.0 - left);
+                let name = one_line(
+                    ui,
+                    translated_name.as_ref(),
+                    14.0,
+                    Weight::SemiBold,
+                    Color32::WHITE,
+                    at.right() - 8.0 - left,
+                );
                 crate::look::draw_layout(
                     &painter,
                     pos2(left, at.center().y - name.size().y / 2.0),
@@ -2205,7 +2214,14 @@ impl Library {
                             let shaded = self.preview_in(&painter, key, tile, selected);
                             let ink = if selected { Color32::WHITE } else { argb(PANEL_TITLE) };
                             let translated_name = crate::translation::translate(&b.name);
-                            let galley = one_line(ui, translated_name.as_ref(), 14.0, Weight::SemiBold, ink, tile.width() - 14.0 - 10.0);
+                            let galley = one_line(
+                                ui,
+                                translated_name.as_ref(),
+                                14.0,
+                                Weight::SemiBold,
+                                ink,
+                                tile.width() - 14.0 - 10.0,
+                            );
                             let name_at = tile.min + vec2(14.0, 11.0);
                             if shaded {
                                 let pill = Rect::from_min_size(name_at, galley.size()).expand2(vec2(6.0, 2.0));

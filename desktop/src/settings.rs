@@ -269,8 +269,24 @@ pub fn show(ctx: &egui::Context, prefs: &mut Prefs) -> Option<Said> {
                 ui.painter().rect_filled(pack_row, 12, argb(GROUP));
                 let pack_cy = pack_row.center().y;
                 let pack_label = crate::translation::translate("Language packs");
-                text(ui.painter(), pos2(pack_row.left() + 16.0, pack_cy), Align2::LEFT_CENTER, pack_label.as_ref(), 17.0, Weight::Regular, argb(INK));
-                text(ui.painter(), pos2(pack_row.right() - 16.0, pack_cy), Align2::RIGHT_CENTER, "›", 20.0, Weight::Regular, argb(DIM));
+                text(
+                    ui.painter(),
+                    pos2(pack_row.left() + 16.0, pack_cy),
+                    Align2::LEFT_CENTER,
+                    pack_label.as_ref(),
+                    17.0,
+                    Weight::Regular,
+                    argb(INK),
+                );
+                text(
+                    ui.painter(),
+                    pos2(pack_row.right() - 16.0, pack_cy),
+                    Align2::RIGHT_CENTER,
+                    "›",
+                    20.0,
+                    Weight::Regular,
+                    argb(DIM),
+                );
                 if pack_response.clicked() {
                     said = Some(Said::LanguagePacks);
                 }
@@ -360,10 +376,8 @@ fn menu_option(ui: &egui::Ui, item: Rect, option: &str, chosen: bool, i: usize) 
 /// chosen one blue; more than the window has room for scroll. Returns the one tapped; a tap
 /// elsewhere closes it (`close`).
 fn choice_menu(ui: &egui::Ui, value: Rect, options: &[&str], chosen: usize, close: &mut bool) -> Option<usize> {
-    let widest = options
-        .iter()
-        .map(|o| crate::look::text_width(ui.painter(), o, 17.0, Weight::Regular))
-        .fold(0.0, f32::max);
+    let widest =
+        options.iter().map(|o| crate::look::text_width(ui.painter(), o, 17.0, Weight::Regular)).fold(0.0, f32::max);
     let tall = menu_height(options.len(), value.bottom(), ui.ctx().content_rect().bottom());
     let size = vec2((widest + 24.0).max(112.0), tall);
     let menu = Rect::from_min_size(value.left_bottom(), size);

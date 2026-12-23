@@ -1412,30 +1412,30 @@ private val russianUi = mapOf(
     "← Packs" to "← Пакеты",
     "□ + Pen" to "□ + перо",
     "□ + Touch" to "□ + касание",
-    "Checking the translation catalogue…" to "Проверка каталога переводов…", // i18n: literal
-    "{0} translation update(s) available. Open Community translations to review them." to "Доступно обновлений переводов: {0}. Откройте раздел «Переводы сообщества», чтобы просмотреть их.", // i18n: literal
-    "{0} new community translation(s) available." to "Доступно новых переводов сообщества: {0}.", // i18n: literal
-    "Could not check for updates. The last cached catalogue is still available." to "Не удалось проверить обновления. Последний сохранённый каталог по-прежнему доступен.", // i18n: literal
-    "‹ Language packs" to "‹ Языковые пакеты", // i18n: literal
-    "Reviewed community translations. Packages are checked before installation." to "Переводы сообщества проходят проверку перед публикацией. Каждый пакет проверяется перед установкой.", // i18n: literal
-    "Connecting to the community catalogue…" to "Подключение к каталогу сообщества…", // i18n: literal
-    "No translations are currently listed. Check back after new packs are reviewed." to "Сейчас в каталоге нет переводов. Загляните позже, когда появятся новые проверенные пакеты.", // i18n: literal
-    "by {0}" to "от {0}", // i18n: literal
-    "Update available" to "Доступно обновление", // i18n: literal
-    "Installed version is up to date" to "Установлена последняя версия", // i18n: literal
-    "Local edits detected. Updates preserve them and keep a backup." to "Обнаружены локальные изменения. При обновлении они сохранятся, а резервная копия останется доступной.", // i18n: literal
-    "Update installed translation?" to "Обновить установленный перевод?", // i18n: literal
-    "The app compares your installed pack with its previous Hub version. " to "Приложение сравнит установленный пакет с его предыдущей версией в каталоге. ", // i18n: literal
-    "Your local changes are preserved, conflicting local values win, and a backup is created before changed content is saved." to "Ваши локальные изменения сохранятся, при конфликтах приоритет останется за локальными значениями, а перед сохранением изменённых данных будет создана резервная копия.", // i18n: literal
-    "Update and merge" to "Обновить и объединить", // i18n: literal
-    "{0} · {1} translated strings" to "{0} · переведено строк: {1}", // i18n: literal
-    "{0} translated strings · Updated {1}" to "Переведено строк: {0} · обновлено {1}", // i18n: literal
-    "{} is installed and active." to "{} установлен и активен.", // i18n: literal
-    "Could not save the pack." to "Не удалось сохранить языковой пакет.", // i18n: literal
-    "Could not share pack." to "Не удалось поделиться языковым пакетом.", // i18n: literal
-    "Could not delete pack." to "Не удалось удалить языковой пакет.", // i18n: literal
-    "Could not create the pack." to "Не удалось создать языковой пакет.", // i18n: literal
-    "Refresh" to "Обновить", // i18n: literal
+    "Checking the translation catalogue…" to "Проверка каталога переводов…",
+    "{0} translation update(s) available. Open Community translations to review them." to "Доступно обновлений переводов: {0}. Откройте раздел «Переводы сообщества», чтобы просмотреть их.",
+    "{0} new community translation(s) available." to "Доступно новых переводов сообщества: {0}.",
+    "Could not check for updates. The last cached catalogue is still available." to "Не удалось проверить обновления. Последний сохранённый каталог по-прежнему доступен.",
+    "‹ Language packs" to "‹ Языковые пакеты",
+    "Reviewed community translations. Packages are checked before installation." to "Переводы сообщества проходят проверку перед публикацией. Каждый пакет проверяется перед установкой.",
+    "Connecting to the community catalogue…" to "Подключение к каталогу сообщества…",
+    "No translations are currently listed. Check back after new packs are reviewed." to "Сейчас в каталоге нет переводов. Загляните позже, когда появятся новые проверенные пакеты.",
+    "by {0}" to "от {0}",
+    "Update available" to "Доступно обновление",
+    "Installed version is up to date" to "Установлена последняя версия",
+    "Local edits detected. Updates preserve them and keep a backup." to "Обнаружены локальные изменения. При обновлении они сохранятся, а резервная копия останется доступной.",
+    "Update installed translation?" to "Обновить установленный перевод?",
+    "The app compares your installed pack with its previous Hub version. " to "Приложение сравнит установленный пакет с его предыдущей версией в каталоге. ",
+    "Your local changes are preserved, conflicting local values win, and a backup is created before changed content is saved." to "Ваши локальные изменения сохранятся, при конфликтах приоритет останется за локальными значениями, а перед сохранением изменённых данных будет создана резервная копия.",
+    "Update and merge" to "Обновить и объединить",
+    "{0} · {1} translated strings" to "{0} · переведено строк: {1}",
+    "{0} translated strings · Updated {1}" to "Переведено строк: {0} · обновлено {1}",
+    "{} is installed and active." to "{} установлен и активен.",
+    "Could not save the pack." to "Не удалось сохранить языковой пакет.",
+    "Could not share pack." to "Не удалось поделиться языковым пакетом.",
+    "Could not delete pack." to "Не удалось удалить языковой пакет.",
+    "Could not create the pack." to "Не удалось создать языковой пакет.",
+    "Refresh" to "Обновить",
 )
 
 internal fun languageCatalog(): List<String> = russianUi.keys.sorted()

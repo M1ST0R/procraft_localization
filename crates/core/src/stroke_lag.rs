@@ -493,7 +493,8 @@ impl Stroke {
         line.push_str(&self.lift_said(now, all));
         let frames = self.frames.count;
         if frames == 0 {
-            line.push_str(&format!( // i18n: literal
+            line.push_str(&format!(
+                // i18n: literal
                 "; no frame drawn before the lift; at most {} samples waiting at once; stamps made in {} ms on the \
                  processor, {} ms waiting for the GPU",
                 self.waiting_most,
@@ -503,7 +504,8 @@ impl Stroke {
         } else {
             let (median, _) = self.frames.median_and_p95();
             let each = |d: Duration| ms(ms_of(d) / frames as f32);
-            line.push_str(&format!( // i18n: literal
+            line.push_str(&format!(
+                // i18n: literal
                 "; {frames} frames, {} ms median, {} ms slowest; at most {} samples waiting at once, {} a frame; \
                  stamps made in {} ms a frame on the processor, frames waiting {} ms for the GPU",
                 ms(median),
@@ -538,7 +540,7 @@ impl Stroke {
         let mut left = match (queued * 100).checked_div(given.max(queued)) {
             None | Some(0) if queued == 0 => String::new(),
             None | Some(0) => "lifted with under 1% of its stamps still to be laid, ".to_owned(), // i18n: literal
-            Some(share) => format!("lifted with {share}% of its stamps still to be laid, "), // i18n: literal
+            Some(share) => format!("lifted with {share}% of its stamps still to be laid, "),      // i18n: literal
         };
         if lifted.again {
             left.push_str("laid again from its start as it ended, "); // i18n: literal

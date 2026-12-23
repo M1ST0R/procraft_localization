@@ -4306,13 +4306,7 @@ mod signature_tests {
 
     #[test]
     fn straighten_matches_the_allocating_conversion() {
-        let premultiplied = vec![
-            0, 0, 0, 0,
-            64, 32, 16, 128,
-            200, 150, 100, 255,
-            0, 0, 0, 1,
-            90, 45, 15, 180,
-        ];
+        let premultiplied = vec![0, 0, 0, 0, 64, 32, 16, 128, 200, 150, 100, 255, 0, 0, 0, 1, 90, 45, 15, 180];
         let expected = straight_alpha(&premultiplied);
         let mut actual = premultiplied;
         straighten(&mut actual);

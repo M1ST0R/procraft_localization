@@ -525,15 +525,10 @@ pub fn text_runs(
     size: f32,
     colour: Color32,
 ) -> Rect {
-    let translated: Vec<String> = runs
-        .iter()
-        .map(|(text, _)| crate::translation::translate(text).into_owned())
-        .collect();
-    let translated_runs: Vec<(&str, Weight)> = runs
-        .iter()
-        .zip(&translated)
-        .map(|((_, weight), text)| (text.as_str(), *weight))
-        .collect();
+    let translated: Vec<String> =
+        runs.iter().map(|(text, _)| crate::translation::translate(text).into_owned()).collect();
+    let translated_runs: Vec<(&str, Weight)> =
+        runs.iter().zip(&translated).map(|((_, weight), text)| (text.as_str(), *weight)).collect();
     tracked_runs(painter, at, align, &translated_runs, size, colour, TRACKING)
 }
 

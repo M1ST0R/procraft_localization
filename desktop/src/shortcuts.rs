@@ -101,7 +101,12 @@ fn lay_out(painter: &egui::Painter, groups: Vec<ShortcutGroup>) -> Vec<Laid> {
                 .into_iter()
                 .map(|r| {
                     let keys = galley(r.keys, KEYS_WIDTH - 12.0, TITLE, Weight::Medium);
-                    let does = galley(crate::translation::translate(&r.does).into_owned(), COLUMN - KEYS_WIDTH, INK, Weight::Regular);
+                    let does = galley(
+                        crate::translation::translate(&r.does).into_owned(),
+                        COLUMN - KEYS_WIDTH,
+                        INK,
+                        Weight::Regular,
+                    );
                     (keys, does)
                 })
                 .collect();

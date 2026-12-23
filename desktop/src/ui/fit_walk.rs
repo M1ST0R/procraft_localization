@@ -130,7 +130,8 @@ impl Shown {
         let dir = std::env::temp_dir().join(format!("procraft-fit-walk-{}-{scale}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = procraft_core::ArtworkStore::open(dir.to_string_lossy().into_owned());
-        for name in ["Untitled Artwork", "Portrait study"] { // i18n: literal
+        for name in ["Untitled Artwork", "Portrait study"] {
+            // i18n: literal
             let folder = store.new_folder(None);
             let json = format!(r#"{{"name":"{name}","document":{{"width":64,"height":48}}}}"#);
             let _ = std::fs::write(std::path::Path::new(&folder).join("artwork.json"), json);

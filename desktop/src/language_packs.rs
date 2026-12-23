@@ -8,8 +8,8 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
-use std::process::Command;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
@@ -302,15 +302,11 @@ where
     #[cfg(not(unix))]
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
         .map_err(|error| format!("Could not create a temporary file: {error}"))?;
-    if let Err(error) = write_content(temporary.as_file_mut(), content)
-        .and_then(|()| temporary.as_file().sync_all())
-    {
+    if let Err(error) = write_content(temporary.as_file_mut(), content).and_then(|()| temporary.as_file().sync_all()) {
         return Err(format!("Could not write a temporary file: {error}"));
     }
 
-    temporary.persist(path).map_err(|error| {
-        format!("Could not atomically replace the file: {}", error.error)
-    })?;
+    temporary.persist(path).map_err(|error| format!("Could not atomically replace the file: {}", error.error))?;
 
     // Persist the directory entry on Unix where directory fsync is supported.
     #[cfg(unix)]
@@ -399,10 +395,7 @@ fn is_rtl_locale(locale: &str) -> bool {
     // An explicit script subtag takes precedence over the language. For example,
     // ar-Latn is written in Latin script and must remain left-to-right.
     if let Some(script) = parts.iter().find(|part| part.len() == 4) {
-        return matches!(
-            script.to_ascii_lowercase().as_str(),
-            "arab" | "hebr" | "thaa" | "nkoo" | "adlm" | "syrc"
-        );
+        return matches!(script.to_ascii_lowercase().as_str(), "arab" | "hebr" | "thaa" | "nkoo" | "adlm" | "syrc");
     }
 
     let language = parts.first().copied().unwrap_or("").to_ascii_lowercase();
@@ -495,9 +488,10 @@ fn empty_pack(name: &str, locale: &str, author: &str) -> Result<LanguagePack, St
     Ok(pack)
 }
 
-
-const HUB_INDEX_URL: &str = "https://raw.githubusercontent.com/M1ST0R/procraft_localization/main/community-translations/index.json";
-const HUB_RAW_PREFIX: &str = "https://raw.githubusercontent.com/M1ST0R/procraft_localization/main/community-translations/";
+const HUB_INDEX_URL: &str =
+    "https://raw.githubusercontent.com/M1ST0R/procraft_localization/main/community-translations/index.json";
+const HUB_RAW_PREFIX: &str =
+    "https://raw.githubusercontent.com/M1ST0R/procraft_localization/main/community-translations/";
 const MAX_HUB_INDEX_BYTES: usize = 512 * 1024;
 const HUB_CHECK_INTERVAL_SECS: u64 = 6 * 60 * 60;
 
@@ -538,8 +532,7 @@ fn hub_check_due() -> bool {
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(0);
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |duration| duration.as_secs());
     last == 0 || now < last || now.saturating_sub(last) >= HUB_CHECK_INTERVAL_SECS
 }
 
@@ -549,18 +542,15 @@ fn cached_hub_catalog() -> Vec<HubEntry> {
     if metadata.len() > MAX_HUB_INDEX_BYTES as u64 {
         return Vec::new();
     }
-    std::fs::read(path)
-        .ok()
-        .and_then(|raw| parse_hub_catalog(&raw).ok())
-        .unwrap_or_default()
+    std::fs::read(path).ok().and_then(|raw| parse_hub_catalog(&raw).ok()).unwrap_or_default()
 }
 
 fn fetch_and_cache_hub_catalog() -> Result<Vec<HubEntry>, String> {
     let raw = fetch_hub_bytes(HUB_INDEX_URL, MAX_HUB_INDEX_BYTES)?;
     let entries = parse_hub_catalog(&raw)?;
     write_atomic(&hub_catalog_cache_path(), &raw)?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)
-        .map_err(|error| format!("System clock error: {error}"))?.as_secs();
+    let now =
+        SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| format!("System clock error: {error}"))?.as_secs();
     write_atomic(&hub_last_check_path(), now.to_string().as_bytes())?;
     Ok(entries)
 }
@@ -619,13 +609,15 @@ fn parse_hub_catalog(raw: &[u8]) -> Result<Vec<HubEntry>, String> {
     if raw.len() > MAX_HUB_INDEX_BYTES {
         return Err("The community catalogue is larger than 512 KB.".to_owned());
     }
-    let catalog: HubCatalog = serde_json::from_slice(raw)
-        .map_err(|error| format!("Invalid community catalogue: {error}"))?;
+    let catalog: HubCatalog =
+        serde_json::from_slice(raw).map_err(|error| format!("Invalid community catalogue: {error}"))?;
     if catalog.schema_version != 1 {
         return Err("Unsupported community catalogue version.".to_owned());
     }
     if catalog.catalog_version != catalog_version() {
-        return Err("The community catalogue targets a different source-string catalogue. Update ProCraft first.".to_owned());
+        return Err(
+            "The community catalogue targets a different source-string catalogue. Update ProCraft first.".to_owned()
+        );
     }
     if !valid_hub_date(&catalog.updated_at) {
         return Err("The community catalogue has an invalid update date.".to_owned());
@@ -741,10 +733,17 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     #[cfg(not(windows))]
     let digest = {
         let primary = Command::new("sha256sum").arg(path).output();
-        let primary_digest = primary.ok().filter(|result| result.status.success())
+        let primary_digest = primary
+            .ok()
+            .filter(|result| result.status.success())
             .and_then(|result| digest_from_command_output(&result.stdout, false));
         primary_digest.or_else(|| {
-            Command::new("shasum").arg("-a").arg("256").arg(path).output().ok()
+            Command::new("shasum")
+                .arg("-a")
+                .arg("256")
+                .arg(path)
+                .output()
+                .ok()
                 .filter(|result| result.status.success())
                 .and_then(|result| digest_from_command_output(&result.stdout, false))
         })
@@ -756,8 +755,10 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 fn verify_hub_pack(entry: &HubEntry) -> Result<LanguagePack, String> {
     validate_hub_url(&entry.download_url)?;
     let bytes = fetch_hub_bytes(&entry.download_url, MAX_PACK_BYTES as usize)?;
-    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)
-        .map_err(|error| format!("System clock error: {error}"))?.as_nanos();
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| format!("System clock error: {error}"))?
+        .as_nanos();
     let temp_path = std::env::temp_dir().join(format!("procraft-hub-{}-{timestamp}.tmp", std::process::id()));
     std::fs::write(&temp_path, &bytes).map_err(|error| format!("Could not verify the downloaded package: {error}"))?;
     let digest_result = sha256_file(&temp_path);
@@ -767,8 +768,8 @@ fn verify_hub_pack(entry: &HubEntry) -> Result<LanguagePack, String> {
         return Err("The downloaded translation failed its SHA-256 integrity check.".to_owned());
     }
     let raw = String::from_utf8(bytes).map_err(|error| format!("The translation is not valid UTF-8: {error}"))?;
-    let pack: LanguagePack = serde_json::from_str(&raw)
-        .map_err(|error| format!("Invalid language-pack file: {error}"))?;
+    let pack: LanguagePack =
+        serde_json::from_str(&raw).map_err(|error| format!("Invalid language-pack file: {error}"))?;
     validate(&pack)?;
     if pack.id != entry.id
         || pack.locale != entry.locale
@@ -838,11 +839,7 @@ fn merge_hub_strings(
             strings.insert(key, value.clone());
         }
     }
-    HubStringMerge {
-        strings,
-        local_changes_preserved: local_changes,
-        conflicts_kept_local: conflicts,
-    }
+    HubStringMerge { strings, local_changes_preserved: local_changes, conflicts_kept_local: conflicts }
 }
 
 fn read_hub_metadata(id: &str) -> Option<HubInstallMetadata> {
@@ -894,20 +891,12 @@ fn install_hub_entry(entry: &HubEntry) -> Result<HubInstallResult, String> {
         return Err("A downgrade of this community translation was blocked.".to_owned());
     }
 
-    let existing = if pack_path(&entry.id).is_file() {
-        Some(read_pack(&pack_path(&entry.id))?)
-    } else {
-        None
-    };
+    let existing = if pack_path(&entry.id).is_file() { Some(read_pack(&pack_path(&entry.id))?) } else { None };
     let baseline = read_pack(&hub_baseline_path(&entry.id)).ok();
     let merge = if let Some(local) = existing.as_ref() {
         merge_hub_strings(baseline.as_ref().map(|pack| &pack.strings), &local.strings, &remote.strings)
     } else {
-        HubStringMerge {
-            strings: remote.strings.clone(),
-            local_changes_preserved: 0,
-            conflicts_kept_local: 0,
-        }
+        HubStringMerge { strings: remote.strings.clone(), local_changes_preserved: 0, conflicts_kept_local: 0 }
     };
     let installed = LanguagePack { strings: merge.strings, ..remote.clone() };
 
@@ -915,8 +904,10 @@ fn install_hub_entry(entry: &HubEntry) -> Result<HubInstallResult, String> {
     if let Some(local) = existing.as_ref()
         && local != &installed
     {
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)
-            .map_err(|error| format!("System clock error: {error}"))?.as_nanos();
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| format!("System clock error: {error}"))?
+            .as_nanos();
         let backup = hub_backups_dir().join(format!("{}-{timestamp}.procraft-lang", entry.id));
         let backup_data = serde_json::to_vec_pretty(local).map_err(|error| error.to_string())?;
         write_atomic(&backup, &backup_data)?;
@@ -926,10 +917,7 @@ fn install_hub_entry(entry: &HubEntry) -> Result<HubInstallResult, String> {
     save_pack(&installed)?;
     let baseline_data = serde_json::to_vec_pretty(&remote).map_err(|error| error.to_string())?;
     write_atomic(&hub_baseline_path(&entry.id), &baseline_data)?;
-    let install_metadata = HubInstallMetadata {
-        version: entry.version.clone(),
-        sha256: entry.sha256.clone(),
-    };
+    let install_metadata = HubInstallMetadata { version: entry.version.clone(), sha256: entry.sha256.clone() };
     let metadata_data = serde_json::to_vec_pretty(&install_metadata).map_err(|error| error.to_string())?;
     write_atomic(&hub_metadata_path(&entry.id), &metadata_data)?;
 
@@ -1372,7 +1360,6 @@ pub fn show(ctx: &egui::Context) {
 mod tests {
     use super::*;
 
-
     #[test]
     fn failed_temporary_write_keeps_the_previous_pack_intact() {
         let directory = std::env::temp_dir().join(format!(
@@ -1390,13 +1377,8 @@ mod tests {
         });
 
         assert!(result.is_err());
-        assert_eq!(
-            std::fs::read(&destination).expect("read old pack"),
-            b"previous valid pack",
-        );
-        let remaining_files = std::fs::read_dir(&directory)
-            .expect("list test directory")
-            .count();
+        assert_eq!(std::fs::read(&destination).expect("read old pack"), b"previous valid pack",);
+        let remaining_files = std::fs::read_dir(&directory).expect("list test directory").count();
         assert_eq!(remaining_files, 1, "temporary file should be removed");
         std::fs::remove_dir_all(&directory).expect("remove test directory");
     }
@@ -1411,22 +1393,11 @@ mod tests {
         write_atomic(&destination, b"language pack").expect("persist language pack");
 
         let regular_file = directory.path().join("regular-file");
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&regular_file)
-            .expect("create regular file");
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&regular_file).expect("create regular file");
 
-        let expected = std::fs::metadata(&regular_file)
-            .expect("read regular-file metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        let actual = std::fs::metadata(&destination)
-            .expect("read language-pack metadata")
-            .permissions()
-            .mode()
-            & 0o777;
+        let expected =
+            std::fs::metadata(&regular_file).expect("read regular-file metadata").permissions().mode() & 0o777;
+        let actual = std::fs::metadata(&destination).expect("read language-pack metadata").permissions().mode() & 0o777;
 
         assert_eq!(
             actual, expected,
@@ -1436,7 +1407,8 @@ mod tests {
 
     #[test]
     fn empty_community_hub_catalogue_is_valid() {
-        let raw = br#"{"schema_version":1,"catalog_version":"procraft-ui-source-4","updated_at":"2026-11-25","packs":[]}"#;
+        let raw =
+            br#"{"schema_version":1,"catalog_version":"procraft-ui-source-4","updated_at":"2026-11-25","packs":[]}"#;
         assert!(parse_hub_catalog(raw).is_ok_and(|packs| packs.is_empty()));
     }
 
@@ -1546,7 +1518,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn hub_update_merge_applies_remote_changes_and_preserves_local_conflicts() {
         let baseline = BTreeMap::from([
@@ -1582,10 +1553,8 @@ mod tests {
             ("Gallery".to_owned(), "Mi galería".to_owned()),
             ("Local-only".to_owned(), "Texto local".to_owned()),
         ]);
-        let remote = BTreeMap::from([
-            ("Gallery".to_owned(), "Galería".to_owned()),
-            ("Layers".to_owned(), "Capas".to_owned()),
-        ]);
+        let remote =
+            BTreeMap::from([("Gallery".to_owned(), "Galería".to_owned()), ("Layers".to_owned(), "Capas".to_owned())]);
         let result = merge_hub_strings(None, &local, &remote);
         assert_eq!(result.strings.get("Gallery").map(String::as_str), Some("Mi galería"));
         assert_eq!(result.strings.get("Local-only").map(String::as_str), Some("Texto local"));

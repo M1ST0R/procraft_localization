@@ -289,7 +289,7 @@ pub(crate) fn stroke_note(st: &State) -> Option<String> {
         Some(procraft_gpu::wgpu::Backend::Metal) => "Metal", // i18n: literal
         Some(procraft_gpu::wgpu::Backend::Dx12) => "Direct3D 12",
         Some(_) => "another graphics API", // i18n: literal
-        None => "no GPU", // i18n: literal
+        None => "no GPU",                  // i18n: literal
     };
     Some(stroke_line_start(
         &BrushNote::of_tool(st, tool, None),
@@ -325,7 +325,7 @@ fn layer_flags(layer: &procraft_engine::document::Layer) -> Vec<String> {
     match layer.kind {
         LayerKind::Paint => {}
         LayerKind::Group => flags.push("a group".to_owned()), // i18n: literal
-        LayerKind::Mask => flags.push("a mask".to_owned()), // i18n: literal
+        LayerKind::Mask => flags.push("a mask".to_owned()),   // i18n: literal
     }
     if layer.plugin.is_some() {
         flags.push("a plugin's".to_owned()); // i18n: literal
