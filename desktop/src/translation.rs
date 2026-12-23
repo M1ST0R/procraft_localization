@@ -6,11 +6,15 @@
 use std::borrow::Cow;
 
 pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
+    translate_for_language(source, procraft_core::app_language())
+}
+
+fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, str> {
     if let Some(translated) = crate::language_packs::translate_override(source) {
         return translated;
     }
     // The fork's refined Russian overlay must not replace another language selected in the app.
-    if procraft_core::app_language() != "ru" {
+    if app_language != "ru" {
         return Cow::Borrowed(procraft_core::tr(source));
     }
     let translated = match source {
@@ -1596,10 +1600,14 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
 /// Short labels for the six narrow tabs in the Actions panel.
 /// These are deliberately shorter than the full translations so they fit without touching.
 pub fn tab_label<'a>(source: &'a str) -> Cow<'a, str> {
+    tab_label_for_language(source, procraft_core::app_language())
+}
+
+fn tab_label_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, str> {
     if let Some(translated) = crate::language_packs::translate_override(source) {
         return translated;
     }
-    if procraft_core::app_language() != "ru" {
+    if app_language != "ru" {
         return Cow::Borrowed(procraft_core::tr(source));
     }
     match source {
@@ -1609,7 +1617,7 @@ pub fn tab_label<'a>(source: &'a str) -> Cow<'a, str> {
         "Video" => Cow::Borrowed("Видео"),
         "Prefs" => Cow::Borrowed("Настр."),
         "Help" => Cow::Borrowed("Справка"),
-        _ => translate(source),
+        _ => translate_for_language(source, app_language),
     }
 }
 
@@ -1701,16 +1709,21 @@ fn artwork_word(number: &str, accusative: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::translate;
+    use super::{tab_label_for_language, translate_for_language};
+    use std::borrow::Cow;
 
-    // These tests verify the fork's Russian overlay, independently of the runner's system locale.
-    fn use_russian_catalog() {
-        procraft_core::configure_app_language(vec!["ru".to_owned()]);
+    // Test the Russian overlay with an explicit language argument. Do not mutate the
+    // process-wide core locale: Rust runs unit tests in parallel.
+    fn translate(source: &str) -> Cow<'_, str> {
+        translate_for_language(source, "ru")
+    }
+
+    fn tab_label(source: &str) -> Cow<'_, str> {
+        tab_label_for_language(source, "ru")
     }
 
     #[test]
     fn canvas_information_is_translated() {
-        use_russian_catalog();
         assert_eq!(translate("Maximum layers"), "Максимальное количество слоёв");
         assert_eq!(translate("Pixel width"), "Ширина в пикселях");
         assert_eq!(translate("6 of 230"), "6 из 230");
@@ -1718,7 +1731,6 @@ mod tests {
 
     #[test]
     fn desktop_navigation_and_tool_labels_are_translated() {
-        use_russian_catalog();
         for (source, expected) in [
             ("Actions", "Действия"),
             ("Adjustments", "Коррекция"),
@@ -1765,15 +1777,13 @@ mod tests {
 
     #[test]
     fn narrow_actions_tabs_use_compact_russian_labels() {
-        use_russian_catalog();
-        assert_eq!(super::tab_label("Share"), "Экспорт");
-        assert_eq!(super::tab_label("Prefs"), "Настр.");
-        assert_eq!(super::tab_label("Help"), "Справка");
+        assert_eq!(tab_label("Share"), "Экспорт");
+        assert_eq!(tab_label("Prefs"), "Настр.");
+        assert_eq!(tab_label("Help"), "Справка");
     }
 
     #[test]
     fn desktop_tool_headers_and_studio_controls_are_translated() {
-        use_russian_catalog();
         for (source, expected) in [
             ("Drawing Pad", "Поле рисования"),
             ("Randomise", "Случайно"),
@@ -1790,7 +1800,6 @@ mod tests {
 
     #[test]
     fn remaining_controls_and_gallery_actions_are_translated() {
-        use_russian_catalog();
         for (source, expected) in [
             ("cancel", "отмена"),
             ("import", "импорт"),
@@ -1822,7 +1831,6 @@ mod tests {
 
     #[test]
     fn requested_ui_labels_are_translated() {
-        use_russian_catalog();
         for (source, expected) in [
             ("Licenses", "Лицензии"),
             ("Language packs", "Языковые пакеты"),
@@ -1857,7 +1865,6 @@ mod tests {
 
     #[test]
     fn unknown_text_falls_back_to_english() {
-        use_russian_catalog();
         assert_eq!(translate("A future upstream label"), "A future upstream label");
     }
 }
