@@ -80,7 +80,7 @@ def load_pairs(pattern: re.Pattern[str], block: str, label: str) -> dict[str, st
             key = json.loads(key_literal)
             value = json.loads(value_literal)
         except json.JSONDecodeError as error:
-            fail(f"{label} contains a string literal the audit cannot decode: {error}")
+            fail(f"{label} cannot decode key={key_literal!r}, value={value_literal!r}: {error}")
         if key in result:
             fail(f"{label} contains duplicate key {key!r}")
         result[key] = value
