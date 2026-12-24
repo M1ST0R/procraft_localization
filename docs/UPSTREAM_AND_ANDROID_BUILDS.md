@@ -44,12 +44,13 @@ The revision number is part of the SemVer version, not GitHub's run number. Each
 
 | App version | Android base `versionCode` | ARM64 APK code |
 |---|---:|---:|
-| `0.0.9-1` | 901 | 9012 |
-| `0.0.9-2` | 902 | 9022 |
-| `0.0.9-98` | 998 | 9982 |
-| `0.0.9` (stable) | 999 | 9992 |
+| `0.0.9-beta` (source/test) | 901 | 9012 |
+| `0.0.9-1` | 902 | 9022 |
+| `0.0.9-2` | 903 | 9032 |
+| `0.0.9-98` | 999 | 9992 |
+| `0.0.9` (stable) | 1000 | 10002 |
 
-The ABI suffix is added to the base code by Gradle; x86_64 and legacy ARM APKs have their own ABI digit. The Release workflow calculates the version code from the tag and passes it into Gradle. The source `procraft.versionCode=901` remains the base code for the upstream `0.0.9-beta` test build.
+The ABI suffix is added to the base code by Gradle; x86_64 and legacy ARM APKs have their own ABI digit. The Release workflow calculates the version code from the tag and passes it into Gradle. The source `procraft.versionCode=901` remains the base code for the upstream `0.0.9-beta` test build. Local revisions start at 902, so none reuses the source beta's code; the stable release uses slot 100.
 
 When the upstream version changes in `gradle.properties` (for example to `0.0.10-beta`), a new local series begins at `v0.0.10-1`. Do not reuse a number or move backward within one series. Revisions `1..98` are reserved for pre-releases; `stable` selects `v<major>.<minor>.<patch>` and uses Android slot 99. A stable tag closes that series: publish the next release only after bumping the upstream source version.
 
