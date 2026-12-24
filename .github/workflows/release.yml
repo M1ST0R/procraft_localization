@@ -326,13 +326,14 @@ jobs:
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+          DEMO_BUILD: ${{ needs.prepare.outputs.publish == 'true' && 'false' || 'true' }}
           PROCRAFT_KEYSTORE_PASSWORD: ${{ needs.prepare.outputs.publish == 'true' && secrets.PROCRAFT_KEYSTORE_PASSWORD || '' }}
           PROCRAFT_KEY_ALIAS: ${{ needs.prepare.outputs.publish == 'true' && secrets.PROCRAFT_KEY_ALIAS || '' }}
           PROCRAFT_KEY_PASSWORD: ${{ needs.prepare.outputs.publish == 'true' && secrets.PROCRAFT_KEY_PASSWORD || '' }}
         run: |
           mkdir -p "$GITHUB_WORKSPACE/dist"
           for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a x86_64:x86_64; do
-            ./gradlew --no-daemon :app:assembleFullRelease "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION" "-Pprocraft.versionCode=$VERSION_CODE"
+            ./gradlew --no-daemon :app:assembleFullRelease "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION" "-Pprocraft.versionCode=$VERSION_CODE" "-Pprocraft.demoBuild=$DEMO_BUILD"
             cp app/build/outputs/apk/full/release/app-full-release.apk "$GITHUB_WORKSPACE/dist/procraft-$VERSION-android-${build#*:}.apk"
           done
           # ProCraft Pocket, the app's pocket flavor (both interfaces, a first start on the phone's):
@@ -341,7 +342,7 @@ jobs:
           pocket="$(sed -n 's/^pocket\.version=//p' ../pocket/android/version.properties | tr -d '\r' | head -n 1)"
           case "$VERSION" in *-nightly.*) pocket="$pocket-nightly.${VERSION##*-nightly.}" ;; esac
           for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a x86_64:x86_64; do
-            ./gradlew --no-daemon :app:assemblePocketRelease "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION" "-Ppocket.version=$pocket" "-Pprocraft.versionCode=$VERSION_CODE"
+            ./gradlew --no-daemon :app:assemblePocketRelease "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION" "-Ppocket.version=$pocket" "-Pprocraft.versionCode=$VERSION_CODE" "-Pprocraft.demoBuild=$DEMO_BUILD"
             cp app/build/outputs/apk/pocket/release/app-pocket-release.apk "$GITHUB_WORKSPACE/dist/procraft-pocket-$pocket-android-${build#*:}.apk"
           done
 
@@ -349,6 +350,7 @@ jobs:
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+          EXPECTED_PACKAGE_ID: ${{ needs.prepare.outputs.publish == 'true' && 'io.github.artcraftandroid.procraft.ru' || 'io.github.artcraftandroid.procraft.ru.demo' }}
         run: |
           build_tools="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)"
           apksigner="${build_tools}apksigner"
@@ -377,7 +379,7 @@ jobs:
             esac
             expected_code=$((VERSION_CODE * 10 + abi))
             badging="$("$aapt" dump badging "$apk")"
-            grep -F "package: name='io.github.artcraftandroid.procraft.ru'" <<<"$badging" >/dev/null || {
+            grep -F "package: name='$EXPECTED_PACKAGE_ID'" <<<"$badging" >/dev/null || {
               echo "::error::Unexpected package ID in $apk"
               exit 1
             }
