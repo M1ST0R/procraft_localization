@@ -115,7 +115,6 @@ jobs:
       - id: prepare
         name: Validate version and release signing
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MODE: ${{ inputs.mode || 'test' }}
           REQUESTED_VERSION: ${{ inputs.version }}
         run: |
@@ -140,7 +139,7 @@ jobs:
             tag="v$requested"
 
             GITHUB_REF_TYPE=tag GITHUB_REF_NAME="$tag" bash packaging/release-name.sh "$out"
-            if gh api --silent "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+            if git ls-remote --exit-code origin "refs/tags/$tag" >/dev/null 2>&1; then
               echo "::error::Tag $tag already exists; choose a new version."
               exit 1
             fi
