@@ -47,11 +47,15 @@ fun versionCodeOf(
     }
     val (major, minor, patch) = m.groupValues.subList(1, 4).map { it.toInt() }
     val prerelease = m.groupValues[4].removePrefix("-")
-    val pre = if (prerelease.isEmpty()) null else prerelease.substringAfterLast('.').toIntOrNull() ?: 1
-    require(minor < 100 && patch < 100 && (pre ?: 1) in 1..98) {
-        "$versionName $appVersion: minor and patch must be under 100, and a pre-release's number 1 to 98"
+    val pre = when {
+        prerelease.isEmpty() -> null
+        prerelease.matches(Regex("""\\d+""")) -> prerelease.toIntOrNull()?.plus(1)
+        else -> prerelease.substringAfterLast('.').toIntOrNull() ?: 1
     }
-    val base = ((major * 100 + minor) * 100 + patch) * 100 + (pre ?: 99)
+    require(minor < 100 && patch < 100 && (pre ?: 100) in 1..100) {
+        "$versionName $appVersion: minor and patch must be under 100, and a numbered local revision must be 1..98"
+    }
+    val base = ((major * 100 + minor) * 100 + patch) * 100 + (pre ?: 100)
     listedCode?.let { listed ->
         require(listed.trim().toIntOrNull() == base) {
             "$codeName=$listed, but version $appVersion's is $base (set both before tagging)"
