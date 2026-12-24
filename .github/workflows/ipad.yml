@@ -32,8 +32,8 @@ permissions:
 
 concurrency:
   group: ipad-${{ github.ref }}
-  # Do not silently cancel macOS work after a push has entered the queue.
-  cancel-in-progress: false
+  # Keep the latest PR validation instead of queueing obsolete simulator/Metal runs.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
