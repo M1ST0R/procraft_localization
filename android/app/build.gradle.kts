@@ -49,7 +49,7 @@ fun versionCodeOf(
     val prerelease = m.groupValues[4].removePrefix("-")
     val pre = when {
         prerelease.isEmpty() -> null
-        prerelease.matches(Regex("""\\d+""")) -> prerelease.toIntOrNull()?.plus(1)
+        prerelease.matches(Regex("""\d+""")) -> prerelease.toIntOrNull()?.plus(1)
         else -> prerelease.substringAfterLast('.').toIntOrNull() ?: 1
     }
     require(minor < 100 && patch < 100 && (pre ?: 100) in 1..100) {
