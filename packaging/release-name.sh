@@ -2,7 +2,7 @@
 # Resolve the app version, GitHub release title, prerelease/nightly flags and Android version code.
 # The upstream version stays in android/gradle.properties (for example 0.0.9-beta). Community
 # releases use a monotonically increasing numeric SemVer prerelease: v0.0.9-1, v0.0.9-2, ...
-# Revisions 1..98 are available before the final stable v0.0.9 (version-code slot 99).
+# Revisions 1..98 map to Android slots 2..99; the final stable tag uses slot 100.
 #
 # Output keys: version, title, prerelease, nightly, version_code.
 # Usage: packaging/release-name.sh <file> (GITHUB_REF_TYPE and GITHUB_REF_NAME as GitHub provides)
@@ -20,10 +20,9 @@ printf '%s' "$listed" | grep -Eq "$SEMVER" ||
   fail "gradle.properties says procraft.version=$listed, not a version like 1.2.3 or 1.2.3-beta"
 core="${listed%%-*}"
 
-# Existing upstream-style nightlies remain supported for compatibility. New community nightlies
-# can follow a numeric local revision: v0.0.9-2-nightly.20261224.1.
+# Existing upstream-style nightlies remain supported for compatibility.
 NIGHTLY_SUFFIX='-nightly\.[0-9]{4}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])\.[1-9][0-9]*'
-LOCAL_TAG="^-([1-9]|[1-8][0-9]|9[0-8])($NIGHTLY_SUFFIX)?$"
+LOCAL_TAG="^-([1-9]|[1-8][0-9]|9[0-8])$"
 
 version="$listed"
 title="v$listed"
@@ -44,15 +43,9 @@ if [ "${GITHUB_REF_TYPE:-}" = tag ]; then
       title="$tag"
     elif [[ "$rest" =~ $LOCAL_TAG ]]; then
       revision="${BASH_REMATCH[1]}"
-      nightly_suffix="${BASH_REMATCH[2]}"
-      version="$core-$revision$nightly_suffix"
+      version="$core-$revision"
       prerelease=true
-      if [ -n "$nightly_suffix" ]; then
-        title="ProCraft $tag (nightly)"
-        nightly=true
-      else
-        title="$tag"
-      fi
+      title="$tag"
     elif [[ "$tag" == "v$listed"* ]]; then
       # Legacy nightlies use the entire upstream version, e.g. v0.0.9-beta-nightly.DATE.N.
       rest="${tag#v$listed}"
