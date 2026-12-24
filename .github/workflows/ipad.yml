@@ -44,7 +44,8 @@ jobs:
   ipa:
     name: iPadOS (unsigned IPA)
     if: ${{ !github.event.repository.private }}
-    runs-on: macos-15
+    # Device IPA builds cross-compile for arm64 and do not need an Apple Silicon host.
+    runs-on: macos-15-intel
     timeout-minutes: 60
     env:
       DIST: ${{ github.workspace }}/dist
