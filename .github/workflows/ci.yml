@@ -162,9 +162,9 @@ jobs:
   # copy, where a Mac's minutes cost ten times a Linux runner's.
   apple:
     name: Clippy for macOS and iPadOS
-    # Keep macOS target validation off PR gating; the release workflow exercises Apple builds
-    # on opt-in runs. This avoids blocking every PR on an optional hosted macOS runner.
-    if: ${{ !github.event.repository.private && github.event_name != 'pull_request' }}
+    # Apple-target Clippy is opt-in because hosted macOS runners can be cancelled or unavailable.
+    # Set repository Actions variable CI_APPLE_CLIPPY=true to enable it on push/manual runs.
+    if: ${{ !github.event.repository.private && github.event_name != 'pull_request' && vars.CI_APPLE_CLIPPY == 'true' }}
     # Apple targets are cross-compiled; use the Intel pool instead of the constrained ARM64 pool.
     runs-on: macos-15-intel
     steps:
