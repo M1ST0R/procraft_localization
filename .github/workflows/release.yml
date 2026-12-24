@@ -299,10 +299,11 @@ jobs:
   macos:
     needs: stock-quick-looks
     name: Desktop (macos-universal)
+    # Both binary slices are cross-compiled; use the Intel runner pool for reliable provisioning.
     # Always validate macOS packaging on PRs; releases remain opt-in through RELEASE_MAC.
     if: ${{ !github.event.repository.private && (github.event_name == 'pull_request' || vars.RELEASE_MAC == 'true') }}
     continue-on-error: ${{ github.event_name != 'pull_request' }}
-    runs-on: macos-15
+    runs-on: macos-15-intel
     env:
       DIST: ${{ github.workspace }}/dist
     steps:
@@ -362,10 +363,11 @@ jobs:
   ipados:
     needs: stock-quick-looks
     name: iPadOS (IPA)
+    # The device IPA is cross-compiled for arm64; use the Intel runner pool for reliable provisioning.
     # released once the repository's variable RELEASE_IPAD is true; built on manual runs always
     if: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' || vars.RELEASE_IPAD == 'true') }}
     continue-on-error: true
-    runs-on: macos-15
+    runs-on: macos-15-intel
     env:
       DIST: ${{ github.workspace }}/dist
     steps:
