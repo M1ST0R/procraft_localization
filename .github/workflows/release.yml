@@ -145,29 +145,34 @@ jobs:
                 exit 1
               fi
 
+              # Find the highest already-published numbered revision for this source version.
+              remote_tags="$(git ls-remote --tags origin "refs/tags/v${base}-*" || true)"
+              highest=0
+              while read -r _ ref; do
+                [ -n "$ref" ] || continue
+                candidate="${ref#refs/tags/v"$base"-}"
+                if [[ "$candidate" =~ ^([1-9]|[1-8][0-9]|9[0-8])$ ]]; then
+                  number="${BASH_REMATCH[1]}"
+                  if (( number > highest )); then highest="$number"; fi
+                fi
+              done <<<"$remote_tags"
+
               if [ -z "$revision" ]; then
-                # Pick the next free numeric SemVer prerelease slot for this upstream version.
-                remote_tags="$(git ls-remote --tags origin "refs/tags/v${base}-*" || true)"
-                highest=0
-                while read -r _ ref; do
-                  [ -n "$ref" ] || continue
-                  candidate="${ref#refs/tags/v"$base"-}"
-                  if [[ "$candidate" =~ ^([1-9]|[1-8][0-9]|9[0-8])$ ]]; then
-                    number="${BASH_REMATCH[1]}"
-                    if (( number > highest )); then highest="$number"; fi
-                  fi
-                done <<<"$remote_tags"
                 if (( highest >= 98 )); then
                   echo "::error::Revisions 1..98 are exhausted; enter stable to publish v$base."
                   exit 1
                 fi
                 revision=$((highest + 1))
+              else
+                [[ "$revision" =~ ^([1-9]|[1-8][0-9]|9[0-8])$ ]] || {
+                  echo "::error::Local release number must be from 1 to 98, or stable for v$base."
+                  exit 1
+                }
+                if (( revision <= highest )); then
+                  echo "::error::Revision $revision is not newer than the latest published revision $highest; choose a higher number."
+                  exit 1
+                fi
               fi
-
-              [[ "$revision" =~ ^([1-9]|[1-8][0-9]|9[0-8])$ ]] || {
-                echo "::error::Local release number must be from 1 to 98, or stable for v$base."
-                exit 1
-              }
               tag="v$base-$revision"
             fi
 
