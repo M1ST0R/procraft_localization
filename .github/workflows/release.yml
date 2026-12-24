@@ -346,8 +346,13 @@ jobs:
           done
 
       - name: APK
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
         run: |
-          apksigner="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)apksigner"
+          build_tools="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)"
+          apksigner="${build_tools}apksigner"
+          aapt="${build_tools}aapt"
           echo >>"$GITHUB_STEP_SUMMARY"
           for apk in dist/*.apk; do
             certs="$("$apksigner" verify --print-certs "$apk")"
@@ -359,6 +364,32 @@ jobs:
               echo "    $(basename "$apk")"
               grep -E "certificate (DN|SHA-256)" <<<"$certs" | sed 's/^/      /'
             } >>"$GITHUB_STEP_SUMMARY"
+          done
+
+          # Validate the app that carries the local release version. Pocket keeps its independent version.
+          for apk in dist/procraft-"$VERSION"-android-*.apk; do
+            [ -f "$apk" ] || { echo "::error::Missing full app APK for $VERSION"; exit 1; }
+            case "$apk" in
+              *-legacy-armeabi-v7a.apk) abi=1 ;;
+              *-arm64.apk) abi=2 ;;
+              *-x86_64.apk) abi=3 ;;
+              *) echo "::error::Unknown Android ABI in $apk"; exit 1 ;;
+            esac
+            expected_code=$((VERSION_CODE * 10 + abi))
+            badging="$("$aapt" dump badging "$apk")"
+            grep -F "package: name='io.github.artcraftandroid.procraft.ru'" <<<"$badging" >/dev/null || {
+              echo "::error::Unexpected package ID in $apk"
+              exit 1
+            }
+            grep -F "versionCode='$expected_code'" <<<"$badging" >/dev/null || {
+              echo "::error::$apk has the wrong versionCode (expected $expected_code)"
+              exit 1
+            }
+            grep -F "versionName='$VERSION'" <<<"$badging" >/dev/null || {
+              echo "::error::$apk has the wrong versionName (expected $VERSION)"
+              exit 1
+            }
+            echo "Validated $(basename "$apk"): versionName=$VERSION versionCode=$expected_code" >>"$GITHUB_STEP_SUMMARY"
           done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
