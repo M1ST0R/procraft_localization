@@ -26,10 +26,34 @@ The iPad workflow runs automatically only when iOS/shared Rust/plugin/assets cod
 
 The [Build and Release workflow](https://github.com/M1ST0R/procraft_localization/actions/workflows/release.yml) has two manual modes:
 
-- `test` — builds workflow artifacts at the version in `android/gradle.properties`. It creates no tag and no GitHub Release.
-- `publish` — start it from `main`, choose `publish`, and enter the exact `procraft.version` value (for example `0.0.9-beta`). After checking the Android release-signing secrets and confirming the tag does not exist, the workflow creates `v<version>` on the selected commit and continues the release build in the same run.
+- `test` builds installable test artifacts using the source version from `android/gradle.properties`. It creates no tag and no GitHub Release.
+- `publish` runs from `main` and creates a numbered local release tag automatically. Enter a revision from `1` to `98` to choose it explicitly, leave the field blank to select the next unused revision, or enter `stable` for the final stable tag.
 
-A successful publish run creates a **Draft Pre-release** for beta/alpha/RC versions. Review its assets and release notes, then publish the draft manually. The workflow also supports a tag pushed directly; nightly tags retain their generated notes.
+### Version and tag format
+
+The upstream version remains in `android/gradle.properties`. With the current source value `procraft.version=0.0.9-beta`, the local release series is:
+
+| Release | Tag | SemVer status |
+|---|---|---|
+| First test release | `v0.0.9-1` | Pre-release |
+| Second test release | `v0.0.9-2` | Pre-release |
+| Later test releases | `v0.0.9-3` … `v0.0.9-98` | Pre-release |
+| Final stable release | `v0.0.9` | Stable; GitHub Latest |
+
+The revision number is part of the SemVer version, not GitHub's run number. Each new local release gets a higher Android `versionCode`, so installing `0.0.9-2` updates `0.0.9-1`. The current Android base codes are:
+
+| App version | Android base `versionCode` | ARM64 APK code |
+|---|---:|---:|
+| `0.0.9-1` | 901 | 9012 |
+| `0.0.9-2` | 902 | 9022 |
+| `0.0.9-98` | 998 | 9982 |
+| `0.0.9` (stable) | 999 | 9992 |
+
+The ABI suffix is added to the base code by Gradle; x86_64 and legacy ARM APKs have their own ABI digit. The Release workflow calculates the version code from the tag and passes it into Gradle. The source `procraft.versionCode=901` remains the base code for the upstream `0.0.9-beta` test build.
+
+When the upstream version changes in `gradle.properties` (for example to `0.0.10-beta`), a new local series begins at `v0.0.10-1`. Do not reuse a number or move backward within one series. Revisions `1..98` are reserved for pre-releases; `stable` selects `v<major>.<minor>.<patch>` and uses Android slot 99. A stable tag closes that series: publish the next release only after bumping the upstream source version.
+
+A successful `publish` run validates the Android signing secrets, checks that the tag is unused, creates the tag on the selected commit and builds the packages in the same workflow run. Numeric releases produce a **Draft Pre-release**; `stable` produces a normal **Draft Release**. Review its assets and release notes, then publish the draft manually. Tags pushed directly are also supported.
 
 The Android release requires these repository secrets:
 
