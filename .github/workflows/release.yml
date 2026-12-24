@@ -38,7 +38,7 @@
 #
 # A nightly: push a tag v<version>-nightly.<YYYYMMDD>.<n>, the version in gradle.properties, the day
 # it is built and that day's build number, 1 for the first (`git tag v0.0.8-beta-nightly.20261205.1`
-# and push it). It is built as a release is, every platform, with the release key, and drafted the
+# and push it). It is built as a release is, every platform, with the release key, and published the
 # same way, but as a pre-release (never the latest) titled "ProCraft <tag> (nightly)", whose notes
 # the run writes itself: one line linking to the commits since the tag before it, a nightly or a
 # release (packaging/nightly-notes.sh). Its files are procraft-<version>-nightly.<date>.<n>-...
