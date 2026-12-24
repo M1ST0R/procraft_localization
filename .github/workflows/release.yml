@@ -48,21 +48,34 @@
 # testers between releases, in place of the hand-run test builds below. None is ever deleted.
 # packaging/release-name.sh checks the tag (packaging/release-test.sh tests it and the notes).
 #
-# A manual run (Actions › Release › Run workflow) is a dry run, a test build: it builds them at the
-# version in gradle.properties (the iPad's whatever RELEASE_IPAD says) and keeps them as the run's
-# artifacts, and releases nothing. Nightlies replace these for testers, but it still works. It also
-# signs the iPad app with the team's certificate and profile when the IOS_* secrets exist
-# (procraft-<version>-ipados.ipa), for testers whose devices the profile lists; that one is never
-# released.
+# A manual run (Actions › Release › Run workflow) offers two modes:
+#   - test: build test artifacts at procraft.version; create no tag or release.
+#   - publish: from main, enter the same version as procraft.version; the workflow validates it,
+#     creates v<version> on this commit, builds signed release packages and drafts a GitHub pre-release
+#     (for beta/alpha/RC versions). The tag and build run are one workflow run; GITHUB_TOKEN does not
+#     need to trigger a second workflow.
+# A tag pushed directly still follows the same release path. Manual runs also sign a separate iPad
+# test artifact when the IOS_* secrets exist; that signed artifact is never attached to a release.
 name: Build and Release
 
 on:
-  # Pull requests build the release packages as validation artifacts; the publish job remains tag-only.
+  # Pull requests build release packages as validation artifacts.
   pull_request:
     branches: [main]
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Test build or create a version tag and draft a release"
+        type: choice
+        options: [test, publish]
+        default: test
+        required: true
+      version:
+        description: "Version from android/gradle.properties (for example 0.0.9-beta); required for publish"
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -79,7 +92,134 @@ env:
   NDK_VERSION: "29.0.14206865"
 
 jobs:
+  # Resolve the version once for every build. The separate create-tag job gets write access only
+  # for a trusted manual publish, then every build continues in this same workflow run.
+  prepare:
+    name: Validate release version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.prepare.outputs.tag }}
+      version: ${{ steps.prepare.outputs.version }}
+      title: ${{ steps.prepare.outputs.title }}
+      prerelease: ${{ steps.prepare.outputs.prerelease }}
+      nightly: ${{ steps.prepare.outputs.nightly }}
+      publish: ${{ steps.prepare.outputs.publish }}
+      create_tag: ${{ steps.prepare.outputs.create_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: prepare
+        name: Validate version and release signing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODE: ${{ inputs.mode || 'test' }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+          KEYSTORE_BASE64: ${{ secrets.PROCRAFT_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.PROCRAFT_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.PROCRAFT_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.PROCRAFT_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          out="$GITHUB_OUTPUT"
+          publish=false
+          create_tag=false
+          tag=""
+
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$MODE" == "publish" ]]; then
+            [[ "$GITHUB_REF" == "refs/heads/main" ]] || {
+              echo "::error::Publish mode must be started from the main branch."
+              exit 1
+            }
+
+            listed="$(sed -n 's/^procraft\.version=//p' android/gradle.properties | tr -d '\r' | head -n 1)"
+            requested="${REQUESTED_VERSION#v}"
+            [[ -n "$requested" && "$requested" == "$listed" ]] || {
+              echo "::error::Enter the exact procraft.version from android/gradle.properties (currently $listed)."
+              exit 1
+            }
+            tag="v$requested"
+
+            # A release must never be created with a debug-signed APK. Fail before creating the tag
+            # if any required Android release-signing secret is missing or the keystore is not base64.
+            for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+              [[ -n "${!name}" ]] || {
+                echo "::error::Required Android release-signing secret is missing: $name."
+                exit 1
+              }
+            done
+            if ! printf '%s' "$KEYSTORE_BASE64" | base64 --decode >"$RUNNER_TEMP/release.p12" || ! test -s "$RUNNER_TEMP/release.p12"; then
+              echo "::error::The Android release keystore secret is empty or invalid."
+              exit 1
+            fi
+            rm -f "$RUNNER_TEMP/release.p12"
+
+            GITHUB_REF_TYPE=tag GITHUB_REF_NAME="$tag" bash packaging/release-name.sh "$out"
+            if gh api --silent "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+              echo "::error::Tag $tag already exists; choose a new version."
+              exit 1
+            fi
+            publish=true
+            create_tag=true
+
+          elif [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "tag" ]]; then
+            tag="$GITHUB_REF_NAME"
+            for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+              [[ -n "${!name}" ]] || {
+                echo "::error::Required Android release-signing secret is missing: $name."
+                exit 1
+              }
+            done
+            if ! printf '%s' "$KEYSTORE_BASE64" | base64 --decode >"$RUNNER_TEMP/release.p12" || ! test -s "$RUNNER_TEMP/release.p12"; then
+              echo "::error::The Android release keystore secret is empty or invalid."
+              exit 1
+            fi
+            rm -f "$RUNNER_TEMP/release.p12"
+            GITHUB_REF_TYPE=tag GITHUB_REF_NAME="$tag" bash packaging/release-name.sh "$out"
+            publish=true
+
+          else
+            bash packaging/release-name.sh "$out"
+          fi
+
+          echo "tag=$tag" >>"$out"
+          echo "publish=$publish" >>"$out"
+          echo "create_tag=$create_tag" >>"$out"
+          version="$(sed -n 's/^version=//p' "$out" | tail -n 1)"
+          echo "Prepared build for $version (publish=$publish, tag=${tag:-none})." >>"$GITHUB_STEP_SUMMARY"
+
+  # This is the only tag-creation job. It is skipped for PRs, test builds and existing tag pushes.
+  create-tag:
+    name: Create release tag
+    needs: prepare
+    if: ${{ needs.prepare.outputs.create_tag == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Create tag at the workflow commit
+        run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
+          echo "Created **$TAG** at `$GITHUB_SHA`." >>"$GITHUB_STEP_SUMMARY"
+
+  # A skipped create-tag job is expected for tests, PRs and ordinary tag pushes.
+  release-ready:
+    name: Release preparation complete
+    needs: [prepare, create-tag]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "Release preparation completed."
+
   stock-quick-looks:
+    needs: prepare
     name: Render bundled brush previews
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -106,13 +246,15 @@ jobs:
           if-no-files-found: error
 
   apk:
-    needs: stock-quick-looks
+    needs: [stock-quick-looks, prepare, release-ready]
     name: APK
     runs-on: ubuntu-24.04
     outputs:
-      title: ${{ steps.v.outputs.title }}
-      prerelease: ${{ steps.v.outputs.prerelease }}
-      nightly: ${{ steps.v.outputs.nightly }}
+      title: ${{ needs.prepare.outputs.title }}
+      prerelease: ${{ needs.prepare.outputs.prerelease }}
+      nightly: ${{ needs.prepare.outputs.nightly }}
+    env:
+      RELEASE_BUILD: ${{ needs.prepare.outputs.publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -121,14 +263,6 @@ jobs:
         with:
           name: stock-quick-looks
           path: assets/brushes
-
-      - id: v
-        name: Resolve version
-        # the tag must be the version gradle.properties names, or a nightly of it
-        run: |
-          bash packaging/release-name.sh "$GITHUB_OUTPUT"
-          v="$(sed -n 's/^version=//p' "$GITHUB_OUTPUT")"
-          echo "### v$v (\`${GITHUB_SHA::9}\`)" >>"$GITHUB_STEP_SUMMARY"
 
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -155,7 +289,7 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.PROCRAFT_KEYSTORE_BASE64 }}
         run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
+          if [ "$RELEASE_BUILD" = true ]; then
             if [ -z "$KEYSTORE_BASE64" ]; then
               echo "::error::No release key: a release is never signed with the debug key"
               exit 1
@@ -172,7 +306,7 @@ jobs:
       - name: Build
         working-directory: android
         env:
-          VERSION: ${{ steps.v.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           PROCRAFT_KEYSTORE_PASSWORD: ${{ secrets.PROCRAFT_KEYSTORE_PASSWORD }}
           PROCRAFT_KEY_ALIAS: ${{ secrets.PROCRAFT_KEY_ALIAS }}
           PROCRAFT_KEY_PASSWORD: ${{ secrets.PROCRAFT_KEY_PASSWORD }}
@@ -198,7 +332,7 @@ jobs:
           echo >>"$GITHUB_STEP_SUMMARY"
           for apk in dist/*.apk; do
             certs="$("$apksigner" verify --print-certs "$apk")"
-            if [ "$GITHUB_REF_TYPE" = tag ] && grep -q "CN=Android Debug" <<<"$certs"; then
+            if [ "$RELEASE_BUILD" = true ] && grep -q "CN=Android Debug" <<<"$certs"; then
               echo "::error::$apk is signed with the debug key"
               exit 1
             fi
@@ -219,7 +353,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP/release.p12"
 
   desktop:
-    needs: stock-quick-looks
+    needs: [stock-quick-looks, prepare, release-ready]
     name: Desktop (${{ matrix.name }})
     strategy:
       fail-fast: false
@@ -245,13 +379,6 @@ jobs:
           name: stock-quick-looks
           path: assets/brushes
 
-      - id: v
-        name: Resolve version
-        run: |
-          listed="$(sed -n 's/^procraft\.version=//p' android/gradle.properties | tr -d '\r')"
-          if [ "$GITHUB_REF_TYPE" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v="$listed"; fi
-          echo "version=$v" >>"$GITHUB_OUTPUT"
-
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -271,9 +398,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          VERSION: ${{ steps.v.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           # the version the app shows (About, the log): a nightly's whole name
-          PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
+          PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
         run: ./packaging/windows/package.ps1
 
       - name: Install verified nfpm (Linux x86_64)
@@ -295,9 +422,9 @@ jobs:
       - name: Package for Linux
         if: runner.os == 'Linux'
         env:
-          VERSION: ${{ steps.v.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           # the version the app shows (About, the log): a nightly's whole name
-          PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
+          PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
         run: bash packaging/linux/package.sh
 
       - name: Files
@@ -310,7 +437,7 @@ jobs:
           if-no-files-found: error
 
   macos:
-    needs: stock-quick-looks
+    needs: [stock-quick-looks, prepare, release-ready]
     name: Desktop (macos-universal)
     # Both binary slices are cross-compiled; use the Intel runner pool for reliable provisioning.
     # Always validate macOS packaging on PRs; releases remain opt-in through RELEASE_MAC.
@@ -327,13 +454,6 @@ jobs:
         with:
           name: stock-quick-looks
           path: assets/brushes
-
-      - id: v
-        name: Resolve version
-        run: |
-          listed="$(sed -n 's/^procraft\.version=//p' android/gradle.properties | tr -d '\r')"
-          if [ "$GITHUB_REF_TYPE" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v="$listed"; fi
-          echo "version=$v" >>"$GITHUB_OUTPUT"
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
         with:
@@ -356,9 +476,9 @@ jobs:
 
       - name: Package for macOS
         env:
-          VERSION: ${{ steps.v.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           # the version the app shows (About, the log): a nightly's whole name
-          PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
+          PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
         run: bash packaging/macos/package.sh
 
       - name: Remove the signing keychain and key
@@ -376,7 +496,7 @@ jobs:
 
   # the iPad app: unsigned for sideloading tools; on manual runs also signed for testers
   ipados:
-    needs: stock-quick-looks
+    needs: [stock-quick-looks, prepare, release-ready]
     name: iPadOS (IPA)
     # The device IPA is cross-compiled for arm64; use the Intel runner pool for reliable provisioning.
     # released once the repository's variable RELEASE_IPAD is true; built on manual runs always
@@ -394,13 +514,6 @@ jobs:
           name: stock-quick-looks
           path: assets/brushes
 
-      - id: v
-        name: Resolve version
-        run: |
-          listed="$(sed -n 's/^procraft\.version=//p' android/gradle.properties | tr -d '\r')"
-          if [ "$GITHUB_REF_TYPE" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v="$listed"; fi
-          echo "version=$v" >>"$GITHUB_OUTPUT"
-
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -415,9 +528,9 @@ jobs:
 
       - name: Build the IPA
         env:
-          VERSION: ${{ steps.v.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           # the version the app shows (About, the log): a nightly's whole name
-          PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
+          PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
           # the Recent artwork widget comes along once the repository's variable IPAD_WIDGET is
           # true (its signing set up: ios/widget.yml)
           PROCRAFT_WIDGET: ${{ vars.IPAD_WIDGET == 'true' && 'YES' || 'NO' }}
@@ -430,7 +543,7 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' }}
         continue-on-error: true
         env:
-          VERSION: ${{ steps.v.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           SIGNED_DIST: ${{ github.workspace }}/signed
           IOS_CERTIFICATE_P12: ${{ secrets.IOS_CERTIFICATE_P12 }}
           IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
@@ -459,7 +572,7 @@ jobs:
 
   # Windows on ARM: cross-built on the x64 runner, which has Visual Studio's ARM64 build tools
   windows-arm64:
-    needs: stock-quick-looks
+    needs: [stock-quick-looks, prepare, release-ready]
     name: Desktop (windows-arm64)
     runs-on: windows-2025
     continue-on-error: ${{ github.event_name != 'pull_request' }}
@@ -476,13 +589,6 @@ jobs:
         with:
           name: stock-quick-looks
           path: assets/brushes
-
-      - id: v
-        name: Resolve version
-        run: |
-          listed="$(sed -n 's/^procraft\.version=//p' android/gradle.properties | tr -d '\r')"
-          if [ "$GITHUB_REF_TYPE" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v="$listed"; fi
-          echo "version=$v" >>"$GITHUB_OUTPUT"
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
         with:
@@ -502,9 +608,9 @@ jobs:
       - name: Package for Windows on ARM
         shell: pwsh
         env:
-          VERSION: ${{ steps.v.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           # the version the app shows (About, the log): a nightly's whole name
-          PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
+          PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
           ARCH: arm64
         run: ./packaging/windows/package.ps1
 
@@ -520,7 +626,7 @@ jobs:
   # Linux on 64-bit ARM: built on GitHub's ARM runner, on the public repository alone (a private
   # one has no ARM runners on its plan); an older Ubuntu, as for x86_64, for glibc 2.35 or newer
   linux-aarch64:
-    needs: stock-quick-looks
+    needs: [stock-quick-looks, prepare, release-ready]
     name: Desktop (linux-aarch64)
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-22.04-arm
@@ -535,13 +641,6 @@ jobs:
         with:
           name: stock-quick-looks
           path: assets/brushes
-
-      - id: v
-        name: Resolve version
-        run: |
-          listed="$(sed -n 's/^procraft\.version=//p' android/gradle.properties | tr -d '\r')"
-          if [ "$GITHUB_REF_TYPE" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v="$listed"; fi
-          echo "version=$v" >>"$GITHUB_OUTPUT"
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
         with:
@@ -569,9 +668,9 @@ jobs:
       # the AppImage, .deb and .tar.gz for aarch64 (package.sh builds for the machine it runs on)
       - name: Package for Linux on ARM
         env:
-          VERSION: ${{ steps.v.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           # the version the app shows (About, the log): a nightly's whole name
-          PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
+          PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
         run: bash packaging/linux/package.sh
 
       - name: Files
@@ -585,17 +684,17 @@ jobs:
 
   release:
     name: GitHub Release
-    needs: [apk, desktop, windows-arm64, linux-aarch64, macos, ipados]
-    # the Mac, iPad, Windows on ARM and Linux on ARM jobs may have been skipped (a private
-    # repository, their variables unset) or left out their files
-    if: ${{ github.ref_type == 'tag' && !cancelled() && needs.apk.result == 'success' && needs.desktop.result == 'success' }}
+    needs: [prepare, apk, desktop, windows-arm64, linux-aarch64, macos, ipados]
+    # Optional platform jobs may be skipped or may leave their files out of the release.
+    if: ${{ needs.prepare.outputs.publish == 'true' && !cancelled() && needs.apk.result == 'success' && needs.desktop.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
-      TITLE: ${{ needs.apk.outputs.title }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      TITLE: ${{ needs.prepare.outputs.title }}
       PRERELEASE: ${{ needs.apk.outputs.prerelease }}
       NIGHTLY: ${{ needs.apk.outputs.nightly }}
     steps:
@@ -620,14 +719,14 @@ jobs:
         run: |
           if [ "$NIGHTLY" = true ]; then
             # Nightlies get generated notes linking to the commits since the previous tag.
-            bash packaging/nightly-notes.sh "$GITHUB_REF_NAME" "$GITHUB_SHA" >"$RUNNER_TEMP/notes.md"
-            gh release create "$GITHUB_REF_NAME" --draft --prerelease --latest=false --verify-tag --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" -- dist/*
-            echo "Draft nightly pre-release **$GITHUB_REF_NAME** is ready: publish it." >>"$GITHUB_STEP_SUMMARY"
+            bash packaging/nightly-notes.sh "$TAG" "$GITHUB_SHA" >"$RUNNER_TEMP/notes.md"
+            gh release create "$TAG" --draft --prerelease --latest=false --verify-tag --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" -- dist/*
+            echo "Draft nightly pre-release **$TAG** is ready: publish it." >>"$GITHUB_STEP_SUMMARY"
           elif [ "$PRERELEASE" = true ]; then
             # Beta, alpha and release-candidate tags are prereleases, not nightly builds.
-            gh release create "$GITHUB_REF_NAME" --draft --prerelease --latest=false --verify-tag --title "$TITLE" --notes "## What's Changed" -- dist/*
-            echo "Draft beta pre-release **$GITHUB_REF_NAME** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
+            gh release create "$TAG" --draft --prerelease --latest=false --verify-tag --title "$TITLE" --notes "## What's Changed" -- dist/*
+            echo "Draft beta pre-release **$TAG** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
           else
-            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "## What's Changed" -- dist/*
-            echo "Draft **$GITHUB_REF_NAME** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
+            gh release create "$TAG" --draft --verify-tag --title "$TITLE" --notes "## What's Changed" -- dist/*
+            echo "Draft **$TAG** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
           fi
