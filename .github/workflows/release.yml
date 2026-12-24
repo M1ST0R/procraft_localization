@@ -165,7 +165,7 @@ jobs:
       - name: Validate Android release-signing secrets
         if: ${{ (github.event_name == 'workflow_dispatch' && inputs.mode == 'publish') || (github.event_name == 'push' && github.ref_type == 'tag') }}
         env:
-          KEYSTORE_BASE64: ${{ needs.prepare.outputs.publish == 'true' && secrets.PROCRAFT_KEYSTORE_BASE64 || '' }}
+          KEYSTORE_BASE64: ${{ secrets.PROCRAFT_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.PROCRAFT_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.PROCRAFT_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.PROCRAFT_KEY_PASSWORD }}
