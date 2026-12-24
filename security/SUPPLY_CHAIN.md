@@ -67,7 +67,7 @@ The Windows packaging script pins DXC `v1.9.2609`, verifies the downloaded ZIP u
 ## Workflow permissions and credentials
 
 - All six workflows on `main` request `contents: read` at the top level; the tag-only GitHub Release job elevates to `contents: write` for publishing the release.
-- Every checkout step sets `persist-credentials: false`; build jobs do not need a write-capable Git credential after checkout.
+- Every checkout step in the six workflows on `main` sets `persist-credentials: false`; the separate Russian Edition iPad workflow still lacks this setting along with the mutable pins listed below.
 - The Russian Android release keystore is available only to owner-triggered push/manual runs on the `russian` branch. Pull requests and other triggers use a debug-signed test APK and do not receive signing secrets.
 - Android APK and Desktop build workflows cancel superseded branch runs. iPad and Release cancel only superseded pull-request validations; tag and manual Release runs are not cancelled. CI and the upstream monitor do not cancel in-progress runs.
 - Android APK, Desktop, iPad and upstream-monitor test artifacts use 30-day retention where configured. The tag Release workflow creates `SHA256SUMS.txt` and publishes its packages as GitHub Release assets; a manual Release run is a dry-run that leaves workflow artifacts and creates no release.
