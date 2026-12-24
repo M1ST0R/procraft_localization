@@ -136,7 +136,7 @@ jobs:
             revision="$REQUESTED_REVISION"
 
             if [ "$revision" = stable ]; then
-              # The final stable release occupies Android prerelease slot 99 and GitHub's Latest slot.
+              # The final stable release occupies Android prerelease slot 99 and GitHub Latest.
               tag="v$base"
             else
               # Do not publish more prereleases after the stable release has been tagged.
@@ -149,7 +149,34 @@ jobs:
                 # Pick the next free numeric SemVer prerelease slot for this upstream version.
                 remote_tags="$(git ls-remote --tags origin "refs/tags/v${base}-*" || true)"
                 highest=0
-                while IFS=            publish=true
+                while read -r _ ref; do
+                  [ -n "$ref" ] || continue
+                  candidate="${ref#refs/tags/v${base}-}"
+                  if [[ "$candidate" =~ ^([1-9]|[1-8][0-9]|9[0-8])$ ]]; then
+                    number="${BASH_REMATCH[1]}"
+                    if (( number > highest )); then highest="$number"; fi
+                  fi
+                done <<<"$remote_tags"
+                if (( highest >= 98 )); then
+                  echo "::error::Revisions 1..98 are exhausted; enter stable to publish v$base."
+                  exit 1
+                fi
+                revision=$((highest + 1))
+              fi
+
+              [[ "$revision" =~ ^([1-9]|[1-8][0-9]|9[0-8])$ ]] || {
+                echo "::error::Local release number must be from 1 to 98, or stable for v$base."
+                exit 1
+              }
+              tag="v$base-$revision"
+            fi
+
+            GITHUB_REF_TYPE=tag GITHUB_REF_NAME="$tag" bash packaging/release-name.sh "$out"
+            if git ls-remote --exit-code origin "refs/tags/$tag" >/dev/null 2>&1; then
+              echo "::error::Tag $tag already exists; choose a new version."
+              exit 1
+            fi
+            publish=true
             create_tag=true
 
           elif [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "tag" ]]; then
