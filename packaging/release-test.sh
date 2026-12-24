@@ -40,17 +40,29 @@ bad() {
 
 # Calculate the Android code from the same SemVer rule used by the Gradle build.
 version_code_for() {
-  local name="${1%-nightly.*}" core major minor patch pre last
+  local name="${1%-nightly.*}" core major minor patch pre last prerelease
   core="${name%%-*}"
   IFS=. read -r major minor patch <<<"$core"
   if [[ "$name" == *-* ]]; then
+    prerelease="${name#*-}"
     last="${name##*.}"
-    if [[ "$last" =~ ^[0-9]+$ ]]; then pre="$last"; else pre=1; fi
+    if [[ "$prerelease" =~ ^[0-9]+$ ]]; then
+      pre=$((10#$prerelease + 1))
+    elif [[ "$last" =~ ^[0-9]+$ ]]; then
+      pre="$last"
+    else
+      pre=1
+    fi
   else
-    pre=99
+    pre=100
   fi
   echo "$(( ((major * 100 + minor) * 100 + patch) * 100 + pre ))"
 }
+[[ "$(version_code_for "0.0.9-beta")" == 901 ]]
+[[ "$(version_code_for "0.0.9-1")" == 902 ]]
+[[ "$(version_code_for "0.0.9-2")" == 903 ]]
+[[ "$(version_code_for "0.0.9-98")" == 999 ]]
+[[ "$(version_code_for "0.0.9")" == 1000 ]]
 core="${v%%-*}"
 
 # Preserve the exact upstream version tag for compatibility; local releases use numeric revisions.
