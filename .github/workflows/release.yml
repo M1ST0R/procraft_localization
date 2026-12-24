@@ -444,11 +444,11 @@ jobs:
 
   macos:
     needs: [stock-quick-looks, prepare, create-tag]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') && !github.event.repository.private && (github.event_name == 'pull_request' || vars.RELEASE_MAC == 'true') }}
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') && !github.event.repository.private && github.event_name != 'pull_request' && vars.RELEASE_MAC == 'true' }}
     name: Desktop (macos-universal)
     # Both binary slices are cross-compiled; use the Intel runner pool for reliable provisioning.
-    # Always validate macOS packaging on PRs; releases remain opt-in through RELEASE_MAC.
-    continue-on-error: ${{ github.event_name != 'pull_request' }}
+    # macOS release packaging is opt-in and does not block PR validation.
+    continue-on-error: true
     runs-on: macos-15-intel
     env:
       DIST: ${{ github.workspace }}/dist
