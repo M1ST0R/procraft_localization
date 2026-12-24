@@ -48,6 +48,129 @@ pub(crate) trait Screen {
     fn behind(&mut self) -> bool {
         false
     }
+
+    /// The frame about to be shown laid light work of strokes (see [`light`]), or not: told before
+    /// it is presented, for [`Screen::behind`] (see [`InFlight`]).
+    fn laid(&mut self, _light: bool) {}
+
+    /// Whether a frame timed to a latch that then waited for its image (see [`IMAGE_WAIT_MISSES`])
+    /// missed that latch: where the window has just the images frames timed so need (the iPad's
+    /// three), each one free again by the time the next is begun unless one before wasn't taken
+    /// when planned.
+    fn image_waits_miss(&self) -> bool {
+        false
+    }
+
+    /// How long after a latch of the compositor's (see [`Timeline`]) the refresh that shows what it
+    /// took comes, where the system tells it: for when a frame shows on the screen (see
+    /// [`on_screen`]).
+    fn shows_after(&mut self) -> Option<Duration> {
+        None
+    }
+}
+
+/// When a frame handed over at `handed` shows on the screen, as far as the refreshes tell it (an
+/// estimate: see `stroke_lag.rs`): at the refresh `shows_after` the compositor's first latch at
+/// `handed` or after it (or the one it was planned to be taken at, `taken`, if later: its GPU's
+/// part not done by the one before), on the `timeline` told. None where either isn't told.
+pub(crate) fn on_screen(
+    timeline: Option<Timeline>,
+    taken: Option<Instant>,
+    handed: Instant,
+    shows_after: Option<Duration>,
+) -> Option<crate::stroke_lag::OnScreen> {
+    let (timeline, after) = (timeline?, shows_after?);
+    let latch = timeline.latch_from(handed).max(taken.unwrap_or(handed));
+    Some(crate::stroke_lag::OnScreen { at: latch.checked_add(after)?, told: false })
+}
+
+/// The most work of strokes' stamps a frame lays (see [`procraft_gpu::Canvas::last_render`]) and
+/// counts as light (see [`InFlight`]): a quarter of a mega of work, as many pixels of a pen's dots
+/// (a 12 px pen's frame lays some 20k), less than any stamp of paint laid in place (each 256k
+/// besides its pixels: wet paint, smudges and blends are never light).
+pub(crate) const LIGHT_WORK: u64 = 256 << 10;
+
+/// Whether a frame that laid `note` (none: it showed no canvas) laid light work: little of
+/// strokes' stamps (see [`LIGHT_WORK`]), none left for the frames after.
+pub(crate) fn light(note: Option<procraft_gpu::RenderNote>) -> bool {
+    note.is_none_or(|n| !n.left && n.in_place.saturating_add(n.dry) <= LIGHT_WORK)
+}
+
+/// What a window's frames keep of the work they sent the GPU, so that a frame waits for the GPU
+/// with the canvas let go (see [`Screen::behind`]): the work sent up to the last frame shown and up
+/// to the one before, whether the last frame laid light work (see [`light`]), and whether a frame
+/// may be drawn while the GPU is still at the last one (`overlap`).
+///
+/// Each frame waiting for the GPU to get through the one before kept a slow GPU's backlog to one
+/// frame (it had held the canvas seconds), but a frame then cost the GPU's while and the
+/// processor's one after the other: on a Galaxy Tab S9 FE's OpenGL ES a 12 px pen's frames came 32
+/// ms apart, each holding the canvas 14 ms (#592). Where `overlap`, a frame is drawn while the GPU
+/// is still at the last one where that one laid light work, never more than two frames' work
+/// ahead; after a frame of heavy work (a big or wet brush's), the next waits for it as ever, so a
+/// heavy brush's frames still wait one at a time (a frame drawn behind one made the canvas's own
+/// waits for the GPU, and a call sending work held while the driver's queue was full, hold the
+/// canvas: a Watercolor stroke 400 px wide on a modelled Adreno 619 held it 172 ms, against 48).
+/// Light or not is the frame's own count of the work it laid, not the GPU's timing. On OpenGL ES and
+/// on weak GPUs (see [`overlaps`]).
+pub(crate) struct InFlight<S> {
+    last: Option<S>,
+    before: Option<S>,
+    overlap: bool,
+    /// Whether the last frame shown laid light work, and the frame being shown.
+    light: bool,
+    laid_light: bool,
+}
+
+/// Whether a window's frames go on while the GPU is still at one of light work (see [`InFlight`]): on
+/// OpenGL ES (`gl`), and on a `weak` GPU whatever draws on it. A phone's Mali-G71 takes most of a
+/// refresh over each frame on Vulkan too, and its slow processor the rest: one after the other
+/// since frames came to wait for the GPU on every backend (#595), where they overlapped before.
+// (only the tablets' window asks: see `render.rs`)
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+pub(crate) const fn overlaps(gl: bool, weak: bool) -> bool {
+    gl || weak
+}
+
+impl<S> InFlight<S> {
+    pub(crate) const fn new(overlap: bool) -> Self {
+        InFlight { last: None, before: None, overlap, light: false, laid_light: false }
+    }
+
+    /// The frame about to be shown laid light work (see [`light`]), or not.
+    pub(crate) fn laid(&mut self, light: bool) {
+        self.laid_light = light;
+    }
+
+    /// A frame was shown, `sent` the work sent up to it (all before it too).
+    pub(crate) fn shown(&mut self, sent: S) {
+        self.before = self.last.take();
+        self.last = Some(sent);
+        self.light = std::mem::take(&mut self.laid_light);
+    }
+
+    /// Nothing more to wait for (the device lost).
+    // (only the tablets' window loses its device: see `render.rs`)
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+    pub(crate) fn forget(&mut self) {
+        (self.last, self.before) = (None, None);
+    }
+
+    /// Whether the next frame waits for the GPU (`finished`: whether the GPU is through the work
+    /// sent up to a frame, looked at, never waited on).
+    pub(crate) fn behind(&mut self, mut finished: impl FnMut(&S) -> bool) -> bool {
+        if let Some(before) = &self.before {
+            if !finished(before) {
+                return true;
+            }
+            self.before = None;
+        }
+        let Some(last) = &self.last else { return false };
+        if finished(last) {
+            self.last = None;
+            return false;
+        }
+        !(self.overlap && self.light)
+    }
 }
 
 /// The longest a frame waits for the GPU to get through the frame before it (and all sent with it):
@@ -68,6 +191,10 @@ const PEN_LOOK_EVERY: Duration = Duration::from_millis(4);
 /// Frames resting this long (none wanted) are timed to the refreshes again after missing too many
 /// latches (see [`Pacer::strained`]).
 const REST: Duration = Duration::from_millis(300);
+
+/// A frame timed to its latch that waited this long for the window's image was held up (see
+/// [`Screen::image_waits_miss`]): no image was free, the screen not yet done with one.
+const IMAGE_WAIT_MISSES: Duration = Duration::from_millis(3);
 
 /// How often the GPU is looked at while a frame handed over may still be being drawn (see
 /// [`Pacer::drawn`]).
@@ -306,6 +433,9 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             continue;
         };
         // wait for the next image before looking at the input, so the frame shows the latest
+        // (the wait timed: no frame's own time counts it, and a window short of images gives one
+        // only as the screen lets go of another, see `frame::frame_latency`)
+        let asked = Instant::now();
         let image = match screen.acquire() {
             Acquired::Ready(image) => image,
             Acquired::Suboptimal(image) => {
@@ -326,6 +456,12 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             }
         };
         failures = 0;
+        let image_waited = asked.elapsed();
+        // (a frame timed to its latch that then waited for an image didn't make it: see
+        // `Pacer::held_up`)
+        if planned.is_some() && image_waited >= IMAGE_WAIT_MISSES && screen.image_waits_miss() {
+            pacer.held_up();
+        }
         let view = screen.view(&image);
         // when the input the frame being drawn shows came (see `log_notes::ink_taken`)
         let inked;
@@ -333,6 +469,10 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
         let gpu_waited;
         // whether the canvas was found to draw nothing here (see `unshown`)
         let left;
+        // whether the frame laid light work of strokes (see `light`)
+        let laid_light;
+        // how long the frame held the canvas
+        let took;
         {
             let mut guard = shared.lock();
             // frames held since the image was asked for (the brush studio's pad being drawn again
@@ -377,18 +517,24 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             }
             // the input this frame shows, timed to its being shown (see `log_notes::Pace`)
             inked = crate::log_notes::ink_taken();
-            shared.stroke_lag.lock().gathered(Instant::now());
+            {
+                let mut lag = shared.stroke_lag.lock();
+                lag.image_waited(image_waited);
+                lag.gathered(Instant::now());
+            }
             let waited = procraft_gpu::gpu_waited_here();
             #[cfg(test)]
             let draw_began = Instant::now();
             st.draw_frame(&view, format, size, profile, started);
             left = unshown(st);
+            laid_light = light(st.canvas.as_deref().map(procraft_gpu::Canvas::last_render));
             #[cfg(test)]
             let draw_took = draw_began.elapsed();
             #[cfg(test)]
             holds::shown(st.stroke.is_some().then_some(st.drawn_at));
             let waited = procraft_gpu::gpu_waited_here().saturating_sub(waited);
             gpu_waited = waited;
+            shared.stroke_lag.lock().drawn(st.canvas.as_deref());
             shared.lands_on.note(st);
             shared.frame_notes.note(st);
             let now = Instant::now();
@@ -396,8 +542,8 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
                 st.frame_interval_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
             }
             last_present = Some(now);
-            // everything else waits on the lock meanwhile (said with what the frame drew with)
-            let took = held.elapsed();
+            // everything else waits on the lock meanwhile
+            took = held.elapsed();
             #[cfg(test)]
             holds::note(
                 took,
@@ -405,23 +551,24 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
                 (input_took, draw_took),
                 st.canvas.as_deref().map(procraft_gpu::Canvas::last_render),
             );
-            if took > SLOW_FRAME {
-                let note = shared.frame_notes.said(Instant::now());
-                log::warn!("{}{note}", slow_frame_line(took, waited));
-            }
-            // among the run's worst moments, if it is one (see `worst.rs`)
-            crate::worst::offer(took, "a canvas frame", || {
-                format!("; {}{}", slow_frame_line(took, waited), shared.frame_notes.about())
-            });
             // a second display showing the canvas draws it again now
             shared.wake.notify_all();
             // whoever waited on the lock meanwhile (a touch) has it next, before this thread's
             // next frame
             parking_lot::MutexGuard::unlock_fair(guard);
         }
+        screen.laid(laid_light);
         screen.present(image);
         crate::log_notes::frame_shown(inked);
-        shared.stroke_lag.lock().shown(Instant::now(), gpu_waited);
+        // (and when it shows on the screen, as the refreshes tell it: see `stroke_lag.rs`)
+        let handed = Instant::now();
+        let shows_after = screen.shows_after();
+        let told = planned.map(|(t, _)| t).or_else(|| screen.refreshes(false).filter(|t| t.fresh(handed)));
+        let shows = on_screen(told, planned.map(|(_, p)| p.taken), handed, shows_after);
+        let ended = shared.stroke_lag.lock().shown(handed, gpu_waited, shows);
+        if !ended.is_empty() {
+            shared.tell_strokes(ended, &mut shared.lock());
+        }
         // timed from when it was to begin (a wait for the canvas or a late wake counts in it); its
         // GPU work, which the compositor waits for before it takes the frame, is looked at while
         // the next frame is waited for
@@ -433,6 +580,25 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
         // what the frame laid (a stroke committed) may be new to save
         shared.nudge.nudge();
         presented();
+        // what the system is asked and the log told of the frame, the canvas let go and the frame
+        // shown (the system may take its time over either: see `FrameNotes::look`): the app's
+        // memory looked at where that is due, then a slow frame's line (said with what the frame
+        // drew with), and the run's worst moments, if it is one (see `worst.rs`)
+        shared.frame_notes.look();
+        if took > SLOW_FRAME {
+            let note = shared.frame_notes.said(Instant::now());
+            log::warn!("{}{note}", slow_frame_line(took, gpu_waited));
+            // with the touches' last presses and lifts (see `touch_ring.rs`)
+            crate::touch_ring::write("with a slow frame"); // i18n: literal
+        }
+        // (and those a stroke that lagged asked for, the canvas let go)
+        crate::touch_ring::write_wanted();
+        crate::worst::offer(took, "a canvas frame", || {
+            format!("; {}{}", slow_frame_line(took, gpu_waited), shared.frame_notes.about())
+        });
+        // what a heavy shape's drag will be shown by, made ahead with the canvas let go, before the
+        // finger that drew it sets off (see `quickshape/provisional.rs`)
+        shared.ready_aside();
         if left {
             return Ended::Unshown;
         }
@@ -540,6 +706,96 @@ mod tests {
     use super::slow_frame_line;
     use std::time::Duration;
 
+    /// Frames as the GPU gets through them, frame k `cpu` ms of the processor's and `gpu(k)` ms of
+    /// the GPU's (begun once it is shown and the GPU is through the one before), light where its
+    /// GPU's while is 20 ms or less (as its work counts it: see `light`), for `frames` frames,
+    /// waiting as [`super::InFlight`] says (`overlap` or not), looked at each millisecond: the
+    /// frames' spacing at last (ms); the most frames' work the GPU had ahead of it at once; and the
+    /// most a frame drawn while the GPU was still at a heavy frame had of it ahead (0: none was).
+    fn frames_in_flight(cpu: u64, gpu: impl Fn(usize) -> u64, overlap: bool, frames: usize) -> (u64, usize, u64) {
+        let mut in_flight = super::InFlight::new(overlap);
+        // when each frame's GPU work is done, ms (by its index), and whether it was heavy
+        let mut done: Vec<(u64, bool)> = Vec::new();
+        let (mut now, mut shown_at) = (0u64, Vec::new());
+        let (mut ahead, mut behind_heavy) = (0usize, 0u64);
+        for k in 0..frames {
+            while in_flight.behind(|&i: &usize| done[i].0 <= now) {
+                now += 1;
+            }
+            // drawn while the GPU is still at a heavy frame: by how much
+            for &(end, heavy) in &done {
+                if heavy && end > now {
+                    behind_heavy = behind_heavy.max(end - now);
+                }
+            }
+            now += cpu;
+            let begins = done.last().map_or(0, |d| d.0).max(now);
+            done.push((begins + gpu(k), gpu(k) > 20));
+            ahead = ahead.max(done.iter().filter(|d| d.0 > now).count());
+            in_flight.laid(gpu(k) <= 20);
+            in_flight.shown(k);
+            shown_at.push(now);
+        }
+        let n = shown_at.len();
+        ((shown_at[n - 1] - shown_at[n / 2]) / (n - 1 - n / 2) as u64, ahead, behind_heavy)
+    }
+
+    /// Frames overlap on OpenGL ES (#592) and on weak GPUs on any backend (#595).
+    #[test]
+    fn opengl_and_weak_gpus_overlap_light_frames() {
+        assert!(super::overlaps(true, false) && super::overlaps(false, true) && super::overlaps(true, true));
+        assert!(!super::overlaps(false, false), "a fast GPU on Vulkan waits for each frame");
+    }
+
+    /// Frames of light work (6 ms of the processor's, 10 of the GPU's) come as often as the busier
+    /// of the two allows where the GPU keeps up: 10 ms apart, not 16 one after the other (a
+    /// tablet's OpenGL ES, #592), and never more than two frames ahead. Frames of heavy work (200
+    /// ms of the GPU's) wait one at a time, as without overlap: never two frames ahead (a call
+    /// sending a frame's work held while the GPU was a heavy frame behind would hold the canvas).
+    /// Light and heavy frames mixed, none is drawn while the GPU is still at a heavy one.
+    #[test]
+    fn light_frames_overlap_the_gpu_and_heavy_ones_wait_one_at_a_time() {
+        let (one_at_a_time, ahead_one, _) = frames_in_flight(6, |_| 10, false, 60);
+        let (overlapped, ahead_two, _) = frames_in_flight(6, |_| 10, true, 60);
+        println!("light frames: {one_at_a_time} ms apart one at a time, {overlapped} ms overlapped");
+        assert!(one_at_a_time >= 16, "{one_at_a_time}");
+        assert!(overlapped <= 11, "{overlapped} ms apart overlapped, against {one_at_a_time}");
+        assert!(ahead_one <= 1 && ahead_two <= 2, "{ahead_one} {ahead_two}");
+        let (heavy, ahead_heavy, _) = frames_in_flight(6, |_| 200, true, 20);
+        let (heavy_alone, _, _) = frames_in_flight(6, |_| 200, false, 20);
+        println!("heavy frames: {heavy} ms apart overlapped, {heavy_alone} one at a time, {ahead_heavy} ahead at most");
+        assert_eq!(ahead_heavy, 1, "a heavy frame drawn while the GPU was at another");
+        assert!(heavy >= heavy_alone, "{heavy} {heavy_alone}");
+        // every third frame heavy (60 ms of the GPU's)
+        let (mixed, ahead_mixed, behind_heavy) = frames_in_flight(6, |k| if k % 3 == 2 { 60 } else { 10 }, true, 60);
+        let (mixed_alone, _, _) = frames_in_flight(6, |k| if k % 3 == 2 { 60 } else { 10 }, false, 60);
+        println!(
+            "light and heavy frames: {mixed} ms apart overlapped, {mixed_alone} one at a time; {ahead_mixed} ahead at \
+             most, a frame drawn {behind_heavy} ms before the GPU was through a heavy one"
+        );
+        assert_eq!(behind_heavy, 0, "a frame drawn while the GPU was at a heavy one");
+        assert!(ahead_mixed <= 2 && mixed <= mixed_alone, "{ahead_mixed} {mixed} {mixed_alone}");
+    }
+
+    /// A frame is light where it laid a quarter of a mega of strokes' work or less and left none:
+    /// a 12 px pen's dots are, any stamp of paint laid in place (its own 256k besides its pixels)
+    /// isn't, nor a frame leaving work for the next; one that showed no canvas laid nothing.
+    #[test]
+    fn a_frame_is_light_by_the_work_it_laid() {
+        let note = |in_place: u64, dry: u64, left: bool| {
+            Some(procraft_gpu::RenderNote { in_place, dry, left, ..Default::default() })
+        };
+        assert!(super::light(None));
+        assert!(super::light(note(0, 0, false)));
+        // a 12 px pen's frame: some 15 dots of 17 by 17 pixels and a stamp's own 1024 each
+        assert!(super::light(note(0, 15 * (17 * 17 + 1024), false)));
+        assert!(super::light(note(0, super::LIGHT_WORK, false)));
+        assert!(!super::light(note(0, super::LIGHT_WORK + 1, false)));
+        // one stamp of wet paint 20 px across
+        assert!(!super::light(note(28 * 28 * 16 + (256 << 10), 0, false)));
+        assert!(!super::light(note(0, 1000, true)));
+    }
+
     /// A slow frame's line says how much of its hold went on waiting for the GPU (a tablet's GPU
     /// fallen seconds behind held frames 2 to 5 s while their own work was small), and nothing of
     /// it where it waited for none.
@@ -557,6 +813,33 @@ mod tests {
             slow_frame_line(ms(300), ms(900)),
             "a frame held the canvas 300 ms (300 ms of it waiting for the GPU)"
         );
+    }
+
+    /// A frame shows on the screen at the refresh after the compositor's first latch at or after
+    /// its handing over (or the latch it was planned to be taken at, if later: its GPU's part not
+    /// done by the one before), as estimated; not known without the refreshes told, or without how
+    /// long after a latch its refresh comes.
+    #[test]
+    fn a_frame_shows_on_the_screen_a_refresh_after_its_latch() {
+        use super::on_screen;
+        use std::time::Instant;
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let timeline = crate::pacing::Timeline { latch: t0 + ms(5), period: ms(10), told: t0 };
+        let tl = Some(timeline);
+        let after = Some(ms(12));
+        let shows = |taken: Option<Instant>, handed: u64| on_screen(tl, taken, t0 + ms(handed), after).map(|o| o.at);
+        // handed over at 7 ms: the latch at 15, shown at 27
+        assert_eq!(shows(None, 7), Some(t0 + ms(27)));
+        // exactly at a latch: that one
+        assert_eq!(shows(None, 15), Some(t0 + ms(27)));
+        // planned for the latch at 25 (its GPU's part late for 15's): shown at 37
+        assert_eq!(shows(Some(t0 + ms(25)), 7), Some(t0 + ms(37)));
+        // handed over after the latch it was planned for (5): the next one's
+        assert_eq!(shows(Some(t0 + ms(5)), 7), Some(t0 + ms(27)));
+        assert!(on_screen(tl, None, t0, after).is_some_and(|o| !o.told), "estimated");
+        assert_eq!(on_screen(None, None, t0, after), None);
+        assert_eq!(on_screen(tl, None, t0, None), None);
     }
 
     /// Each wait on the GPU counts for the thread that waits: two looks around a frame tell how

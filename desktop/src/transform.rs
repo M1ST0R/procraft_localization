@@ -17,7 +17,7 @@ use procraft_core::{
 };
 
 use crate::icons::{self, Icon, Part};
-use crate::look::{Look, Themed, Weight, argb, mix, pc, text};
+use crate::look::{Look, Press, Themed, Weight, argb, mix, pc, tap_or_hold, text};
 use crate::transform_numeric::Numeric;
 
 pub(crate) const NODE_BLUE: u32 = 0xFF0171EA;
@@ -99,6 +99,8 @@ enum Asked {
     Popup(Popup),
     AdvancedMesh,
     Background,
+    /// Reset held: the transform ends with it.
+    ResetAndLeave,
 }
 
 pub struct Transform {
@@ -115,6 +117,8 @@ pub struct Transform {
     let_go: Option<(TransformHandle, Pos2, Instant)>,
     /// A node's numbers being typed.
     numeric: Option<Numeric>,
+    /// What its end said (text it distorted or warped rasterized), to tell once.
+    told: Option<String>,
 }
 
 impl Default for Transform {
@@ -130,6 +134,7 @@ impl Default for Transform {
             held: None,
             let_go: None,
             numeric: None,
+            told: None,
         }
     }
 }
@@ -154,7 +159,7 @@ impl Transform {
         if !self.on {
             return;
         }
-        session.transform_end(commit);
+        self.told = session.transform_end(commit);
         session.set_touch_transforming(None);
         self.on = false;
         self.shown = None;
@@ -162,6 +167,11 @@ impl Transform {
         self.held = None;
         self.let_go = None;
         self.numeric = None;
+    }
+
+    /// What the transform's end said, once (text it distorted or warped rasterized).
+    pub fn take_told(&mut self) -> Option<String> {
+        self.told.take()
     }
 
     /// A touch came down on the box: its popover closes.
@@ -217,6 +227,11 @@ impl Transform {
                     session.set_touch_transforming(Some(TransformTouch { advanced_mesh: self.advanced }));
                 }
                 Asked::Background => self.popup = Popup::None,
+                Asked::ResetAndLeave => {
+                    session.transform_apply(TransformAction::Reset);
+                    self.end(session, true);
+                    return;
+                }
             }
         }
         // Escape closes the popover, as a touch on the canvas does
@@ -371,7 +386,7 @@ impl Transform {
             Button::new(&icons::FIT_TO_CANVAS, tr("Fit to Canvas"), 35.0),
             Button::new(&icons::INTERPOLATION, interpolation_name(self.interpolation, true), 44.0)
                 .active(self.popup == Popup::Interpolation),
-            Button::new(&icons::TRANSFORM_RESET, tr("Reset"), 44.0),
+            Button::new(&icons::TRANSFORM_RESET, tr("Reset"), 44.0).holds(),
         ];
         let tapped = floating_toolbar(ctx, look, "transform toolbar", BUTTON_ROOMY, &kinds, &buttons, 43.0)?;
         Some(match tapped {
@@ -385,6 +400,7 @@ impl Transform {
             Tapped::Button(4) => Asked::Action(TransformAction::FitToCanvas),
             Tapped::Button(5) => Asked::Popup(Popup::Interpolation),
             Tapped::Button(_) => Asked::Action(TransformAction::Reset),
+            Tapped::Held => Asked::ResetAndLeave,
         })
     }
 
@@ -400,7 +416,7 @@ impl Transform {
             Popup::Interpolation => 40.0 + 10.0 + 40.0 * 3.0 + 2.0,
             _ => 40.0 + 4.0 + 49.0 * 2.0 + 1.0 + 10.0 + 59.0 * 2.0 + 1.0,
         } + 20.0;
-        let left = (tip_x - MENU_WIDTH / 2.0).clamp(screen.left(), screen.right() - MENU_WIDTH);
+        let left = crate::panel::within(tip_x - MENU_WIDTH / 2.0, screen.left(), screen.right() - MENU_WIDTH);
         let rect = Rect::from_min_size(pos2(left, tip_y - MENU_ARROW - body_height), vec2(MENU_WIDTH, body_height));
         egui::Area::new(Id::unique("transform popover")).fixed_pos(rect.min).order(Order::Tooltip).show(ctx, |ui| {
             popover_frame(ui, rect, tip_x, tip_y);
@@ -589,11 +605,12 @@ pub(crate) struct Button<'a> {
     size: f32,
     active: bool,
     enabled: bool,
+    holds: bool,
 }
 
 impl<'a> Button<'a> {
     pub(crate) fn new(icon: &'a Icon, label: &'a str, size: f32) -> Button<'a> {
-        Button { icon, label, size, active: false, enabled: true }
+        Button { icon, label, size, active: false, enabled: true, holds: false }
     }
 
     pub(crate) fn active(self, active: bool) -> Button<'a> {
@@ -603,6 +620,11 @@ impl<'a> Button<'a> {
     pub(crate) fn enabled(self, enabled: bool) -> Button<'a> {
         Button { enabled, ..self }
     }
+
+    /// Held, it does something of its own ([`Tapped::Held`]).
+    pub(crate) fn holds(self) -> Button<'a> {
+        Button { holds: true, ..self }
+    }
 }
 
 /// What was tapped on a floating toolbar.
@@ -610,6 +632,8 @@ pub(crate) enum Tapped {
     Background,
     Segment(usize),
     Button(usize),
+    /// A button that [`Button::holds`] was held.
+    Held,
 }
 
 /// The floating toolbar at the foot of the window (transform, selection): a row of `segments`
@@ -661,12 +685,21 @@ pub(crate) fn floating_toolbar(
         // a long name smaller only where the buttons are narrow
         let long = if button < roomy { 11.0 } else { 12.5 };
         let top = bar.top() + 16.0 + 34.0;
+        // each name has the room from its neighbours' middles, 4 clear of each
+        let pitch = if buttons.len() > 1 {
+            button_centre(bar, button, 1, buttons.len()) - button_centre(bar, button, 0, buttons.len())
+        } else {
+            bar.width() - 32.0
+        };
         for (i, b) in buttons.iter().enumerate() {
             let centre = button_centre(bar, button, i, buttons.len());
             let rect = Rect::from_min_size(pos2(centre - button / 2.0, top), vec2(button, BUTTON_HEIGHT));
             let label_size = if b.label.len() > 12 { long } else { 12.5 };
-            if toolbar_button(ui, look, rect, b, fit.names.then_some(label_size), fit.icon_scale) {
-                tapped = Some(Tapped::Button(i));
+            let name = fit.names.then_some((label_size, pitch - 4.0));
+            match toolbar_button(ui, look, rect, b, name, fit.icon_scale) {
+                Some(Press::Tap) => tapped = Some(Tapped::Button(i)),
+                Some(Press::Hold) => tapped = Some(Tapped::Held),
+                None => {}
             }
         }
     });
@@ -691,7 +724,7 @@ pub(crate) fn popover_frame(ui: &mut Ui, rect: Rect, tip_x: f32, tip_y: f32) {
 
 /// A popover's title, 24 bold, at the top of its inside `inner`.
 pub(crate) fn menu_title(ui: &Ui, inner: Rect, words: &str) {
-    text(
+    crate::look::text_in(
         ui.painter(),
         pos2(inner.left() + 12.0, inner.top() + 20.0),
         Align2::LEFT_CENTER,
@@ -699,6 +732,7 @@ pub(crate) fn menu_title(ui: &Ui, inner: Rect, words: &str) {
         24.0,
         Weight::Bold,
         argb(MENU_TEXT),
+        inner.width() - 24.0,
     );
 }
 
@@ -761,9 +795,16 @@ fn segment(
 }
 
 /// A toolbar button: its icon (`icon_scale` times its size) centred 30 below its top over its
-/// name (`label_size`; none in a narrow window); blue while its popover is open, grey when it
-/// can't be used. True when tapped.
-fn toolbar_button(ui: &Ui, look: &mut Look, rect: Rect, b: &Button, label_size: Option<f32>, icon_scale: f32) -> bool {
+/// name (its size and room across; none in a narrow window); blue while its popover is open, grey
+/// when it can't be used. True when tapped.
+fn toolbar_button(
+    ui: &Ui,
+    look: &mut Look,
+    rect: Rect,
+    b: &Button,
+    name: Option<(f32, f32)>,
+    icon_scale: f32,
+) -> Option<Press> {
     let tint = if !b.enabled {
         argb(BUTTON_DIMMED)
     } else if b.active {
@@ -773,18 +814,18 @@ fn toolbar_button(ui: &Ui, look: &mut Look, rect: Rect, b: &Button, label_size: 
     };
     let ink = if b.enabled { argb(BUTTON_TEXT) } else { argb(BUTTON_DIMMED) };
     look.icon(ui, b.icon, pos2(rect.center().x, rect.top() + 30.0), b.size * icon_scale, tint);
-    if let Some(size) = label_size {
-        text(
-            ui.painter(),
-            pos2(rect.center().x, rect.top() + 50.0),
-            Align2::CENTER_CENTER,
-            b.label,
-            size,
-            Weight::Regular,
-            ink,
-        );
+    if let Some((size, room)) = name {
+        let at = pos2(rect.center().x, rect.top() + 50.0);
+        crate::look::text_in(ui.painter(), at, Align2::CENTER_CENTER, b.label, size, Weight::Regular, ink, room);
     }
-    b.enabled && ui.interact(rect, ui.scope_id().with(("toolbar button", b.label)), Sense::click()).clicked()
+    if !b.enabled {
+        return None;
+    }
+    let id = ui.scope_id().with(("toolbar button", b.label));
+    if b.holds {
+        return tap_or_hold(ui, rect, id);
+    }
+    ui.interact(rect, id, Sense::click()).clicked().then_some(Press::Tap)
 }
 
 /// A node: a coloured dot on a white disc with a faint shadow, `scale` times its size.
@@ -859,8 +900,11 @@ pub(crate) fn menu_slider(ui: &Ui, row: Rect, label: &str, value: f32, shown: &s
 /// [`menu_slider`], and whether the pointer let go of it this frame (a drag's or a tap's end).
 pub(crate) fn menu_slider_let_go(ui: &Ui, row: Rect, label: &str, value: f32, shown: &str) -> (Option<f32>, bool) {
     let ink = argb(MENU_TEXT);
-    text(ui.painter(), pos2(row.left() + 14.0, row.top() + 9.0), Align2::LEFT_TOP, label, 16.0, Weight::Regular, ink);
-    text(ui.painter(), pos2(row.right() - 13.0, row.top() + 9.0), Align2::RIGHT_TOP, shown, 16.0, Weight::Regular, ink);
+    let value_at = pos2(row.right() - 13.0, row.top() + 9.0);
+    let drawn = text(ui.painter(), value_at, Align2::RIGHT_TOP, shown, 16.0, Weight::Regular, ink);
+    let at = pos2(row.left() + 14.0, row.top() + 9.0);
+    let room = drawn.left() - 12.0 - at.x;
+    crate::look::text_in(ui.painter(), at, Align2::LEFT_TOP, label, 16.0, Weight::Regular, ink, room);
     let bar = Rect::from_min_size(pos2(row.left(), row.top() + 38.0), vec2(row.width(), 14.0));
     let (start, end) = (bar.left() + 21.5, bar.right() - 15.0);
     let y = bar.center().y;

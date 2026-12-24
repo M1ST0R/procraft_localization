@@ -19,6 +19,10 @@ static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
 
 /// `then` with the system's clipboard; none if it can't be had.
 fn with_clipboard<T>(then: impl FnOnce(&mut arboard::Clipboard) -> T) -> Option<T> {
+    // (the tests' keys copy too: never over what the person has on theirs)
+    if cfg!(test) {
+        return None;
+    }
     let mut held = CLIPBOARD.lock().ok()?;
     if held.is_none() {
         *held = arboard::Clipboard::new().ok();
@@ -182,6 +186,16 @@ pub fn look_for_picture() -> Receiver<Option<ThumbnailImage>> {
         let _ = done.send(picture);
     });
     result
+}
+
+/// What the system's clipboard holds now, waiting for its owner: a picture (straight RGBA), or the
+/// files copied in a file manager that `picture` says are pictures. Not from the interface's thread.
+pub fn held_pictures(picture: fn(&std::path::Path) -> bool) -> (Option<ThumbnailImage>, Vec<PathBuf>) {
+    match Held::read(picture) {
+        Held::Picture(image) => (Some(image), Vec::new()),
+        Held::Files(files) => (None, files),
+        Held::Nothing => (None, Vec::new()),
+    }
 }
 
 /// What Paste came to.

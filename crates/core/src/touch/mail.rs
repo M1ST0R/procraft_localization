@@ -23,6 +23,44 @@ pub(crate) const WAIT_MOST: Duration = Duration::from_millis(20);
 /// How soon after the last input the host is asked to tick, while input is kept (ms).
 pub(crate) const KEPT_TICK_MS: f64 = 16.0;
 
+/// The longest a touch's beginning is kept for a save that has waited long for its moment (see
+/// [`MomentWanted`]): past it the touch begins, and the save looks for another moment later.
+const MOMENT_MOST: Duration = Duration::from_secs(2);
+
+/// Whether a save wants the canvas as it is between two strokes, having waited long for a moment
+/// with nothing under way (strokes drawn one after another on a GPU that trails them leave none), and
+/// since when the first touch it keeps from beginning has waited.
+#[derive(Default)]
+pub(crate) struct Moment {
+    wanted: std::sync::atomic::AtomicBool,
+    since: parking_lot::Mutex<Option<std::time::Instant>>,
+}
+
+/// A save wanting its moment (see [`Moment`]): while it is held, the touches that come with none
+/// down are kept as they are while something holds the canvas, [`MOMENT_MOST`] at most, the strokes
+/// before them laid meanwhile.
+pub(crate) struct MomentWanted<'a>(&'a Moment);
+
+impl Moment {
+    pub(crate) fn want(&self) -> MomentWanted<'_> {
+        *self.since.lock() = None;
+        self.wanted.store(true, std::sync::atomic::Ordering::Release);
+        MomentWanted(self)
+    }
+
+    /// Whether a touch beginning now (the first down) is kept for the save that wants its moment.
+    fn keeps_touch(&self) -> bool {
+        self.wanted.load(std::sync::atomic::Ordering::Acquire)
+            && self.since.lock().get_or_insert_with(std::time::Instant::now).elapsed() < MOMENT_MOST
+    }
+}
+
+impl Drop for MomentWanted<'_> {
+    fn drop(&mut self) {
+        self.0.wanted.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// One input to the touches, kept to be taken in order.
 pub(crate) enum Input {
     Down(u64, PointerKind, Vec<PenSample>),
@@ -104,6 +142,7 @@ impl CanvasSession {
     /// the app, from the input taken.
     pub(crate) fn take_input(&self, input: Input) -> Vec<TouchCommand> {
         let input = input.sane();
+        self.received(&input);
         if !self.shared.touch_mail_on() {
             return self.run_input(input);
         }
@@ -120,6 +159,30 @@ impl CanvasSession {
             return told;
         }
         self.take_gated(input)
+    }
+
+    /// `input` reached the app now: each sample's delay from its event (as the platform timed it)
+    /// counts for the stroke being laid, or the one the touch landing last may begin (see
+    /// `stroke_lag.rs`). Nothing where the event clock can't be read.
+    fn received(&self, input: &Input) {
+        let landed = match input {
+            Input::Down(..) => true,
+            Input::Moves(_) | Input::Move(..) | Input::Up(..) => false,
+            _ => return,
+        };
+        let Some(now) = crate::stroke_lag::event_clock_ms() else { return };
+        let mut lag = self.shared.stroke_lag.lock();
+        match input {
+            Input::Down(_, _, samples) | Input::Move(_, samples) | Input::Up(_, samples) => {
+                lag.received(now, samples.iter().map(|s| s.time_ms), landed);
+            }
+            Input::Moves(moves) => {
+                for m in moves {
+                    lag.received(now, m.samples.iter().map(|s| s.time_ms), false);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// [`CanvasSession::take_input`], where the touches' input is kept while the canvas is held.
@@ -140,7 +203,8 @@ impl CanvasSession {
                     Input::Up(id, _) => self.lift_for_frames(*id),
                     _ => false,
                 };
-            if !for_frames && !self.shared.free_soon(WAIT_MOST) {
+            let waits = self.waits_for_save(mail.kept.front().unwrap_or(&input));
+            if waits || (!for_frames && !self.shared.free_soon(WAIT_MOST)) {
                 // (a stroke's input kept: the frame that shows it is late from now, as the log's
                 // pace of the drawing counts it)
                 if matches!(input, Input::Down(..) | Input::Moves(_) | Input::Move(..) | Input::Up(..)) {
@@ -171,6 +235,12 @@ impl CanvasSession {
             }
         }
         out
+    }
+
+    /// Whether `first`, the input to be taken next, is a touch beginning with no other down while a
+    /// save waits for a moment between strokes (see [`Moment`]).
+    fn waits_for_save(&self, first: &Input) -> bool {
+        matches!(first, Input::Down(..)) && self.shared.moment.keeps_touch() && !self.any_touch_down()
     }
 
     /// Where the brush's outline goes for a move kept while something holds the canvas (each
@@ -217,11 +287,16 @@ impl CanvasSession {
     fn run_input(&self, input: Input) -> Vec<TouchCommand> {
         // strokes that come out oddly, and the gestures recognised, for the log
         crate::odd_strokes::see(&input);
+        // the press or lift for the log's ring of touches, read as the touches are before taking
+        // it (see `touch_ring.rs`)
+        let seen = crate::touch_ring::Seen::of(&input, |id| self.doing(id));
         // (a stroke's end left to the frames and taken by one since is told first)
         let tick = if let Input::Tick(ms) = &input { Some(*ms) } else { None };
         let mut out = self.lift_told(tick, matches!(input, Input::Move(..) | Input::Moves(_)));
         out.extend(self.run_input_now(input));
+        out.extend(self.stroke_tool_told());
         crate::trail::note_gestures(&out);
+        crate::touch_ring::took(seen, &out);
         out
     }
 
@@ -347,6 +422,53 @@ mod tests {
             Vec::new()
         });
         out
+    }
+
+    /// A save that has waited long for a moment between strokes has the next touch wait for it: the
+    /// stroke under way goes on and ends, the next begins once the save has its moment, all its
+    /// input in order, and without one once it has waited [`super::MOMENT_MOST`]; no call waits.
+    #[test]
+    fn a_touch_waits_for_a_save_that_wants_its_moment_and_only_so_long() {
+        let s = shown();
+        // (a touch taken: the first of its input not kept)
+        let open = || s.any_touch_down();
+        let began = Instant::now();
+        s.touch_down(1, PointerKind::Stylus, at(200.0, 200.0, 1000.0));
+        s.touch_move(1, at(230.0, 200.0, 1005.0));
+        assert!(open());
+        let moment = s.shared.moment.want();
+        s.touch_move(1, at(260.0, 200.0, 1010.0));
+        assert!(open() && s.kept_input_due().is_none(), "a stroke under way goes on");
+        s.touch_up(1, at(300.0, 200.0, 1020.0));
+        assert!(!open() && s.kept_input_due().is_none(), "and ends");
+        s.touch_down(2, PointerKind::Stylus, at(200.0, 300.0, 1100.0));
+        s.touch_move(2, at(260.0, 300.0, 1110.0));
+        s.touch_tick(1120.0);
+        assert!(!open(), "the next waits");
+        assert!(s.kept_input_due().is_some(), "and asks to be taken");
+        drop(moment);
+        s.touch_tick(1130.0);
+        assert!(open() && s.kept_input_due().is_none(), "the save made, it begins");
+        s.touch_up(2, at(300.0, 300.0, 1140.0));
+        assert!(!open());
+        assert!(began.elapsed() < Duration::from_secs(1), "no call waited");
+        // a save that never finds its moment
+        let moment = s.shared.moment.want();
+        let began = Instant::now();
+        s.touch_down(3, PointerKind::Stylus, at(200.0, 400.0, 1190.0));
+        s.touch_move(3, at(260.0, 400.0, 1200.0));
+        let mut ms = 1200.0;
+        while !open() && began.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(16));
+            ms += 16.0;
+            s.touch_tick(ms);
+        }
+        let waited = began.elapsed();
+        assert!(waited >= super::MOMENT_MOST && waited < super::MOMENT_MOST * 3 / 2, "it waited {waited:?}");
+        drop(moment);
+        s.touch_up(3, at(300.0, 400.0, ms + 4.0));
+        assert!(!open());
+        assert_eq!(s.shared.lock().info.strokes, 3, "each stroke drawn, whatever it waited for");
     }
 
     /// Holds `s`'s canvas on a thread of its own for `hold` from when this returns (as a heavy

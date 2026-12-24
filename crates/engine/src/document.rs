@@ -212,6 +212,28 @@ pub struct LayerText {
     /// throughout; then the look above is the first stretch's. One look throughout keeps none
     /// (as text was kept before it could have more), the look above being all of it's.
     pub runs: Vec<TextRun>,
+    /// How the text lies on the canvas, transformed and still text: its own space (where the
+    /// origin, the box and the letters above are laid out) carried onto the canvas by this map,
+    /// `[a, b, c, d, e, f]` as [`crate::geom::Affine`] has them. None but the identity for text
+    /// only ever moved (a move is the origin's), which isn't written.
+    #[serde(skip_serializing_if = "is_identity")]
+    pub transform: [f32; 6],
+}
+
+/// The map that leaves text where it is laid out.
+pub const TEXT_UNMOVED: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+/// The most a transformed text's map scales or shears it (its linear part's numbers), and moves
+/// it, either way.
+const TEXT_TURN_MOST: f32 = 1.0e4;
+const TEXT_MOVE_MOST: f32 = 1.0e7;
+/// The least its map's area scale: text squashed flatter than this is no text to keep.
+const TEXT_AREA_LEAST: f32 = 1.0e-8;
+/// A map's linear part this near the identity's only moves the text.
+const TEXT_UNTURNED: f32 = 1.0e-6;
+
+fn is_identity(m: &[f32; 6]) -> bool {
+    *m == TEXT_UNMOVED
 }
 
 /// The most kerning and tracking either way, in sizes: five (500%, as the phone's sliders reach).
@@ -300,11 +322,26 @@ impl Default for LayerText {
             origin: [0.0; 2],
             width: 0.0,
             runs: Vec::new(),
+            transform: TEXT_UNMOVED,
         }
     }
 }
 
 impl LayerText {
+    /// How its own space lies on the canvas (see [`LayerText::transform`]).
+    pub fn matrix(&self) -> crate::geom::Affine {
+        let [a, b, c, d, e, f] = self.transform;
+        crate::geom::Affine { a, b, c, d, e, f }
+    }
+
+    /// The same text carried by `m` too (a canvas map: moved, scaled, turned, sheared or
+    /// mirrored), still text; numbers in range as [`LayerText::sanitized`] keeps them.
+    pub fn transformed(mut self, m: crate::geom::Affine) -> LayerText {
+        let t = self.matrix().then(m);
+        self.transform = [t.a, t.b, t.c, t.d, t.e, t.f];
+        self.sanitized()
+    }
+
     /// The look above as a stretch `len` characters long.
     pub fn run(&self, len: u32) -> TextRun {
         TextRun {
@@ -385,6 +422,23 @@ impl LayerText {
         self.color = self.color.map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
         self.origin = self.origin.map(|c| if c.is_finite() { c.clamp(-1.0e6, 1.0e6) } else { 0.0 });
         self.width = if self.width.is_finite() { self.width.clamp(0.0, 1.0e6) } else { 0.0 };
+        // a map that is no number, or squashes the text flat, leaves it where it is laid out; one
+        // that only moves it is kept as its origin moved
+        let finite = self.transform.iter().all(|v| v.is_finite());
+        let [a, b, c, d, e, f] = self.transform;
+        let [a, b, c, d] = [a, b, c, d].map(|v| v.clamp(-TEXT_TURN_MOST, TEXT_TURN_MOST));
+        let [e, f] = [e, f].map(|v| v.clamp(-TEXT_MOVE_MOST, TEXT_MOVE_MOST));
+        let area = (a * d - b * c).abs();
+        let unturned = [a - 1.0, b, c, d - 1.0].iter().all(|v| v.abs() < TEXT_UNTURNED);
+        self.transform = if !finite || !area.is_finite() || area < TEXT_AREA_LEAST {
+            TEXT_UNMOVED
+        } else if unturned {
+            let [x, y] = self.origin;
+            self.origin = [x + e, y + f].map(|v| if v.is_finite() { v.clamp(-1.0e6, 1.0e6) } else { 0.0 });
+            TEXT_UNMOVED
+        } else {
+            [a, b, c, d, e, f]
+        };
         self.text = self.text.chars().take(100_000).collect();
         // (runs that don't cover the text as kept are dropped)
         let runs: Vec<TextRun> = std::mem::take(&mut self.runs).into_iter().map(TextRun::sanitized).collect();
@@ -758,6 +812,10 @@ pub struct Document {
     /// that upright screen has them, turned with it (see `StrokeBuilder::on_canvas_made_turned`).
     #[serde(default, deserialize_with = "or_default", skip_serializing_if = "is_upright")]
     pub made_turns: u8,
+    /// The pictures laid in the canvas's space, over the art and around it, bottom first (see
+    /// [`crate::board`]): no part of the artwork's picture.
+    #[serde(default, deserialize_with = "crate::board::readable", skip_serializing_if = "Vec::is_empty")]
+    pub board: Vec<crate::board::BoardPicture>,
 }
 
 /// Whether a canvas was made with the screen upright (see [`Document::made_turns`]).
@@ -847,6 +905,7 @@ impl Document {
             solo: None,
             text_style: None,
             made_turns: 0,
+            board: Vec::new(),
         };
         doc.add_layer();
         doc
@@ -876,6 +935,18 @@ impl Document {
     /// another's layers): a canvas may still hold pixels for that id.
     pub fn keep_ids_from(&mut self, other: &Document) {
         self.next_id = self.next_id.max(other.next_id);
+    }
+
+    /// The pictures laid in the canvas's space moved as its own pixels are by `m`.
+    pub fn follow_board(&mut self, m: crate::geom::Affine) {
+        crate::board::follow(&mut self.board, m);
+    }
+
+    /// An id no layer or picture of the document has or had.
+    pub fn take_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
     }
 
     pub fn width(&self) -> u32 {
@@ -915,6 +986,8 @@ impl Document {
         if let Some(to_new) = crop.to_old.inverse() {
             d.guide = self.guide.clone();
             d.guide.follow(to_new);
+            // (so are the pictures laid round it: each beside what it was beside)
+            crate::board::follow(&mut d.board, to_new);
         }
         d
     }
@@ -2148,6 +2221,20 @@ impl Document {
         self.layer_mut(id).map(|l| l.assisted = on).is_some()
     }
 
+    /// Whether `other` differs from this only in the drawing guide and in which layers' strokes
+    /// follow it, if at all: the two show the same picture.
+    pub fn differs_only_in_guide(&self, other: &Document) -> bool {
+        if self.layers.len() != other.layers.len() {
+            return false;
+        }
+        let mut like = self.clone();
+        like.guide = other.guide.clone();
+        for (l, o) in like.layers.iter_mut().zip(&other.layers) {
+            l.assisted = o.assisted;
+        }
+        like == *other
+    }
+
     /// Whether strokes on `id` follow the drawing guide: its Drawing Assist, or for a mask its
     /// layer's (as measured, a mask shows "Assisted" with its layer).
     pub fn is_assisted(&self, id: LayerId) -> bool {
@@ -2235,8 +2322,9 @@ impl Document {
                 l.name = "Layer".to_owned();
             }
         }
-        let top = self.layers.iter().map(|l| l.id.0).max().unwrap_or(0);
-        self.next_id = self.next_id.max(top + 1);
+        self.board = crate::board::repaired(self.board);
+        let top = self.layers.iter().map(|l| l.id.0).chain(self.board.iter().map(|p| p.id)).max().unwrap_or(0);
+        self.next_id = self.next_id.max(top.saturating_add(1));
         // masks only just above their layers; parents only groups that exist
         let ids: Vec<LayerId> = self.layers.iter().map(|l| l.id).collect();
         let kinds: Vec<(LayerId, LayerKind)> = self.layers.iter().map(|l| (l.id, l.kind)).collect();
@@ -2558,6 +2646,37 @@ mod tests {
         assert_eq!(layer_room_within(2 << 30, 16384, 16384), 0);
         assert_eq!(layer_cap_within(2 << 30, 16384, 16384), 1);
         assert_eq!(layer_room_within(2 << 30, 8192, 8192), 4);
+    }
+
+    #[test]
+    fn text_transformed_keeps_its_map_and_a_move_is_its_origin() {
+        use crate::geom::{Affine, Vec2};
+        let text = LayerText { text: "Hi".to_owned(), origin: [10.0, 20.0], ..LayerText::default() };
+        // only moved: the origin moves, no map kept (nor written)
+        let moved = text.clone().transformed(Affine::translate(Vec2::new(5.0, -3.0)));
+        assert_eq!((moved.origin, moved.transform), ([15.0, 17.0], TEXT_UNMOVED));
+        assert!(!serde_json::to_string(&moved).unwrap().contains("transform"));
+        // turned and scaled: the map kept, carrying the text's own space onto the canvas
+        let m = Affine::rotate(0.5).then(Affine::scale(2.0)).then(Affine::translate(Vec2::new(7.0, 9.0)));
+        let turned = text.clone().transformed(m);
+        assert_eq!(turned.origin, [10.0, 20.0]);
+        assert_eq!(turned.matrix(), m);
+        let p = turned.matrix().apply(Vec2::new(10.0, 20.0));
+        assert!((p.x - m.apply(Vec2::new(10.0, 20.0)).x).abs() < 1e-4);
+        // kept in a file and read back as it was; read from one written before it had a map, none
+        let back: LayerText = serde_json::from_str(&serde_json::to_string(&turned).unwrap()).unwrap();
+        assert_eq!(back, turned);
+        let old: LayerText = serde_json::from_str(r#"{"text":"Hi","origin":[1.0,2.0]}"#).unwrap();
+        assert_eq!(old.transform, TEXT_UNMOVED);
+        // turned back again: only where it went is left, as its origin
+        let back_again = turned.transformed(m.inverse().unwrap().then(Affine::translate(Vec2::new(1.0, 1.0))));
+        assert_eq!(back_again.transform, TEXT_UNMOVED);
+        assert!((back_again.origin[0] - 11.0).abs() < 1e-3 && (back_again.origin[1] - 21.0).abs() < 1e-3);
+        // a map that is no number, or squashes the text flat, leaves it where it is laid out
+        for bad in [[f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0, 0.0, 0.0], [0.0; 6]] {
+            let t = LayerText { transform: bad, ..text.clone() }.sanitized();
+            assert_eq!((t.transform, t.origin), (TEXT_UNMOVED, [10.0, 20.0]), "{bad:?}");
+        }
     }
 
     #[test]

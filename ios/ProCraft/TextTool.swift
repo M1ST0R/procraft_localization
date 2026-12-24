@@ -36,9 +36,16 @@ private let boxOutline = Color(argb: 0xFF01_84FF)
 /// A side's dot: how wide it is, and how near a finger takes it.
 private let sideDot: CGFloat = 7.5
 private let sideReach: CGFloat = 20
+/// How near a finger takes a handle of the letters chosen, or the caret: half its target.
+private let handleReach: CGFloat = 22
 private let cardCorner: CGFloat = 22
 /// Below this width the sheet shows its cards in two pages.
 private let wideSheet: CGFloat = 900
+
+/// How tall the style sheet is in a window `width` wide.
+private func sheetTall(_ width: CGFloat) -> CGFloat {
+    width >= wideSheet ? 521 : 561
+}
 
 /// The size slider runs 1 to 2000 pixels, finer at the small end.
 private func sliderToSize(_ v: Float) -> Float {
@@ -99,12 +106,20 @@ final class TextTool {
     private(set) var styleOpen = false
     /// The keyboard is wanted (a touch on the text asks for it).
     var keyboard = true
+    /// How much of the window's foot the on-screen keyboard and the bar on it cover, in the window's
+    /// own points; none while it floats or is split.
+    var covered: CGFloat = 0
     /// The typefaces and styles on offer.
     private(set) var families: [TextTypeface] = []
     private(set) var styles: [String] = []
     /// The look the style sheet shows for the letters chosen (the first one's; underline and outline
     /// on only when all of them have it), or for what is typed next at the caret.
     private(set) var look: TextRunInfo?
+
+    /// How the text's own space (where its box, caret and letters are laid out) lies on the canvas,
+    /// as six numbers as the view's: a transform turned or scaled it, still text. The identity for
+    /// text never turned.
+    @ObservationIgnored private var matrix: [CGFloat] = [1, 0, 0, 1, 0, 0]
 
     /// The text as it was when the style sheet opened, for its Cancel.
     @ObservationIgnored private var beforeStyle: TextInfo?
@@ -118,6 +133,12 @@ final class TextTool {
 
     private func start(_ next: TextInfo, keyboard wanted: Bool = true) {
         keyboard = wanted
+        let m = model.session.editingText().map { model.session.textMatrix(id: $0).map { CGFloat($0) } } ?? []
+        matrix = m.count == 6 ? m : [1, 0, 0, 1, 0, 0]
+        if info == nil {
+            // (the last edit's keyboard went after its field did)
+            covered = 0
+        }
         info = next
         field = next.text
         selection = NSRange(location: 0, length: (next.text as NSString).length)
@@ -356,12 +377,37 @@ final class TextTool {
     func tap(at p: CGPoint, taps: Int) {
         let pixels = model.pixels
         guard let at = model.windowToCanvas(CGPoint(x: p.x * pixels, y: p.y * pixels)),
-              let chosen = model.session.textTap(x: Float(at.x), y: Float(at.y), taps: UInt32(max(taps, 1))),
-              chosen.count == 2 else { return }
+              let chosen = model.session.textTap(x: Float(at.x), y: Float(at.y), taps: UInt32(max(taps, 1))) else { return }
+        choose(chosen)
+    }
+
+    /// The letters the core has `chosen` (first and last), the field's too.
+    private func choose(_ chosen: [UInt32]) {
+        guard chosen.count == 2 else { return }
         let start = Int(textIndexToUtf16(text: field, index: chosen[0]))
         let end = Int(textIndexToUtf16(text: field, index: chosen[1]))
         selection = NSRange(location: min(start, end), length: abs(end - start))
         refreshLook()
+    }
+
+    /// A point of the text's own space (its box, its caret) on the window, in its points: where the
+    /// text's map has it on the canvas, through the view.
+    func toWindow(_ p: CGPoint) -> CGPoint {
+        let m = matrix
+        return model.canvasToWindow(CGPoint(x: m[0] * p.x + m[2] * p.y + m[4], y: m[1] * p.x + m[3] * p.y + m[5]))
+    }
+
+    /// The text's map, to draw in its own space.
+    var transform: CGAffineTransform {
+        CGAffineTransform(a: matrix[0], b: matrix[1], c: matrix[2], d: matrix[3], tx: matrix[4], ty: matrix[5])
+    }
+
+    /// A move `by` across the canvas, as far across the text's own space (its origin's move).
+    private func inText(_ by: CGSize) -> CGSize {
+        let m = matrix
+        let det = m[0] * m[3] - m[1] * m[2]
+        guard abs(det) > 1e-12 else { return by }
+        return CGSize(width: (m[3] * by.width - m[2] * by.height) / det, height: (m[0] * by.height - m[1] * by.width) / det)
     }
 
     /// The text's box on the window in UIKit's own points, the smallest upright rectangle around it:
@@ -372,7 +418,7 @@ final class TextTool {
         let corners = [
             CGPoint(x: b.minX, y: b.minY), CGPoint(x: b.maxX, y: b.minY),
             CGPoint(x: b.maxX, y: b.maxY), CGPoint(x: b.minX, y: b.maxY),
-        ].map { model.canvasToWindow($0) }
+        ].map { toWindow($0) }
         let xs = corners.map(\.x)
         let ys = corners.map(\.y)
         guard let left = xs.min(), let right = xs.max(), let top = ys.min(), let bottom = ys.max() else { return nil }
@@ -384,33 +430,77 @@ final class TextTool {
         let pixels = model.pixels
         guard let a = model.windowToCanvas(CGPoint(x: from.x * pixels, y: from.y * pixels)),
               let b = model.windowToCanvas(CGPoint(x: to.x * pixels, y: to.y * pixels)) else { return }
+        // (in the text's own space, turned and scaled as it is)
+        let by = inText(CGSize(width: b.x - a.x, height: b.y - a.y))
         change {
-            $0.x += Float(b.x - a.x)
-            $0.y += Float(b.y - a.y)
+            $0.x += Float(by.width)
+            $0.y += Float(by.height)
         }
     }
 
-    func side(at p: CGPoint) -> TextSide? {
+    /// What a finger at window point `p` takes, as the core decides: a handle of the letters chosen
+    /// or the caret, a side's dot, the text, or nothing of it. As near on the screen whatever the
+    /// zoom, and no nearer in a smaller interface.
+    func press(at p: CGPoint) -> TextPress {
         let pixels = model.pixels
-        return model.session.textSideAt(x: Float(p.x * pixels), y: Float(p.y * pixels), reach: Float(sideReach * pixels))
+        let point = max(pixels, pixels / Interface.shared.scale)
+        return model.session.textPressAt(
+            x: Float(p.x * pixels), y: Float(p.y * pixels),
+            reach: Float(handleReach * point), sideReach: Float(sideReach * point), dot: 0
+        )
     }
 
-    func beginSide(_ side: TextSide, from p: CGPoint) -> Bool {
+    /// A drag of what `press` took begins at window point `p`; false when it took no handle or side.
+    func beginDrag(_ press: TextPress, from p: CGPoint) -> Bool {
         let pixels = model.pixels
-        return model.session.textSideBegin(side: side, x: Float(p.x * pixels), y: Float(p.y * pixels))
+        let x = Float(p.x * pixels)
+        let y = Float(p.y * pixels)
+        switch press {
+        case let .handle(handle):
+            return model.session.textHandleBegin(handle: handle, x: x, y: y)
+        case let .side(side):
+            return model.session.textSideBegin(side: side, x: x, y: y)
+        case .text, .outside:
+            return false
+        }
     }
 
-    /// The side being dragged follows the drag: the text wraps to the box's new width.
-    func dragSide(to p: CGPoint) {
+    /// What is dragged follows the drag: the letters chosen change, or the text wraps to the box's
+    /// new width.
+    func drag(_ press: TextPress, to p: CGPoint) {
         let pixels = model.pixels
-        guard let next = model.session.textSideDrag(x: Float(p.x * pixels), y: Float(p.y * pixels)) else { return }
-        info = next
-        render()
+        let x = Float(p.x * pixels)
+        let y = Float(p.y * pixels)
+        switch press {
+        case .handle:
+            if let chosen = model.session.textHandleDrag(x: x, y: y) {
+                choose(chosen)
+            }
+        case .side:
+            if let next = model.session.textSideDrag(x: x, y: y) {
+                info = next
+                render()
+            }
+        case .text, .outside:
+            break
+        }
     }
 
-    func endSide() {
-        model.session.textSideEnd()
-        model.refresh()
+    func endDrag(_ press: TextPress) {
+        if case .side = press {
+            model.session.textSideEnd()
+            model.refresh()
+        }
+    }
+
+    /// Brings the text up over `bottom` (window points), where the keyboard or the style sheet covers
+    /// it.
+    func keepInSight(bottom: CGFloat) {
+        guard info != nil else { return }
+        let pixels = model.pixels
+        if model.session.textKeepInSight(top: Float(Pc.barShown * pixels), bottom: Float(bottom * pixels)) {
+            model.refreshView()
+        }
     }
 
     /// Inside editing text, a change to its box's width undone or redone, the text still edited;
@@ -501,6 +591,7 @@ private struct TextInputHost: UIViewRepresentable {
         let tool: TextTool
         /// The field is being told what the tool holds: what it says back is its own doing.
         var updating = false
+        weak var field: UIView?
         /// What the Pencil's handwriting asks of the text (its interaction keeps it weakly).
         let scribble: TextScribble
 
@@ -521,6 +612,20 @@ private struct TextInputHost: UIViewRepresentable {
 
         @objc func editStyle() {
             tool.openStyle()
+        }
+
+        /// The keyboard comes, goes or changes: how much of the window it covers. One docked is as
+        /// wide as the screen and stands on its foot; floating or split it covers nothing for good.
+        @objc func keyboardMoved(_ note: Notification) {
+            guard let window = field?.window,
+                  let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue else { return }
+            let screen = window.screen.bounds
+            let docked = frame.width >= screen.width - 1 && frame.maxY >= screen.maxY - 1
+            let here = window.convert(frame, from: window.screen.coordinateSpace)
+            let covered = docked ? max(window.bounds.maxY - here.minY, 0) : 0
+            if tool.covered != covered {
+                tool.covered = covered
+            }
         }
     }
 
@@ -554,6 +659,11 @@ private struct TextInputHost: UIViewRepresentable {
         view.delegate = context.coordinator
         view.inputAccessoryView = bar(context.coordinator)
         context.coordinator.scribble.field = view
+        context.coordinator.field = view
+        NotificationCenter.default.addObserver(
+            context.coordinator, selector: #selector(Coordinator.keyboardMoved(_:)),
+            name: UIResponder.keyboardWillChangeFrameNotification, object: nil
+        )
         view.scribble = UIIndirectScribbleInteraction(delegate: context.coordinator.scribble)
         return view
     }
@@ -595,10 +705,9 @@ struct TextEditing: View {
 
     /// How many fingers came down, for what they do outside the box.
     @State private var fingers = FingerCounter()
-    /// What a touch took: a side's dot, the text, or nothing yet; how far it has gone.
-    @State private var side: TextSide?
+    /// What a touch took, as the core decided; how far it has gone.
+    @State private var press = TextPress.outside
     @State private var touching = false
-    @State private var outside = false
     @State private var dragging = false
     @State private var last = CGPoint.zero
     /// Where and when the touch began, and whether the text has followed it (past the slop).
@@ -610,24 +719,15 @@ struct TextEditing: View {
     @State private var lastUp = Date.distantPast
     @State private var lastAt = CGPoint.zero
 
-    /// The text's box in the window, as the smallest upright rectangle around it.
-    private func windowBox(_ tool: TextTool, _ info: TextInfo) -> CGRect {
-        let corners = boxCorners(tool, info)
-        let xs = corners.map(\.x)
-        let ys = corners.map(\.y)
-        guard let left = xs.min(), let right = xs.max(), let top = ys.min(), let bottom = ys.max() else { return .zero }
-        return CGRect(x: left, y: top, width: right - left, height: bottom - top)
-    }
-
     private func boxCorners(_ tool: TextTool, _ info: TextInfo) -> [CGPoint] {
         let b = tool.bounds(info)
         return [
             CGPoint(x: b.minX, y: b.minY), CGPoint(x: b.maxX, y: b.minY),
             CGPoint(x: b.maxX, y: b.maxY), CGPoint(x: b.minX, y: b.maxY),
-        ].map { model.canvasToWindow($0) }
+        ].map { tool.toWindow($0) }
     }
 
-    private func touched(_ drag: DragGesture.Value, _ tool: TextTool, _ info: TextInfo) {
+    private func touched(_ drag: DragGesture.Value, _ tool: TextTool) {
         // (a touch taken away, as the Pencil's handwriting does, never ends: the next one begins anew)
         if !touching || drag.startLocation != start {
             touching = true
@@ -636,17 +736,17 @@ struct TextEditing: View {
             start = drag.startLocation
             downAt = Date()
             last = drag.startLocation
-            side = tool.side(at: drag.startLocation)
-            outside = side == nil && !windowBox(tool, info).contains(drag.startLocation)
+            press = tool.press(at: drag.startLocation)
         }
-        if let side {
+        switch press {
+        case .handle, .side:
             if !dragging, hypot(drag.translation.width, drag.translation.height) > 8 {
-                dragging = tool.beginSide(side, from: drag.startLocation)
+                dragging = tool.beginDrag(press, from: drag.startLocation)
             }
             if dragging {
-                tool.dragSide(to: drag.location)
+                tool.drag(press, to: drag.location)
             }
-        } else if !outside {
+        case .text:
             // a touch on the text brings the keyboard back if it was put away; dragged past the
             // slop the text follows, let go before that it is a tap that chooses letters
             tool.keyboard = true
@@ -657,6 +757,8 @@ struct TextEditing: View {
                 tool.move(from: last, to: drag.location)
                 last = drag.location
             }
+        case .outside:
+            break
         }
     }
 
@@ -675,27 +777,39 @@ struct TextEditing: View {
 
     private func letGo(_ tool: TextTool) {
         touching = false
-        if side != nil {
+        switch press {
+        case .handle, .side:
             if dragging {
-                tool.endSide()
+                tool.endDrag(press)
             } else {
-                // a tap on the dot is a tap on the text
+                // a tap on a handle or a dot is a tap on the text
                 tool.keyboard = true
                 tappedText(tool)
             }
-        } else if outside, fingers.most <= 1 {
+        case .text:
+            if !moving, fingers.most <= 1 {
+                tappedText(tool)
+            }
+        case .outside:
             // one finger there ends the edit, keeping it
-            tool.end(keep: true)
-        } else if !outside, !moving, fingers.most <= 1 {
-            tappedText(tool)
+            if fingers.most <= 1 {
+                tool.end(keep: true)
+            }
         }
-        side = nil
+    }
+
+    /// Text the keyboard or the style sheet covers is brought up over it.
+    private func keepInSight(_ tool: TextTool) {
+        let under = max(tool.covered / Interface.shared.scale, tool.styleOpen ? sheetTall(screen.width) : 0)
+        if under > 0 {
+            tool.keepInSight(bottom: screen.height - under)
+        }
     }
 
     /// Two fingers tapped outside the box undo and three redo inside it (a width changed goes back a
     /// step at a time), as on the canvas.
-    private func tapped(_ most: Int, at: CGPoint, _ tool: TextTool, _ info: TextInfo) {
-        guard !windowBox(tool, info).contains(Interface.shared.point(at)) else { return }
+    private func tapped(_ most: Int, at: CGPoint, _ tool: TextTool) {
+        guard case .outside = tool.press(at: Interface.shared.point(at)) else { return }
         if most == 2 {
             model.undoByPerson()
         } else if most >= 3 {
@@ -711,11 +825,11 @@ struct TextEditing: View {
                     .contentShape(Rectangle())
                     .gesture(
                         DragGesture(minimumDistance: 0)
-                            .onChanged { touched($0, tool, info) }
+                            .onChanged { touched($0, tool) }
                             .onEnded { _ in letGo(tool) }
                     )
                 TextBox(model: model, tool: tool, info: info, corners: boxCorners(tool, info))
-                FingerCatcher(counter: fingers) { most, at in tapped(most, at: at, tool, info) }
+                FingerCatcher(counter: fingers) { most, at in tapped(most, at: at, tool) }
                     .frame(width: 1, height: 1)
                     .allowsHitTesting(false)
                 TextInputHost(tool: tool, onUndo: { model.undo() }, onRedo: { model.redo() })
@@ -726,6 +840,10 @@ struct TextEditing: View {
                     TextStyleSheet(tool: tool, info: info, screen: screen)
                 }
             }
+            // (also as lines are typed)
+            .onChange(of: tool.covered, initial: true) { _, _ in keepInSight(tool) }
+            .onChange(of: tool.styleOpen) { _, _ in keepInSight(tool) }
+            .onChange(of: info.text) { _, _ in keepInSight(tool) }
         }
     }
 }
@@ -863,7 +981,7 @@ private struct TextBox: View {
             // vertical text spreads its letters apart, so it shows none of this
             guard !info.vertical else { return }
             func spot(_ caret: [Float]?, bottom: Bool) -> CGPoint? {
-                caret.map { model.canvasToWindow(CGPoint(x: CGFloat($0[0]), y: CGFloat(bottom ? $0[2] : $0[1]))) }
+                caret.map { tool.toWindow(CGPoint(x: CGFloat($0[0]), y: CGFloat(bottom ? $0[2] : $0[1]))) }
             }
             func bar(_ a: CGPoint, _ b: CGPoint) {
                 var line = Path()
@@ -881,6 +999,8 @@ private struct TextBox: View {
                 var canvas = context
                 canvas.scaleBy(x: 1 / pixels, y: 1 / pixels)
                 canvas.concatenate(CGAffineTransform(a: view[0], b: view[1], c: view[2], d: view[3], tx: view[4], ty: view[5]))
+                // in the text's own space, turned and scaled as it is
+                canvas.concatenate(tool.transform)
                 canvas.draw(image, in: CGRect(x: CGFloat(p.x), y: CGFloat(p.y), width: CGFloat(p.width), height: CGFloat(p.height)))
             }
             guard let top = spot(caretStart, bottom: false), let bottom = spot(caretEnd, bottom: true),
@@ -1133,7 +1253,7 @@ private struct TextStyleSheet: View {
                 switcher
             }
         }
-        .frame(height: wide ? 521 : 561)
+        .frame(height: sheetTall(screen.width))
         .background(sheetFill)
         // a touch on the sheet between its controls stays in it: it doesn't end the editing
         .contentShape(Rectangle())
@@ -1240,7 +1360,7 @@ private struct DesignRow: View {
                     }
                     Capsule().fill(Color.white).frame(width: 16, height: 10).offset(x: x - 8)
                 }
-                .frame(width: w, height: 20)
+                .frame(width: w, height: 20, alignment: .leading)
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
                     onChange(Float(min(max(drag.location.x / max(w, 1), 0), 1)))

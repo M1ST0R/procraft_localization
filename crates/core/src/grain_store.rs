@@ -84,15 +84,29 @@ impl GrainStore {
         if unused.is_empty() {
             return;
         }
-        let Ok(kept) = libraries.iter().map(fs::read_to_string).collect::<Result<Vec<String>, _>>() else { return };
-        for (id, path) in unused {
-            let id_text = id.to_string();
-            if !kept.iter().any(|text| text.contains(&id_text))
-                && let Err(e) = fs::remove_file(&path)
-            {
+        // (the libraries read again only if they changed, or there is an old file they didn't name)
+        use crate::brush_pictures::{SWEPT, read_libraries, stamps};
+        let Some(folder) = self.folder.as_deref() else { return };
+        let now = stamps(libraries);
+        let names: Vec<String> = unused.iter().map(|(id, _)| id.to_string()).collect();
+        if SWEPT.all_named(folder, libraries, &now, names.iter().map(String::as_str)) {
+            return;
+        }
+        let Some(kept) = read_libraries(libraries) else { return };
+        let mut stayed = HashSet::new();
+        for ((_, path), id_text) in unused.into_iter().zip(names) {
+            if kept.iter().any(|text| text.contains(&id_text)) {
+                stayed.insert(id_text);
+            } else if let Err(e) = fs::remove_file(&path) {
                 log::warn!("a brush's grain file stays: {e}");
             }
         }
+        SWEPT.note(folder, libraries, now, stayed);
+    }
+
+    /// The folder the grains' files are in.
+    pub(crate) fn folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
     }
 
     /// `grain`'s pixels; none if it can't be had.
@@ -109,19 +123,24 @@ impl GrainStore {
             self.held.push(entry);
             return Some(pixels);
         }
-        let bytes = fs::read(file(self.folder.as_deref()?, grain.id)).ok()?;
-        // cut short or not this grain: as good as none
-        if bytes.len() != (grain.side as usize).pow(2) {
-            log::warn!("a brush's grain file is damaged: using its smaller image");
-            return None;
-        }
-        let pixels = Arc::new(bytes);
+        let pixels = Arc::new(read(self.folder.as_deref()?, grain)?);
         if self.held.len() >= HELD_MOST {
             self.held.remove(0);
         }
         self.held.push((grain.id, Arc::clone(&pixels)));
         Some(pixels)
     }
+}
+
+/// `grain`'s pixels from its file in `folder`; none if it can't be read.
+pub(crate) fn read(folder: &Path, grain: &FullGrain) -> Option<Vec<u8>> {
+    let bytes = fs::read(file(folder, grain.id)).ok()?;
+    // cut short or not this grain: as good as none
+    if bytes.len() != (grain.side as usize).pow(2) {
+        log::warn!("a brush's grain file is damaged: using its smaller image");
+        return None;
+    }
+    Some(bytes)
 }
 
 fn file(folder: &Path, id: u64) -> PathBuf {

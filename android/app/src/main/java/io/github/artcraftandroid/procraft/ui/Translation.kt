@@ -1412,9 +1412,71 @@ private val russianUi = mapOf(
     "← Packs" to "← Пакеты",
     "□ + Pen" to "□ + перо",
     "□ + Touch" to "□ + касание",
+    "Checking the translation catalogue…" to "Проверка каталога переводов…",
+    "{0} translation update(s) available. Open Community translations to review them." to "Доступно обновлений переводов: {0}. Откройте раздел «Переводы сообщества», чтобы просмотреть их.",
+    "{0} new community translation(s) available." to "Доступно новых переводов сообщества: {0}.",
+    "Could not check for updates. The last cached catalogue is still available." to "Не удалось проверить обновления. Последний сохранённый каталог по-прежнему доступен.",
+    "‹ Language packs" to "‹ Языковые пакеты",
+    "Reviewed community translations. Packages are checked before installation." to "Переводы сообщества проходят проверку перед публикацией. Каждый пакет проверяется перед установкой.",
+    "Connecting to the community catalogue…" to "Подключение к каталогу сообщества…",
+    "No translations are currently listed. Check back after new packs are reviewed." to "Сейчас в каталоге нет переводов. Загляните позже, когда появятся новые проверенные пакеты.",
+    "by {0}" to "от {0}",
+    "Update available" to "Доступно обновление",
+    "Installed version is up to date" to "Установлена последняя версия",
+    "Local edits detected. Updates preserve them and keep a backup." to "Обнаружены локальные изменения. При обновлении они сохранятся, а резервная копия останется доступной.",
+    "Update installed translation?" to "Обновить установленный перевод?",
+    "The app compares your installed pack with its previous Hub version. " to "Приложение сравнит установленный пакет с его предыдущей версией в каталоге. ",
+    "Your local changes are preserved, conflicting local values win, and a backup is created before changed content is saved." to "Ваши локальные изменения сохранятся, при конфликтах приоритет останется за локальными значениями, а перед сохранением изменённых данных будет создана резервная копия.",
+    "Update and merge" to "Обновить и объединить",
+    "{0} · {1} translated strings" to "{0} · переведено строк: {1}",
+    "{0} translated strings · Updated {1}" to "Переведено строк: {0} · обновлено {1}",
+    "{} is installed and active." to "{} установлен и активен.",
+    "Could not save the pack." to "Не удалось сохранить языковой пакет.",
+    "Could not share pack." to "Не удалось поделиться языковым пакетом.",
+    "Could not delete pack." to "Не удалось удалить языковой пакет.",
+    "Could not create the pack." to "Не удалось создать языковой пакет.",
+    "Refresh" to "Обновить",
+    "Layouts" to "Макеты",
+    "Show Hidden" to "Показать скрытые",
+    "Open All" to "Развернуть всё",
+    "Collapse All" to "Свернуть всё",
+    "Save Layout" to "Сохранить макет",
+    "Tool Belt" to "Панель инструментов",
+    "Filter Layer" to "Слой фильтра",
+    "Delete this picture?" to "Удалить это изображение?",
+    "It goes from the plugin's textures." to "Оно будет удалено из текстур плагина.",
+    "Undo Toggle visibility" to "Отменено: изменение видимости",
+    "This layer is empty" to "Слой пуст",
+    "Adjustment applied" to "Коррекция применена",
+    "Display" to "Экран",
+    "Wide Color" to "Широкий цветовой охват",
+    "Display P3 canvases show their brightest colors. Turn off if the bars blur or colors look dull on this screen." to "Холсты Display P3 поддерживают расширенный цветовой охват. Отключите эту функцию, если панели размываются или цвета на экране выглядят тускло.",
+    "View tools" to "Инструменты просмотра",
+    "Values only, more Reference windows and Reset rotation, each with a switch of its own. What you save and export stays as it is." to "Просмотр значений, дополнительные окна референсов и сброс поворота — каждая функция включается отдельно. При сохранении и экспорте изображение не меняется.",
+    "Storage folder" to "Папка хранения",
+    "Keeps your artworks and time-lapse videos in a folder you pick, such as one a sync app keeps the same on your other devices, and brings in what changed there." to "Сохраняет работы и видеозаписи таймлапса в выбранную папку, например в синхронизируемую между устройствами, и импортирует появившиеся там изменения.",
+    "Picked layers take one opacity together, paste goes into masks and the eyedropper picks from a layer; grid and paper fills; and effects, each with a switch of its own." to "Для выбранных слоёв действует общая непрозрачность; можно вставлять в маски, брать цвет с отдельного слоя, заливать слой сеткой или текстурой бумаги и применять эффекты — каждую функцию можно включать отдельно.",
+    "Pop-up palette" to "Всплывающая палитра",
+    "A ring of your recent colours and brushes that opens where the pen is: set a pen button to Pop-up palette in Prefs, Pen buttons, then tap a colour or a brush to take it." to "Кольцо последних цветов и кистей открывается рядом с пером. Назначьте кнопку пера на «Всплывающую палитру» в разделе «Кнопки пера», затем коснитесь цвета или кисти, чтобы выбрать их.",
+    "Infinite Plugins" to "Дополнительные плагины",
+    "Lasso fill, a paper for each artwork, the Solo and Trace layer views, filter layers and colour panel extras, each with a switch of its own." to "Заливка лассо, бумага для каждой работы, режимы изолированного просмотра и просмотра контуров, фильтрующие слои и дополнительные функции панели цветов — каждая функция включается отдельно.",
+    "Interface look" to "Внешний вид интерфейса",
+    "The interface's size, colour and notices, its sliders, the area round the canvas and coloured brush previews, each with a switch of its own." to "Размер, цвет и уведомления интерфейса, внешний вид ползунков, область вокруг холста и цветные эскизы кистей — каждая функция включается отдельно.",
+    "Brush extras" to "Дополнения для кистей",
+    "Randomise in the brush studio, a sound as you draw, a pressure for your finger, strokes moved off the pen tip and QuickShape curves, each with a switch of its own." to "Случайная настройка кисти в Студии кистей, звуки рисования, нажим пальцем, смещение штриха относительно наконечника и кривые автофигур — каждая функция включается отдельно.",
+    "Colour tools" to "Инструменты цвета",
+    "A colour triangle in Classic, colour labels on layers and ColorDrop tools, each with a switch of its own." to "Цветовой треугольник в режиме «Классика», цветовые метки слоёв и инструменты ColorDrop — каждая функция включается отдельно.",
+    "Edit layout" to "Настройка расположения",
+    "Panels that float, snap to the edges and to each other, fold to a tab and make room for the canvas, and bars you move anywhere, kept for each way the screen turns." to "Плавающие панели, привязка к краям и друг к другу, сворачивание во вкладку и освобождение места для холста; панели можно перемещать в любом месте. Расположение сохраняется отдельно для каждой ориентации экрана.",
+    "Turn Liquify with the pen" to "Управлять пластикой вращением пера",
+    "Rolling the pen's barrel turns Liquify's twirl" to "Вращение пера вокруг оси изменяет завихрение инструмента «Пластика».",
+    "Pen buttons" to "Кнопки пера",
+    "Share Log" to "Поделиться журналом",
 )
 
 internal fun languageCatalog(): List<String> = russianUi.keys.sorted()
+
+internal fun builtInRussianUiStrings(): Map<String, String> = russianUi
 
 private val artworkCount = Regex("""^([0-9]+) artworks$""")
 private val quickMenuName = Regex("""^QuickMenu ([0-9]+)$""")
@@ -1427,6 +1489,11 @@ private val layerSetCount = Regex("""^([0-9]+) of ([0-9]+)$""")
 
 internal fun localizeUiText(source: String): String {
     LanguagePacks.override(source)?.takeIf { it != source }?.let { return it }
+    // This final Compose boundary only adds the Russian overlay. It must not turn a deliberately
+    // selected English (or another locale) into Russian.
+    if (LanguagePacks.currentId() != "builtin:ru" ||
+        io.github.artcraftandroid.procraft.languageShown().firstOrNull()?.substringBefore('-') != "ru"
+    ) return source
     russianUi[source]?.let { return it }
     if (source == source.uppercase()) {
         russianUi.entries.firstOrNull { it.key.uppercase() == source }?.let { return it.value }
@@ -1564,7 +1631,9 @@ internal fun Text(
     onTextLayout: (TextLayoutResult) -> Unit = {},
     style: TextStyle = LocalTextStyle.current,
 ) {
-    val localizedText = remember(text, LanguagePacks.revision) { localizeUiText(text) }
+    val localizedText = remember(text, LanguagePacks.revision, io.github.artcraftandroid.procraft.languageShown()) {
+        localizeUiText(text)
+    }
     val isRtl = remember(LanguagePacks.revision) {
         LanguagePacks.isRtlLocale(LanguagePacks.currentLocale())
     }

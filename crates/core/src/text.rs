@@ -174,6 +174,8 @@ impl From<TextInfo> for LayerText {
             origin: [t.x, t.y],
             width: t.width,
             runs: t.runs.into_iter().map(TextRun::from).collect(),
+            // (where a transform has the text is its layer's: kept by those changing it)
+            transform: procraft_engine::document::TEXT_UNMOVED,
         }
     }
 }
@@ -187,6 +189,25 @@ const TEXT_STEPS_KEPT: usize = 256;
 pub enum TextSide {
     Left,
     Right,
+}
+
+/// What a drag takes of the letters chosen: the handle at their start (on its line's top) or at
+/// their end (on its line's foot), or with none chosen the caret's line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum TextHandle {
+    Start,
+    End,
+    Caret,
+}
+
+/// What a press takes of the text being edited: a handle of the letters chosen (or the caret), a
+/// side's dot, the text itself, or nothing of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum TextPress {
+    Handle { handle: TextHandle },
+    Side { side: TextSide },
+    Text,
+    Outside,
 }
 
 /// The name of a change to the box's width, undone inside the edit.
@@ -203,6 +224,7 @@ pub(crate) struct TextEdit {
     steps: Vec<WidthStep>,
     undone: Vec<WidthStep>,
     side: Option<SideDrag>,
+    handle: Option<HandleDrag>,
     typing: Typing,
 }
 
@@ -232,6 +254,36 @@ struct SideDrag {
     kept: f32,
 }
 
+/// A handle being dragged: which, how far from the point pressed to the middle of the line it
+/// stands on (the text's own space: the letters are found from there, not under the finger), and
+/// the end of the letters chosen that stays.
+#[derive(Clone, Copy, Debug)]
+struct HandleDrag {
+    handle: TextHandle,
+    off: Vec2,
+    fixed: usize,
+}
+
+/// The caret's line at place `index` of `info`: its top and foot, in the text's own space.
+fn caret_line(info: &TextInfo, index: usize) -> Option<(Vec2, Vec2)> {
+    let [x, top, foot] = <[f32; 3]>::try_from(crate::text_draw::text_caret(info.clone(), index as u32)).ok()?;
+    Some((Vec2::new(x, top), Vec2::new(x, foot)))
+}
+
+/// How far `p` is from the line between `a` and `b`.
+fn off_line(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let (along, to) = (b - a, p - a);
+    let long = along.x * along.x + along.y * along.y;
+    let t = if long > 0.0 { ((to.x * along.x + to.y * along.y) / long).clamp(0.0, 1.0) } else { 0.0 };
+    p.distance(Vec2::new(a.x + along.x * t, a.y + along.y * t))
+}
+
+/// How the text being edited's own space lies on the window: where a transform has it, then
+/// through the view.
+fn text_on_window(st: &State, layer: LayerId) -> Affine {
+    text_matrix(st, layer).then(st.view.map_or(Affine::IDENTITY, |v| v.to_screen()))
+}
+
 /// Window pixel (`x`, `y`) on the canvas, through the view (as [`CanvasSession::view_matrix`]
 /// gives it).
 fn on_canvas(st: &State, x: f32, y: f32) -> Option<Vec2> {
@@ -239,17 +291,38 @@ fn on_canvas(st: &State, x: f32, y: f32) -> Option<Vec2> {
     m.inverse().map(|m| m.apply(Vec2::new(x, y))).filter(|p| p.is_finite())
 }
 
+/// How text layer `layer`'s own space (where its box and letters are laid out) lies on the
+/// canvas: as a transform left it, still text; the identity for text never turned or scaled, or
+/// another layer.
+pub(crate) fn text_matrix(st: &State, layer: LayerId) -> Affine {
+    st.doc.layer(layer).and_then(|l| l.text.as_ref()).map_or(Affine::IDENTITY, LayerText::matrix)
+}
+
+/// Canvas point `p` in text layer `layer`'s own space.
+fn into_text(st: &State, layer: LayerId, p: Vec2) -> Option<Vec2> {
+    text_matrix(st, layer).inverse().map(|m| m.apply(p)).filter(|p| p.is_finite())
+}
+
+/// Window pixel (`x`, `y`) in the own space of the text being edited (through the view, then back
+/// through where a transform has the text).
+fn on_text(st: &State, x: f32, y: f32) -> Option<Vec2> {
+    let layer = st.text_edit.as_ref()?.layer;
+    into_text(st, layer, on_canvas(st, x, y)?)
+}
+
 /// The text layer a touch on a text layer that lifted at window pixel (`x`, `y`) edits: the
 /// current layer, when its text's box holds the point; else the top layer shown whose text's box
 /// holds it; none when no text is there.
 pub(crate) fn text_under(st: &State, x: f32, y: f32) -> Option<LayerId> {
-    let p = on_canvas(st, x, y)?;
+    let at = on_canvas(st, x, y)?;
     let holds = |id: LayerId| {
         let Some(text) = st.doc.layer(id).and_then(|l| l.text.as_ref()) else { return false };
         let Ok([left, top, width, height]) = <[f32; 4]>::try_from(crate::text_draw::text_box(TextInfo::from(text)))
         else {
             return false;
         };
+        // in the text's own space: its box turned and scaled with it
+        let Some(p) = into_text(st, id, at) else { return false };
         p.x >= left && p.x <= left + width && p.y >= top && p.y <= top + height
     };
     let current = st.doc.current();
@@ -346,7 +419,8 @@ impl CanvasSession {
         // all of it chosen as it begins; what is typed takes the colour chosen now
         let count = st.doc.layer(layer).and_then(|l| l.text.as_ref()).map_or(0, |t| t.text.chars().count());
         let typing = Typing { chosen: (0, count), picked: None, colour: Some(st.color) };
-        st.text_edit = Some(TextEdit { layer, before, steps: Vec::new(), undone: Vec::new(), side: None, typing });
+        st.text_edit =
+            Some(TextEdit { layer, before, steps: Vec::new(), undone: Vec::new(), side: None, handle: None, typing });
         // a new layer is clear: its first drawing needn't wipe the rest of it
         st.text_drawn = id.is_none().then_some(IRect::EMPTY);
         st.revision += 1;
@@ -366,6 +440,8 @@ impl CanvasSession {
         let layer = edit.layer;
         let mut before = st.doc.layer(layer)?.text.clone()?;
         let mut now = LayerText::from(info);
+        // where a transform has it stays
+        now.transform = before.transform;
         if now.text != before.text {
             // text of one look given another with its words: what it had takes that look too
             if before.runs.is_empty() && now.runs.is_empty() {
@@ -394,16 +470,18 @@ impl CanvasSession {
     }
 
     /// The letters chosen by `taps` quick taps at canvas point (`x`, `y`) on the text being
-    /// edited: one puts the caret at the place nearest it, two choose the word there (the letters
-    /// between spaces), three all of it. They are what is chosen from then on (as
-    /// [`CanvasSession::text_select`] tells): first and last, as the core counts. None when no text
-    /// is being edited, or for vertical text.
+    /// edited (turned and scaled with it, where a transform has it): one puts the caret at the
+    /// place nearest it, two choose the word there (the letters between spaces), three all of it.
+    /// They are what is chosen from then on (as [`CanvasSession::text_select`] tells): first and
+    /// last, as the core counts. None when no text is being edited, or for vertical text.
     pub fn text_tap(&self, x: f32, y: f32, taps: u32) -> Option<Vec<u32>> {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        let layer = st.text_edit.as_ref()?.layer;
+        let p = into_text(st, layer, Vec2::new(x, y))?;
         let edit = st.text_edit.as_mut()?;
         let info = TextInfo::from(st.doc.layer(edit.layer)?.text.as_ref()?);
-        let at = crate::text_draw::index_at(&info, x, y)?;
+        let at = crate::text_draw::index_at(&info, p.x, p.y)?;
         let (start, end) = match taps {
             0 | 1 => (at, at),
             2 => crate::text_draw::word_at(&info.text, at),
@@ -523,7 +601,7 @@ impl CanvasSession {
     /// text edit, its layer still text. None while text is being edited.
     pub fn text_undo_layer(&self) -> Option<u64> {
         let st = self.shared.lock();
-        if st.text_edit.is_some() {
+        if st.text_edit.is_some() || st.editor_open() {
             return None;
         }
         let step = st.canvas.as_ref()?.undo_step()?;
@@ -535,6 +613,9 @@ impl CanvasSession {
     /// the redo it is edited again.
     pub fn text_redo_layer(&self) -> Option<u64> {
         let st = self.shared.lock();
+        if st.editor_open() {
+            return None;
+        }
         let step = st.canvas.as_ref()?.redo_step()?;
         st.text_steps.iter().rev().find(|(s, _)| *s == step).map(|(_, l)| l.0)
     }
@@ -547,17 +628,138 @@ impl CanvasSession {
     /// The side of the text box being edited whose dot is within `reach` window pixels of window
     /// pixel (`x`, `y`), the nearer if both are; none when no text is being edited.
     pub fn text_side_at(&self, x: f32, y: f32, reach: f32) -> Option<TextSide> {
+        self.text_side_off(x, y).filter(|(_, d)| *d <= reach).map(|(side, _)| side)
+    }
+
+    /// What of the letters chosen in the text being edited a press at window pixel (`x`, `y`)
+    /// takes, before the box itself: the nearer of their two handles within `reach` window pixels
+    /// (whatever the zoom; their dots' middles stand `dot` beyond their lines' ends), or with none
+    /// chosen the caret, by its line. None when a side's dot within `side_reach` is nearer (see
+    /// [`CanvasSession::text_side_at`]), when no text is being edited, or for vertical text, which
+    /// shows neither. The caret takes at most a quarter of the box either way, so that small text
+    /// can still be moved by the rest of it.
+    pub fn text_handle_at(&self, x: f32, y: f32, reach: f32, side_reach: f32, dot: f32) -> Option<TextHandle> {
+        let side = self.text_side_off(x, y).map(|(_, d)| d).filter(|d| *d <= side_reach);
         let st = self.shared.lock();
-        let (_, info) = edited(&st)?;
-        let m = st.view.map_or(Affine::IDENTITY, |v| v.to_screen());
-        let [left, top, width, height] = <[f32; 4]>::try_from(crate::text_draw::text_box(info)).ok()?;
+        let (layer, info) = edited(&st)?;
+        let m = text_on_window(&st, layer);
         let at = Vec2::new(x, y);
-        [(TextSide::Left, left), (TextSide::Right, left + width)]
-            .into_iter()
-            .map(|(side, sx)| (side, m.apply(Vec2::new(sx, top + height / 2.0)).distance(at)))
-            .filter(|(_, d)| *d <= reach)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(side, _)| side)
+        let count = info.text.chars().count();
+        let (start, end) = st.text_edit.as_ref()?.typing.chosen;
+        let (start, end) = (start.min(count), end.min(count));
+        let line = |i: usize| caret_line(&info, i).map(|(top, foot)| (m.apply(top), m.apply(foot)));
+        if start == end {
+            let (top, foot) = line(start)?;
+            let wide = crate::text_draw::text_box(info.clone()).get(2).copied()? * m.a.hypot(m.b);
+            let off = off_line(at, top, foot);
+            // on a side's dot (the caret's line runs through it at a line's end) the side is meant
+            return (off <= reach.min(wide / 4.0) && side.is_none_or(|d| off + side_reach / 2.0 < d))
+                .then_some(TextHandle::Caret);
+        }
+        // a dot stands past its line's end, on along the line
+        let past = |from: Vec2, to: Vec2| {
+            let long = from.distance(to);
+            if long > 0.0 { to + (to - from) * (dot / long) } else { to }
+        };
+        let ((start_top, start_foot), (end_top, end_foot)) = (line(start)?, line(end)?);
+        let (to_start, to_end) = (at.distance(past(start_foot, start_top)), at.distance(past(end_top, end_foot)));
+        let (handle, off) = if to_start < to_end { (TextHandle::Start, to_start) } else { (TextHandle::End, to_end) };
+        (off <= reach && side.is_none_or(|d| off <= d)).then_some(handle)
+    }
+
+    /// What a press at window pixel (`x`, `y`) takes of the text being edited: a handle or the caret
+    /// (see [`CanvasSession::text_handle_at`], whose `reach`, `side_reach` and `dot` these are), else
+    /// a side's dot (see [`CanvasSession::text_side_at`]), else the text, anywhere in the smallest
+    /// upright rectangle round its box on the window. Outside when no text is being edited.
+    pub fn text_press_at(&self, x: f32, y: f32, reach: f32, side_reach: f32, dot: f32) -> TextPress {
+        if let Some(handle) = self.text_handle_at(x, y, reach, side_reach, dot) {
+            return TextPress::Handle { handle };
+        }
+        if let Some(side) = self.text_side_at(x, y, side_reach) {
+            return TextPress::Side { side };
+        }
+        let st = self.shared.lock();
+        let Some((layer, info)) = edited(&st) else { return TextPress::Outside };
+        let m = text_on_window(&st, layer);
+        let Ok([left, top, w, h]) = <[f32; 4]>::try_from(crate::text_draw::text_box(info)) else {
+            return TextPress::Outside;
+        };
+        let corners =
+            [(left, top), (left + w, top), (left, top + h), (left + w, top + h)].map(|(x, y)| m.apply(Vec2::new(x, y)));
+        let within =
+            |at: f32, of: fn(&Vec2) -> f32| corners.iter().any(|c| of(c) <= at) && corners.iter().any(|c| of(c) >= at);
+        if within(x, |c| c.x) && within(y, |c| c.y) { TextPress::Text } else { TextPress::Outside }
+    }
+
+    /// Starts dragging `handle` of the letters chosen from window pixel (`x`, `y`): it moves as
+    /// far as the drag does, wherever on it the press was. False when no text is being edited, or
+    /// for vertical text.
+    pub fn text_handle_begin(&self, handle: TextHandle, x: f32, y: f32) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        end_side(st);
+        let (Some(from), Some((_, info))) = (on_text(st, x, y), edited(st)) else { return false };
+        let Some(edit) = st.text_edit.as_mut() else { return false };
+        let count = info.text.chars().count();
+        let (start, end) = (edit.typing.chosen.0.min(count), edit.typing.chosen.1.min(count));
+        let (moved, fixed) = if handle == TextHandle::Start { (start, end) } else { (end, start) };
+        let Some((top, foot)) = caret_line(&info, moved) else { return false };
+        let off = Vec2::new((top.x + foot.x) / 2.0 - from.x, (top.y + foot.y) / 2.0 - from.y);
+        edit.handle = Some(HandleDrag { handle, off, fixed });
+        true
+    }
+
+    /// The handle being dragged follows the drag to window pixel (`x`, `y`): the letters now
+    /// chosen, first and last, as the core counts (the caret: the same twice). At least one letter
+    /// stays chosen: a handle stops beside the other. They are what is chosen from then on (as
+    /// [`CanvasSession::text_select`] tells). None when no handle is being dragged.
+    pub fn text_handle_drag(&self, x: f32, y: f32) -> Option<Vec<u32>> {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let HandleDrag { handle, off, fixed } = st.text_edit.as_ref()?.handle?;
+        let p = on_text(st, x, y)?;
+        let (_, info) = edited(st)?;
+        let at = crate::text_draw::index_at(&info, p.x + off.x, p.y + off.y)?;
+        let (start, end) = match handle {
+            TextHandle::Caret => (at, at),
+            TextHandle::Start => (at.min(crate::text_draw::letter_before(&info.text, fixed)), fixed),
+            TextHandle::End => (fixed, at.max(crate::text_draw::letter_after(&info.text, fixed))),
+        };
+        st.text_edit.as_mut()?.typing.choose(start, end);
+        Some(vec![start as u32, end as u32])
+    }
+
+    /// Keeps the text being edited in sight between window pixels `top` and `bottom` down (under
+    /// the bar above, over the keyboard or the sheet below): where its box goes below `bottom` the
+    /// canvas moves up until it doesn't, or, for a box taller than the room, until the line the
+    /// letters chosen end on is over it. Never down, and never further than that. Whether the view
+    /// moved.
+    pub fn text_keep_in_sight(&self, top: f32, bottom: f32) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let Some((layer, info)) = edited(st) else { return false };
+        let m = text_on_window(st, layer);
+        let Ok([x, y, w, h]) = <[f32; 4]>::try_from(crate::text_draw::text_box(info.clone())) else { return false };
+        // how high and low on the window these points lie
+        let span = |points: &[Vec2]| {
+            points.iter().map(|p| m.apply(*p).y).fold((f32::MAX, f32::MIN), |(a, b), y| (a.min(y), b.max(y)))
+        };
+        let (box_top, box_foot) = span(&[(x, y), (x + w, y), (x, y + h), (x + w, y + h)].map(|(x, y)| Vec2::new(x, y)));
+        let room = bottom - top;
+        let last = st.text_edit.as_ref().map_or(0, |e| e.typing.chosen.1);
+        let foot = match caret_line(&info, last) {
+            Some((a, b)) if box_foot - box_top > room => span(&[a, b]).1,
+            _ => box_foot,
+        };
+        let up = foot - bottom;
+        if !up.is_finite() || room <= 0.0 || up < 0.5 {
+            return false;
+        }
+        let Some(view) = st.view.as_mut() else { return false };
+        view.gesture(Vec2::new(0.0, 0.0), Vec2::new(0.0, -up), 1.0, 0.0);
+        st.view_motion = None;
+        self.shared.frame(st);
+        true
     }
 
     /// Starts dragging `side` of the text box being edited from window pixel (`x`, `y`): the side
@@ -567,7 +769,7 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         end_side(st);
-        let (Some(from), Some((_, info))) = (on_canvas(st, x, y), edited(st)) else { return false };
+        let (Some(from), Some((_, info))) = (on_text(st, x, y), edited(st)) else { return false };
         let laid = crate::text_draw::text_box(info.clone()).get(2).copied().unwrap_or(info.width);
         let Some(edit) = st.text_edit.as_mut() else { return false };
         edit.side = Some(SideDrag { side, from, x: info.x, laid, kept: info.width });
@@ -581,9 +783,9 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let drag = st.text_edit.as_ref()?.side?;
-        let to = on_canvas(st, x, y)?;
+        let to = on_text(st, x, y)?;
         let (layer, mut info) = edited(st)?;
-        // along the box's own axis: the canvas's across, the box upright on it
+        // along the box's own axis: across the text's own space, the box upright in it
         let moved = (to.x - drag.from.x).clamp(-1.0e6, 1.0e6);
         let narrowest = (info.size * NARROWEST).min(drag.laid).max(1.0);
         let (left, right) = (drag.x, drag.x + drag.laid);
@@ -594,7 +796,11 @@ impl CanvasSession {
                 (info.x, info.width) = (x, right - x);
             }
         }
-        if st.doc.set_text(layer, info.into()) {
+        let mut now = LayerText::from(info);
+        // where a transform has it stays
+        let m = text_matrix(st, layer);
+        now.transform = [m.a, m.b, m.c, m.d, m.e, m.f];
+        if st.doc.set_text(layer, now) {
             st.revision += 1;
         }
         edited(st).map(|(_, now)| now)
@@ -621,6 +827,16 @@ impl CanvasSession {
     pub fn layer_text(&self, id: u64) -> Option<TextInfo> {
         let st = self.shared.lock();
         st.doc.layer(LayerId(id))?.text.as_ref().map(TextInfo::from)
+    }
+
+    /// How text layer `id`'s own space lies on the canvas, as six numbers `[a, b, c, d, e, f]`
+    /// (as [`CanvasSession::view_matrix`] has them): a point (x, y) of its box, its caret and its
+    /// letters chosen (as [`crate::text_box`], [`crate::text_caret`] and [`crate::draw_chosen_text`]
+    /// give them) is at canvas pixel (a·x + c·y + e, b·x + d·y + f). The identity until a transform
+    /// turns or scales it (it stays text), and for another layer.
+    pub fn text_matrix(&self, id: u64) -> Vec<f32> {
+        let m = text_matrix(&self.shared.lock(), LayerId(id));
+        vec![m.a, m.b, m.c, m.d, m.e, m.f]
     }
 
     /// Makes text layer `id` an ordinary layer, its pixels kept, as one undo step.
@@ -650,6 +866,20 @@ impl CanvasSession {
         self.text_restyle(start as u32, end as u32, TextStyleChange::Colour { r, g, b }).is_some()
     }
 
+    /// The side of the text box being edited whose dot is nearer window pixel (`x`, `y`), and how
+    /// far that is (window pixels); none when no text is being edited.
+    fn text_side_off(&self, x: f32, y: f32) -> Option<(TextSide, f32)> {
+        let st = self.shared.lock();
+        let (layer, info) = edited(&st)?;
+        let m = text_on_window(&st, layer);
+        let [left, top, width, height] = <[f32; 4]>::try_from(crate::text_draw::text_box(info)).ok()?;
+        let at = Vec2::new(x, y);
+        [(TextSide::Left, left), (TextSide::Right, left + width)]
+            .into_iter()
+            .map(|(side, sx)| (side, m.apply(Vec2::new(sx, top + height / 2.0)).distance(at)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
     /// A width change inside the edit undone (`undo`) or redone: the side it moved goes back (or
     /// again) by as much, wherever the text has since been moved.
     fn text_box_step(&self, undo: bool) -> Option<String> {
@@ -676,6 +906,8 @@ impl CanvasSession {
 pub struct TextDraw {
     layer: LayerId,
     info: TextInfo,
+    /// Where a transform has the text on the canvas.
+    matrix: Affine,
     region: IRect,
 }
 
@@ -690,8 +922,11 @@ impl TextDraw {
     /// The letters drawn over transparency within the region (the slow part).
     pub fn draw(self) -> TextDrawn {
         let region = self.region;
-        let pixels =
-            if region.is_empty() { Vec::new() } else { crate::text_draw::draw_text_within(&self.info, region) };
+        let pixels = if region.is_empty() {
+            Vec::new()
+        } else {
+            crate::text_draw::draw_text_within(&self.info, self.matrix, region)
+        };
         let painted = crate::layer_ops::painted_rect(&pixels, region.width())
             .map(|r| IRect::new(r.x0 + region.x0, r.y0 + region.y0, r.x1 + region.x0, r.y1 + region.y0));
         TextDrawn { job: self, pixels, painted }
@@ -705,9 +940,11 @@ impl CanvasSession {
     pub fn text_draw_start(&self) -> Option<TextDraw> {
         let st = self.shared.lock();
         let (layer, info) = edited(&st)?;
+        let matrix = text_matrix(&st, layer);
         let full = IRect::from_size(st.doc.width(), st.doc.height());
-        let region = st.text_drawn.map_or(full, |d| d.union(crate::text_draw::text_reach(&info))).intersect(full);
-        Some(TextDraw { layer, info, region })
+        let reach = crate::text_draw::text_reach_on_canvas(&info, matrix);
+        let region = st.text_drawn.map_or(full, |d| d.union(reach)).intersect(full);
+        Some(TextDraw { layer, info, matrix, region })
     }
 
     /// Puts a drawing into its layer, unless the text changed since it began (a newer one follows)
@@ -735,15 +972,16 @@ impl CanvasSession {
 
 #[cfg(test)]
 mod tests {
-    use procraft_engine::geom::Affine;
+    use procraft_engine::geom::{Affine, IRect, Vec2};
     use procraft_engine::view::View;
     use procraft_gpu::Gpu;
 
     use procraft_engine::document::{LayerText, TextRun};
 
-    use super::{TextAlignment, TextInfo, TextSide};
+    use super::{TextAlignment, TextInfo, TextPress, TextSide};
     use crate::CanvasSession;
     use crate::TextStyleChange;
+    use crate::{TextHandle, TransformHandle};
 
     /// A session on a headless GPU, its canvas shown through `view`; none without a GPU.
     fn session(view: Affine) -> Option<std::sync::Arc<CanvasSession>> {
@@ -871,6 +1109,192 @@ mod tests {
         assert!(!s.text_side_begin(TextSide::Left, 0.0, 0.0));
         assert_eq!(s.text_side_drag(10.0, 0.0), None);
         assert_eq!(s.text_side_at(0.0, 0.0, 1.0e6), None);
+    }
+
+    /// Where the handles of characters `a`..`b` of `info` stand on the window through `m`: the
+    /// first's line's top, the last's line's foot.
+    fn dots(info: &TextInfo, m: Affine, a: u32, b: u32) -> (Vec2, Vec2) {
+        let (first, last) = (crate::text_caret(info.clone(), a), crate::text_caret(info.clone(), b));
+        (m.apply(Vec2::new(first[0], first[1])), m.apply(Vec2::new(last[0], last[2])))
+    }
+
+    #[test]
+    fn a_handle_of_the_letters_chosen_is_taken_before_the_box_at_any_zoom() {
+        crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        let (sin, cos) = 0.6f32.sin_cos();
+        let turned = |z: f32| Affine { a: z * cos, b: z * sin, c: -z * sin, d: z * cos, e: 300.0, f: 20.0 };
+        let plain = |z: f32| Affine { a: z, b: 0.0, c: 0.0, d: z, e: 0.0, f: 0.0 };
+        for view in [plain(1.0), plain(0.4), plain(6.0), turned(3.0), turned(0.5)] {
+            let Some(s) = session(view) else { return };
+            let id = s.text_begin(None, TextInfo { size: 40.0, width: 0.0, ..text("some words here") }).unwrap();
+            let info = s.layer_text(id).unwrap();
+            // a word, and a letter alone
+            for (a, b) in [(5, 10), (6, 7)] {
+                s.text_select(a, b);
+                let (first, last) = dots(&info, view, a, b);
+                // the finger off the dot, by less than its reach: outwards, where nothing else is
+                let out = (last - first) * (1.0 / last.distance(first));
+                assert_eq!(s.text_handle_at(first.x, first.y, 22.0, 20.0, 0.0), Some(TextHandle::Start), "{view:?}");
+                assert_eq!(s.text_handle_at(last.x, last.y, 22.0, 20.0, 0.0), Some(TextHandle::End), "{view:?}");
+                let near = last + out * 21.0;
+                assert_eq!(s.text_handle_at(near.x, near.y, 22.0, 20.0, 0.0), Some(TextHandle::End), "{view:?}");
+                // further than a finger's reach on the window, whatever the zoom: not taken
+                let far = last + out * 23.0;
+                assert_eq!(s.text_handle_at(far.x, far.y, 22.0, 20.0, 0.0), None, "{view:?}");
+            }
+            // vertical text shows no handles
+            s.set_text(TextInfo { vertical: true, ..info.clone() }).unwrap();
+            let (first, _) = dots(&info, view, 6, 7);
+            assert_eq!(s.text_handle_at(first.x, first.y, 22.0, 20.0, 0.0), None);
+            s.text_end(true);
+            assert_eq!(s.text_handle_at(first.x, first.y, 22.0, 20.0, 0.0), None);
+        }
+    }
+
+    #[test]
+    fn a_handle_dragged_moves_its_end_as_far_as_the_finger_and_stops_at_the_other() {
+        crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        let view = Affine { a: 0.0, b: 2.0, c: -2.0, d: 0.0, e: 700.0, f: 10.0 };
+        let Some(s) = session(view) else { return };
+        let id = s.text_begin(None, TextInfo { size: 30.0, width: 0.0, ..text("one two\nthree e\u{301}") }).unwrap();
+        let info = s.layer_text(id).unwrap();
+        s.text_select(4, 7);
+        let ((_, last), off) = (dots(&info, view, 4, 7), Vec2::new(9.0, -12.0));
+        // pressed beside the dot: the press alone changes nothing
+        let press = last + off;
+        assert!(s.text_handle_begin(TextHandle::End, press.x, press.y));
+        assert_eq!(s.text_handle_drag(press.x, press.y), Some(vec![4, 7]));
+        // to each place after the start, on the next line too: the same way off the dot
+        for i in [5, 6, 10, 13] {
+            let to = dots(&info, view, 4, i).1 + off;
+            assert_eq!(s.text_handle_drag(to.x, to.y), Some(vec![4, i]), "{i}");
+        }
+        // past the start it keeps a letter; the box hasn't moved
+        let to = dots(&info, view, 4, 0).1 + off;
+        assert_eq!(s.text_handle_drag(to.x, to.y), Some(vec![4, 5]));
+        assert_eq!(s.layer_text(id).unwrap(), info);
+        // what is chosen is what a look picked changes
+        assert_eq!(s.text_look(4, 5).map(|l| l.len), Some(1));
+        // the start, past the end: a whole letter kept, one made of two characters too
+        s.text_select(8, 16);
+        let first = dots(&info, view, 8, 16).0;
+        assert!(s.text_handle_begin(TextHandle::Start, first.x, first.y));
+        assert_eq!(s.text_handle_drag(first.x, first.y + 4000.0), Some(vec![14, 16]));
+        // the caret goes where it is dragged
+        s.text_select(2, 2);
+        let caret = dots(&info, view, 2, 2).0;
+        assert!(s.text_handle_begin(TextHandle::Caret, caret.x, caret.y));
+        let to = dots(&info, view, 6, 6).0;
+        assert_eq!(s.text_handle_drag(to.x, to.y), Some(vec![6, 6]));
+        s.text_end(true);
+        assert!(!s.text_handle_begin(TextHandle::Caret, 0.0, 0.0));
+        assert_eq!(s.text_handle_drag(0.0, 0.0), None);
+    }
+
+    #[test]
+    fn a_handle_a_sides_dot_and_the_box_each_keep_their_own_place() {
+        crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        let Some(s) = session(Affine::IDENTITY) else { return };
+        let id = s.text_begin(None, TextInfo { size: 40.0, width: 0.0, ..text("some words here") }).unwrap();
+        let info = s.layer_text(id).unwrap();
+        let [x, y, w, h] = crate::text_box(info.clone())[..] else { panic!() };
+        let at = |s: &CanvasSession, x: f32, y: f32| s.text_handle_at(x, y, 22.0, 20.0, 0.0);
+        // all of it chosen: the left side's dot is right under the start's
+        assert_eq!(at(&s, x, y + 2.0), Some(TextHandle::Start));
+        // between them, in reach of both, the nearer is taken
+        let between = y + h / 2.0 - 8.0;
+        assert!(between - y < 22.0, "the start's in reach there too: {h}");
+        assert_eq!(at(&s, x, between), None, "the side's");
+        assert_eq!(at(&s, x, y + 8.0), Some(TextHandle::Start));
+        assert_eq!(s.text_side_at(x, y + h / 2.0 - 2.0, 20.0), Some(TextSide::Left));
+        assert_eq!(at(&s, x + w / 2.0, y + h / 2.0), None, "the box's");
+        // the caret by its line; elsewhere the box
+        s.text_select(5, 5);
+        let caret = crate::text_caret(info.clone(), 5);
+        assert_eq!(at(&s, caret[0] + 10.0, caret[1] + 5.0), Some(TextHandle::Caret));
+        assert_eq!(at(&s, caret[0] + 40.0, caret[1] + 5.0), None);
+        // at the text's end the side's dot wins on the dot
+        s.text_select(15, 15);
+        assert_eq!(at(&s, x + w, y + h / 2.0), None);
+        // small text with the caret in it still moves by the rest of it
+        let small = s.set_text(TextInfo { size: 8.0, ..info }).unwrap();
+        s.text_select(2, 2);
+        let (caret, w) = (crate::text_caret(small.clone(), 2), crate::text_box(small)[2]);
+        assert!(w < 88.0);
+        assert_eq!(at(&s, caret[0], caret[1]), Some(TextHandle::Caret));
+        assert_eq!(at(&s, caret[0] + w / 4.0 + 1.0, caret[1]), None);
+        s.text_end(true);
+    }
+
+    #[test]
+    fn a_press_takes_a_handle_a_side_the_text_or_nothing_of_it() {
+        crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        // shown half as large and turned a quarter: canvas (x, y) at window (300 - y / 2, x / 2)
+        let view = Affine { a: 0.0, b: 0.5, c: -0.5, d: 0.0, e: 300.0, f: 0.0 };
+        let Some(s) = session(view) else { return };
+        let press = |p: Vec2| s.text_press_at(p.x, p.y, 22.0, 20.0, 0.0);
+        assert_eq!(press(Vec2::new(200.0, 100.0)), TextPress::Outside, "none edited");
+        let id = s.text_begin(None, TextInfo { size: 60.0, width: 0.0, ..text("some words here") }).unwrap();
+        s.text_select(5, 10);
+        let info = s.layer_text(id).unwrap();
+        let [x, y, w, h] = crate::text_box(info.clone())[..] else { panic!() };
+        let (first, last) = dots(&info, view, 5, 10);
+        let on = |x: f32, y: f32| view.apply(Vec2::new(x, y));
+        assert_eq!(press(first), TextPress::Handle { handle: TextHandle::Start });
+        assert_eq!(press(last), TextPress::Handle { handle: TextHandle::End });
+        assert_eq!(press(on(x, y + h / 2.0)), TextPress::Side { side: TextSide::Left });
+        assert_eq!(press(on(x + w, y + h / 2.0)), TextPress::Side { side: TextSide::Right });
+        assert_eq!(press(on(x + 60.0, y + h - 4.0)), TextPress::Text);
+        assert_eq!(press(on(x + 60.0, y + h + 60.0)), TextPress::Outside);
+        s.text_end(true);
+    }
+
+    /// A handle's drag, and what an app draws after each move (the box, a caret at each end), lay
+    /// the text out once for all of it, not four times and more for each move.
+    #[test]
+    fn a_handles_drag_lays_the_text_out_no_more_than_once() {
+        crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        let Some(s) = session(Affine::IDENTITY) else { return };
+        let words = "many words that wrap on lines ".repeat(20);
+        let id = s.text_begin(None, TextInfo { size: 12.0, width: 280.0, ..text(&words) }).unwrap();
+        s.text_select(5, 10);
+        let last = dots(&s.layer_text(id).unwrap(), Affine::IDENTITY, 5, 10).1;
+        assert!(s.text_handle_begin(TextHandle::End, last.x, last.y));
+        let moves = 30;
+        let laid = crate::text_draw::layouts_in(|| {
+            for i in 0..moves {
+                let chosen = s.text_handle_drag(last.x + i as f32 * 3.0, last.y + i as f32).unwrap();
+                let info = s.layer_text(id).unwrap();
+                crate::text_box(info.clone());
+                chosen.iter().for_each(|at| assert_eq!(crate::text_caret(info.clone(), *at).len(), 3));
+            }
+        });
+        assert!(laid <= 1, "{laid} layouts for {moves} moves");
+        s.text_end(true);
+    }
+
+    #[test]
+    fn text_under_the_keyboard_is_brought_over_it() {
+        crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        let Some(s) = session(Affine::IDENTITY) else { return };
+        assert!(!s.text_keep_in_sight(0.0, 100.0));
+        let id = s.text_begin(None, TextInfo { y: 300.0, ..text("low") }).unwrap();
+        let b = crate::text_box(s.layer_text(id).unwrap());
+        // in sight already: nothing moves
+        assert!(!s.text_keep_in_sight(40.0, 390.0));
+        assert!(s.text_keep_in_sight(40.0, 200.0));
+        let m = s.view_matrix();
+        assert!((m[5] + b[1] + b[3] - 200.0).abs() < 0.01 && m[4] == 0.0 && m[0] == 1.0, "{m:?}");
+        assert!(!s.text_keep_in_sight(40.0, 200.0), "once is enough");
+        // taller than the room: the line the letters chosen end on
+        let tall = s
+            .set_text(TextInfo { text: "a\nb\nc\nd\ne\nf\ng\nh\ni\nj".to_owned(), ..s.layer_text(id).unwrap() })
+            .unwrap();
+        s.text_select(8, 8);
+        let foot = crate::text_caret(tall, 8)[2];
+        assert!(s.text_keep_in_sight(150.0, 200.0));
+        assert!((s.view_matrix()[5] + foot - 200.0).abs() < 0.01);
+        s.text_end(true);
     }
 
     #[test]
@@ -1151,5 +1575,177 @@ mod tests {
         assert_eq!(s.text_tap(110.0, 60.0, 1), None);
         s.text_end(true);
         assert_eq!(s.text_tap(110.0, 60.0, 1), None);
+    }
+
+    /// Text layer `id`'s pixels, all the canvas's work done first.
+    fn layer_pixels(s: &CanvasSession, id: u64) -> Vec<u8> {
+        let mut st = s.shared.lock();
+        st.flush();
+        let gpu = st.gpu.clone().unwrap();
+        st.canvas.as_ref().unwrap().read_layer(&gpu, procraft_engine::document::LayerId(id)).unwrap()
+    }
+
+    /// `text` on a layer of its own, drawn and kept.
+    fn text_layer(s: &CanvasSession, words: &str) -> u64 {
+        let id = s.text_begin(None, TextInfo { size: 40.0, y: 150.0, width: 0.0, ..text(words) }).unwrap();
+        assert!(s.draw_text_into_layer());
+        s.text_end(true);
+        id
+    }
+
+    fn matrix(m: &[f32]) -> Affine {
+        Affine { a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5] }
+    }
+
+    /// The most two pictures differ by in a channel.
+    fn most_apart(a: &[u8], b: &[u8]) -> u8 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
+    }
+
+    /// "Hello" on a layer of its own, turned a twelfth of a turn and made twice as big by a
+    /// transform: its layer, its map, and its pixels as the first drawing left them.
+    fn turned_hello(s: &CanvasSession) -> (u64, Affine, Vec<u8>) {
+        let id = text_layer(s, "Hello");
+        let first = layer_pixels(s, id);
+        // the transform takes it (it once had to be rasterized first: discord)
+        let b = s.transform_begin().expect("a text layer transforms as it is");
+        s.transform_set_angle(30.0).unwrap();
+        s.transform_set_size(b.width * 2.0, b.height * 2.0).unwrap();
+        assert_eq!(s.transform_end(true), None, "nothing rasterized to tell");
+        (id, matrix(&s.text_matrix(id)), first)
+    }
+
+    #[test]
+    fn text_a_transform_scales_and_turns_stays_text_drawn_sharp_where_it_went() {
+        crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        let Some(s) = session(Affine::IDENTITY) else { return };
+        let (id, m, first) = turned_hello(&s);
+        // still text, carried by a map twice as big and turned a twelfth of a turn
+        let info = s.layer_text(id).expect("still text");
+        assert!((m.a.hypot(m.b) - 2.0).abs() < 0.01, "{m:?}");
+        assert!((m.b.atan2(m.a).to_degrees() - 30.0).abs() < 0.1, "{m:?}");
+        // its letters drawn again where it went, as sharp as text drawn there (not its first
+        // drawing enlarged)
+        let sharp = crate::text_draw::draw_text_within(&info, m, IRect::from_size(400, 400));
+        let now = layer_pixels(&s, id);
+        assert!(most_apart(&now, &sharp) <= 1, "redrawn from its text");
+        assert!(now.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count() > 2000, "its letters show");
+        // undone, as it was (no map); redone, turned again
+        assert!(s.undo().is_some());
+        assert_eq!(s.text_matrix(id), vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(layer_pixels(&s, id), first);
+        assert!(s.redo().is_some());
+        assert_eq!(matrix(&s.text_matrix(id)), m);
+        assert!(most_apart(&layer_pixels(&s, id), &sharp) <= 1);
+    }
+
+    #[test]
+    fn text_a_transform_moves_before_any_font_is_read_keeps_its_letters() {
+        crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        let Some(s) = session(Affine::IDENTITY) else { return };
+        let id = text_layer(&s, "Hello");
+        let covered = |px: &[u8]| px.as_chunks::<4>().0.iter().map(|p| u64::from(p[3])).sum::<u64>();
+        let first = layer_pixels(&s, id);
+        assert!(covered(&first) > 0);
+        // the app started again, its text's fonts not given yet
+        crate::text_draw::NONE_READ.set(true);
+        s.transform_begin().unwrap();
+        s.transform_set_angle(90.0).unwrap();
+        s.transform_end(true);
+        crate::text_draw::NONE_READ.set(false);
+        let now = layer_pixels(&s, id);
+        assert!(now != first, "turned");
+        let (was, is) = (covered(&first), covered(&now));
+        assert!(is.abs_diff(was) * 20 < was, "its letters as the transform left them: {was}, {is}");
+        assert!(s.layer_text(id).is_some(), "still text");
+        assert!((matrix(&s.text_matrix(id)).b.abs() - 1.0).abs() < 0.01);
+        assert!(s.undo().is_some());
+        assert_eq!(layer_pixels(&s, id), first);
+    }
+
+    #[test]
+    fn text_a_transform_turned_is_edited_where_it_is() {
+        crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        let Some(s) = session(Affine::IDENTITY) else { return };
+        let (id, m, _) = turned_hello(&s);
+        // Edit Text after: its words change where it is, turned and scaled with it
+        assert_eq!(s.text_begin(Some(id), s.layer_text(id).unwrap()), Some(id));
+        let more = s.set_text(TextInfo { text: "Hello there".to_owned(), ..s.layer_text(id).unwrap() }).unwrap();
+        assert_eq!(matrix(&s.text_matrix(id)), m, "its map stays as its words change");
+        assert!(s.draw_text_into_layer());
+        // a tap beside a letter (on the canvas, turned with it) puts the caret there
+        for i in [3, 7, 11] {
+            let caret = crate::text_caret(more.clone(), i);
+            let at = m.apply(Vec2::new(caret[0] + 1.0, (caret[1] + caret[2]) / 2.0));
+            assert_eq!(s.text_tap(at.x, at.y, 1), Some(vec![i, i]), "{i}");
+        }
+        let caret = crate::text_caret(more.clone(), 11);
+        // its box's right side is where its map takes it (the view shows the canvas as it is)
+        let side = crate::text_box(more.clone());
+        let right = m.apply(Vec2::new(side[0] + side[2], side[1] + side[3] / 2.0));
+        assert_eq!(s.text_side_at(right.x, right.y, 4.0), Some(TextSide::Right));
+        s.text_end(true);
+        assert_eq!(matrix(&s.text_matrix(id)), m, "its map stays");
+        let edited = crate::text_draw::draw_text_within(&s.layer_text(id).unwrap(), m, IRect::from_size(400, 400));
+        assert!(most_apart(&layer_pixels(&s, id), &edited) <= 1, "drawn where it is");
+        // a touch on its last letter when not editing finds this text, turned as it is (and none
+        // where it would be unturned)
+        let on = m.apply(Vec2::new(caret[0] - 4.0, (caret[1] + caret[2]) / 2.0));
+        let st = s.shared.lock();
+        assert_eq!(super::text_under(&st, on.x, on.y).map(|l| l.0), Some(id));
+        assert_eq!(super::text_under(&st, caret[0] - 4.0, (caret[1] + caret[2]) / 2.0), None);
+    }
+
+    #[test]
+    fn text_a_transform_only_moves_keeps_its_place_as_its_origin() {
+        crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        let Some(s) = session(Affine::IDENTITY) else { return };
+        let id = text_layer(&s, "Moved");
+        let b = s.transform_begin().unwrap();
+        let (cx, cy) = ((b.corners[0] + b.corners[4]) / 2.0, (b.corners[1] + b.corners[5]) / 2.0);
+        s.transform_grab(TransformHandle::Move, cx, cy);
+        s.transform_drag(cx + 30.0, cy + 12.0).unwrap();
+        s.transform_release().unwrap();
+        assert_eq!(s.transform_end(true), None);
+        let t = s.layer_text(id).expect("still text");
+        assert!((t.x - 130.0).abs() < 1e-3 && (t.y - 162.0).abs() < 1e-3, "{} {}", t.x, t.y);
+        assert_eq!(s.text_matrix(id), vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let drawn = crate::text_draw::draw_text_within(&t, Affine::IDENTITY, IRect::from_size(400, 400));
+        assert!(most_apart(&layer_pixels(&s, id), &drawn) <= 1);
+    }
+
+    #[test]
+    fn text_a_transform_distorts_or_cuts_is_rasterized_and_said_once() {
+        crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        let Some(s) = session(Affine::IDENTITY) else { return };
+        let id = text_layer(&s, "Bent");
+        // a corner pulled in Distort: no one map holds it
+        let b = s.transform_begin().unwrap();
+        s.transform_set_kind(crate::TransformKind::Distort);
+        s.transform_grab(TransformHandle::Corner { index: 2 }, b.corners[4], b.corners[5]);
+        s.transform_drag(b.corners[4] + 40.0, b.corners[5] + 25.0).unwrap();
+        s.transform_release().unwrap();
+        assert_eq!(s.transform_end(true).as_deref(), Some("Text Layers Rasterized"));
+        assert!(s.layer_text(id).is_none(), "rasterized as it shows");
+        assert_eq!(s.take_failure(), None, "told once");
+        // undone, text again
+        assert!(s.undo().is_some());
+        assert!(s.layer_text(id).is_some());
+        // Distort only moving it keeps it text
+        s.transform_begin().unwrap();
+        s.transform_set_kind(crate::TransformKind::Distort);
+        s.transform_apply(crate::TransformAction::Rotate45).unwrap();
+        assert_eq!(s.transform_end(true), None);
+        assert!(s.layer_text(id).is_some(), "turned in Distort, still text");
+        // a selection cutting part of it out: rasterized
+        s.transform_set_kind(crate::TransformKind::Freeform);
+        s.select_shape(false, 0.0, 0.0, 400.0, 170.0, crate::SelectionJoin::Add);
+        let b = s.transform_begin().unwrap();
+        s.transform_grab(TransformHandle::Move, b.corners[0] + 2.0, b.corners[1] + 2.0);
+        s.transform_drag(b.corners[0] + 22.0, b.corners[1] + 2.0).unwrap();
+        s.transform_release().unwrap();
+        assert_eq!(s.transform_end(true).as_deref(), Some("Text Layers Rasterized"));
+        assert!(s.layer_text(id).is_none());
     }
 }

@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraft.ui
 
+import androidx.compose.ui.graphics.nativePaint
+
 import io.github.artcraftandroid.procraft.tr
 import android.graphics.BlurMaskFilter
 import androidx.compose.animation.core.Animatable
@@ -54,7 +56,6 @@ import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.rotateRad
@@ -82,7 +83,6 @@ import io.github.artcraftandroid.procraft.core.TransformKind
 import kotlin.math.atan2
 import kotlin.math.roundToInt
 
-internal val NodeBlue = Color(0xFF0171EA)
 private val RotateGreen = Color(0xFF00E607)
 private val RotateLine = Color(0xFF00E400)
 private val TurnOrange = Color(0xFFFEB800)
@@ -90,9 +90,6 @@ private val TurnOrange = Color(0xFFFEB800)
 /** The lines a moved box (or the crop's frame) snapped onto, across the canvas. */
 internal val SnapGuide get() = if (Pc.light) Color(0xFFFF9500) else Color(0xFFFF9F0A)
 private val TurnLine = Color(0xFFFEBF00)
-internal val Dash = Color(0xE6000000)
-internal val DashGap = Color(0xE6FFFFFF)
-private val NodeShadow = Color(0x1F000000)
 private val MeshLine = Color(0xFF8B8B8B)
 
 /** Where a capital's middle sits below the top of its line, as a fraction of the font size. */
@@ -196,7 +193,7 @@ fun TransformOverlay(vm: CanvasViewModel) {
         // the box-turning node is a square, turned with the box
         val k = scale(TransformHandle.TurnBox)
         rotateRad(atan2(shown.up.x, -shown.up.y), turn) {
-            shadow(turn, 5.5.dp.toPx() * k)
+            nodeShadow(turn, 5.5.dp.toPx() * k)
             val outer = 11.dp.toPx() * k
             drawRoundRect(Color.White, turn - Offset(outer / 2, outer / 2), Size(outer, outer), CornerRadius(2.5.dp.toPx() * k))
             val inner = 8.dp.toPx() * k
@@ -244,20 +241,20 @@ private fun WarpOverlay(vm: CanvasViewModel, box: TransformBox) {
     }
 }
 
-/** A node: a coloured dot on a white disc with a faint shadow, [scale] times its size (larger while held). */
-internal fun DrawScope.node(at: Offset, color: Color, scale: Float) {
-    shadow(at, 5.5.dp.toPx() * scale)
-    drawCircle(Color.White, 5.5.dp.toPx() * scale, at)
-    drawCircle(color, 3.5.dp.toPx() * scale, at)
-}
-
-private fun DrawScope.shadow(at: Offset, radius: Float) {
-    drawIntoCanvas { canvas ->
-        val paint = Paint().apply {
-            color = NodeShadow
-            asFrameworkPaint().maskFilter = BlurMaskFilter(1.dp.toPx(), BlurMaskFilter.Blur.NORMAL)
+/**
+ * Tells as the last finger (or the pen, or the mouse's button) on it lifts, whatever took the touch
+ * on it: a slider dragged has its last change by then.
+ */
+@Composable
+internal fun Modifier.onLetGo(act: () -> Unit): Modifier {
+    val now by rememberUpdatedState(act)
+    return pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) {
+                val e = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Final)
+                if (e.type == androidx.compose.ui.input.pointer.PointerEventType.Release && e.changes.none { it.pressed }) now()
+            }
         }
-        canvas.drawCircle(at, radius + 0.5.dp.toPx(), paint)
     }
 }
 
@@ -297,7 +294,7 @@ fun TransformToolbar(vm: CanvasViewModel, screenWidth: Dp, modifier: Modifier = 
             ToolbarButton(PcIcons.Interpolation, interpolationName(vm.interpolation, short = true), active = popup == TransformPopup.INTERPOLATION, width = w, iconSize = 44.dp) {
                 vm.transformPopup = if (popup == TransformPopup.INTERPOLATION) TransformPopup.NONE else TransformPopup.INTERPOLATION
             }
-            ToolbarButton(PcIcons.TransformReset, tr("Reset"), width = w, iconSize = 44.dp) { vm.transformAction(TransformAction.RESET) }
+            ToolbarButton(PcIcons.TransformReset, tr("Reset"), width = w, iconSize = 44.dp, onHold = { vm.resetTransformAndLeave() }) { vm.transformAction(TransformAction.RESET) }
     }
 }
 
@@ -427,6 +424,7 @@ internal fun ToolbarButton(
     width: Dp = ButtonWidth,
     iconSize: Dp = 24.dp,
     labelSize: TextUnit = 12.5.sp,
+    onHold: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val tint = when {
@@ -436,7 +434,12 @@ internal fun ToolbarButton(
     }
     val fit = LocalToolbarFit.current
     val drawn = iconSize * fit.iconScale
-    Box(Modifier.size(width, ButtonHeight).then(if (enabled) Modifier.tap(onClick) else Modifier)) {
+    val touch = when {
+        !enabled -> Modifier
+        onHold != null -> Modifier.tapOrHold(onClick = onClick, onHold = onHold)
+        else -> Modifier.tap(onClick)
+    }
+    Box(Modifier.size(width, ButtonHeight).then(touch)) {
         // icons centred 30 below the top, labels' capitals 50 below it
         Icon(icon, contentDescription = if (fit.names) null else label, tint = tint, modifier = Modifier.align(Alignment.TopCenter).offset(y = 30.dp - drawn / 2).requiredSize(drawn))
         if (fit.names) Text(
@@ -469,7 +472,7 @@ fun TransformPopover(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
     val layout = toolbarLayout(screenWidth, 7, TransformButtonRoomy, TransformIcon, TransformPill)
     val buttonCentre = toolbarButtonCentre(screenWidth, layout, if (popup == TransformPopup.SNAPPING) 0 else 5, 7)
     val left = (buttonCentre - MenuWidth / 2).coerceIn(0.dp, screenWidth - MenuWidth)
-    MenuPopover(buttonCentre - left, left, bottom = toolbarButtonsTop(screenHeight)) {
+    MenuPopover(buttonCentre - left, left, bottom = toolbarButtonsTop(screenHeight), scrolls = true) {
         when (popup) {
             TransformPopup.INTERPOLATION -> InterpolationMenu(vm)
             TransformPopup.SNAPPING -> SnappingMenu(vm)
@@ -478,13 +481,17 @@ fun TransformPopover(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
     }
 }
 
-/** A popover [left] from the screen's left whose arrow points down at its button, the tip at [bottom] from the top. */
+/**
+ * A popover [left] from the screen's left whose arrow points down at its button, the tip at [bottom] from the top. One
+ * that [scrolls] (a list of rows, none of its own that scroll) stands no higher than [MenuTopRoom] from the top and
+ * scrolls in that room: on a phone on its side Liquify's modes and the guide's options ran off the top.
+ */
 @Composable
-internal fun MenuPopover(arrowX: Dp, left: Dp, bottom: Dp, width: Dp = MenuWidth, content: @Composable ColumnScope.() -> Unit) {
+internal fun MenuPopover(arrowX: Dp, left: Dp, bottom: Dp, width: Dp = MenuWidth, scrolls: Boolean = false, content: @Composable ColumnScope.() -> Unit) {
     Box(Modifier.fillMaxSize()) {
         Column(
             Modifier
-                .layoutAbove(left, bottom)
+                .layoutAbove(left, bottom, if (scrolls) MenuTopRoom else null)
                 .width(width)
                 .drawBehind {
                     val arrowH = MenuArrow.toPx()
@@ -502,22 +509,36 @@ internal fun MenuPopover(arrowX: Dp, left: Dp, bottom: Dp, width: Dp = MenuWidth
                     drawIntoCanvas { canvas ->
                         val shadow = Paint().apply {
                             color = Pc.PopoverShadow
-                            asFrameworkPaint().maskFilter = BlurMaskFilter(Pc.PopoverShadowRadius.toPx(), BlurMaskFilter.Blur.NORMAL)
+                            nativePaint.maskFilter = BlurMaskFilter(Pc.PopoverShadowRadius.toPx(), BlurMaskFilter.Blur.NORMAL)
                         }
                         canvas.drawPath(outline, shadow)
                     }
                     drawPath(outline, MenuFill)
                 }
                 .tap {}
-                .padding(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 10.dp + MenuArrow),
+                .then(
+                    if (scrolls) {
+                        // the rows scroll above the arrow
+                        Modifier.padding(bottom = MenuArrow).kineticVerticalScroll(androidx.compose.foundation.rememberScrollState()).padding(10.dp)
+                    } else {
+                        Modifier.padding(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 10.dp + MenuArrow)
+                    },
+                ),
             content = content,
         )
     }
 }
 
-/** Places a node [left] from its parent's left with its bottom edge [bottom] from the parent's top. */
-private fun Modifier.layoutAbove(left: Dp, bottom: Dp): Modifier = layout { measurable, constraints ->
-    val placeable = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0))
+/** How near the top a toolbar's popover may reach: under the top bar. */
+internal val MenuTopRoom = 52.dp
+
+/**
+ * Places a node [left] from its parent's left with its bottom edge [bottom] from the parent's top, no taller than
+ * reaches up to [top] if given.
+ */
+private fun Modifier.layoutAbove(left: Dp, bottom: Dp, top: Dp?): Modifier = layout { measurable, constraints ->
+    val most = if (top == null) constraints.maxHeight else (bottom - top).roundToPx().coerceIn(0, constraints.maxHeight)
+    val placeable = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0, maxHeight = most))
     layout(placeable.width, placeable.height) {
         placeable.place(left.roundToPx(), bottom.roundToPx() - placeable.height)
     }

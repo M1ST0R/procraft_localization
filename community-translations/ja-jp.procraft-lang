@@ -5,7 +5,7 @@
   "name": "日本語",
   "author": "Helga (K_0w0)",
   "app_version": "0.0.7-beta",
-  "catalog_version": "procraft-ui-source-3",
+  "catalog_version": "procraft-ui-source-4",
   "base_locale": "en",
   "strings": {
     "2D Grid": "2D方眼",

@@ -16,6 +16,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.artcraftandroid.procraft.core.CanvasSession
+import io.github.artcraftandroid.procraft.core.TextHandle
 import io.github.artcraftandroid.procraft.core.TextInfo
 import io.github.artcraftandroid.procraft.core.TextRunInfo
 import io.github.artcraftandroid.procraft.core.TextSide
@@ -81,10 +82,22 @@ class PocketTextEdit(private val scope: CoroutineScope, private val app: Applica
 
     val editing: Boolean get() = info != null
 
+    /**
+     * How the text's own space (where its box, caret and letters are laid out) lies on the canvas,
+     * six numbers as the view's: a transform turned or scaled it, still text. The identity for text
+     * never turned.
+     */
+    var matrix by mutableStateOf(listOf(1f, 0f, 0f, 1f, 0f, 0f))
+        private set
+
+    /** The text's own space on the window: its [matrix], then the view [view]. */
+    fun onWindow(view: List<Float>): List<Float> = if (view.size < 6) view else textThenView(matrix, view)
+
     /** Editing [s]'s text [start] (begun in the core already), all of it chosen for typing over. */
     fun begin(s: CanvasSession, start: TextInfo, keyboard: Boolean = true) {
         session = s
         this.keyboard = keyboard
+        matrix = s.editingText()?.let { s.textMatrix(it) }?.takeIf { it.size == 6 } ?: listOf(1f, 0f, 0f, 1f, 0f, 0f)
         info = start
         field = TextFieldValue(start.text, TextRange(0, start.text.length))
         styleOpen = false
@@ -193,22 +206,54 @@ class PocketTextEdit(private val scope: CoroutineScope, private val app: Applica
     }
 
     /**
-     * [taps] quick taps at window pixel [at] (the view [m]): one puts the caret there, two choose
-     * the word, three all of it. Two or three show the edit menu; one at the caret toggles it.
+     * [taps] quick taps at window pixel [at] ([m] the text's own space on the window, see
+     * [onWindow]): one puts the caret there, two choose the word, three all of it. Two or three show
+     * the edit menu; one at the caret toggles it.
      */
     fun tap(at: Offset, taps: Int, m: List<Float>) {
         val s = session ?: return
         val p = windowToCanvas(at.x, at.y, m) ?: return
-        val picked = s.textTap(p.x, p.y, taps.coerceAtLeast(1).toUInt()) ?: return
-        val text = field.text
-        val (a, b) = picked.map { textIndexToUtf16(text, it).toInt() }.takeIf { it.size == 2 } ?: return
-        val same = field.selection == TextRange(a, b)
-        changeField(TextFieldValue(text, TextRange(a, b)))
+        // the core takes it on the canvas, where the text's map has it
+        val t = matrix
+        val c = Offset(t[0] * p.x + t[2] * p.y + t[4], t[1] * p.x + t[3] * p.y + t[5])
+        val picked = s.textTap(c.x, c.y, taps.coerceAtLeast(1).toUInt()) ?: return
+        val before = field.selection
+        choose(picked)
+        val same = field.selection == before
         menu = menuAfterTap(taps, same, menu)
         menuPage = 0
     }
 
-    /** A drag inside the box from window pixel [from] to [to] moves the text. */
+    /** The letters the core has [picked] (first and last) chosen, the field's too. */
+    private fun choose(picked: List<UInt>) {
+        val text = field.text
+        val (a, b) = picked.map { textIndexToUtf16(text, it).toInt() }.takeIf { it.size == 2 } ?: return
+        changeField(TextFieldValue(text, TextRange(a, b)))
+    }
+
+    /**
+     * The handle of the letters chosen (or the caret) a finger at window pixel [p] takes, within
+     * [reach] of it (its dot [dot] past its line's end), unless a side's dot within [sideReach] is
+     * nearer.
+     */
+    fun handleAt(p: Offset, reach: Float, sideReach: Float, dot: Float): TextHandle? = session?.textHandleAt(p.x, p.y, reach, sideReach, dot)
+
+    fun beginHandle(handle: TextHandle, from: Offset): Boolean = session?.textHandleBegin(handle, from.x, from.y) == true
+
+    /** The handle being dragged follows the drag to window pixel [to]: the letters chosen change. */
+    fun dragHandle(to: Offset) {
+        val picked = session?.textHandleDrag(to.x, to.y) ?: return
+        menu = false
+        choose(picked)
+    }
+
+    /** The text brought up over window pixel [bottom], where the keyboard covers it ([top] the status bar's foot): whether the view moved. */
+    fun keepInSight(top: Float, bottom: Float): Boolean = info != null && session?.textKeepInSight(top, bottom) == true
+
+    /**
+     * A drag inside the box from window pixel [from] to [to] moves the text ([m] the text's own
+     * space on the window: the move is as far across it, turned and scaled as the text is).
+     */
     fun move(from: Offset, to: Offset, m: List<Float>) {
         val a = windowToCanvas(from.x, from.y, m) ?: return
         val b = windowToCanvas(to.x, to.y, m) ?: return
@@ -320,11 +365,21 @@ fun pocketTypefaces(all: List<TextTypeface>): List<TextTypeface> = all.filter { 
 fun menuAfterTap(taps: Int, samePlace: Boolean, shown: Boolean): Boolean = if (taps >= 2) true else samePlace && !shown
 
 /**
- * How many taps in a row a tap pressed at [downAt] (ms) at [at] makes after [before] of them, the
- * last let go at [lastUp] at [lastAt]: one more within [timeout] ms and [reach] pixels, else one.
+ * The map [text] (a text's own space onto the canvas), then the view [view]: both
+ * `[a, b, c, d, e, f]`, as a point goes from the text's own space to the window.
  */
-fun tapsInRow(before: Int, lastUp: Long, lastAt: Offset, downAt: Long, at: Offset, timeout: Long, reach: Float): Int =
-    if (before in 1..2 && downAt - lastUp in 0..timeout && (at - lastAt).getDistance() <= reach) before + 1 else 1
+fun textThenView(text: List<Float>, view: List<Float>): List<Float> {
+    if (text.size < 6 || view.size < 6) return view
+    val (t, v) = text to view
+    return listOf(
+        v[0] * t[0] + v[2] * t[1],
+        v[1] * t[0] + v[3] * t[1],
+        v[0] * t[2] + v[2] * t[3],
+        v[1] * t[2] + v[3] * t[3],
+        v[0] * t[4] + v[2] * t[5] + v[4],
+        v[1] * t[4] + v[3] * t[5] + v[5],
+    )
+}
 
 /** Window pixel ([x], [y]) on the canvas, through the view [m] (`[a, b, c, d, e, f]`); none for a view that flattens it. */
 fun windowToCanvas(x: Float, y: Float, m: List<Float>): Offset? {

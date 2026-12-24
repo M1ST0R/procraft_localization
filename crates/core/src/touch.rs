@@ -30,8 +30,10 @@ pub use pen::{HoverCursor, PenHover, PenPreferred, SqueezePhase};
 use crate::adjust::PerspectiveKind;
 use crate::adjust_menu::Adjustment;
 use crate::adjusting::{CLONE_PUCK_RADIUS, CLONE_PUCK_SLOP, DIRECTIONAL_INNER, DIRECTIONAL_REACH, POSITIONAL_GRAB};
+use crate::gestures::GesturePurpose;
 use crate::pour::{PourTarget, pour_target};
 use crate::{CanvasSession, PenSample, PointerKind, ToolKind};
+use procraft_engine::document::LayerKind;
 
 /// A tap: down and up within this, moving no further than [`TAP_SLOP`] points.
 const TAP_MS: f64 = 300.0;
@@ -41,6 +43,9 @@ const LIQUIFY_HELD_WAIT_MS: f64 = 110.0;
 const LIQUIFY_HELD_STEP_MS: f64 = 16.0;
 const LIQUIFY_HELD_SLOP: f32 = 3.0;
 const TAP_SLOP: f32 = 24.0;
+/// Another finger's tap switching what the eyedropper reads: down and up within this (GUESS: slower
+/// than a tap elsewhere may be, nothing else waiting on it, and shorter than a hand resting).
+const PICK_TAP_MS: f64 = 500.0;
 /// How far from an item (points) a tap of the selection tool on a plugin's layer still takes it.
 const TAP_REACH: f32 = 6.0;
 /// Each of the fingers tapped together stays short of this (points) from where it landed, and
@@ -119,8 +124,9 @@ static PEN_PRESSURE: AtomicBool = AtomicBool::new(false);
 /// (some pens' touches begin above the glass); none by then, or none as it lifts, and it is taken
 /// for a pen that gives none, which paints at full pressure from where it touched.
 const PEN_PRESSURE_WAIT_MS: f64 = 150.0;
-/// While the pen is near, fingers landing within this long (milliseconds) of each other make a
-/// gesture, as long as a gesture takes fingers joining it; one landing alone is a hand resting on
+/// While the pen is just gone (see [`PEN_GONE_S`]; or held over the canvas, where the system tells
+/// a hand from fingers itself), fingers landing within this long (milliseconds) of each other make
+/// a gesture, as long as a gesture takes fingers joining it; one landing alone is a hand resting on
 /// the screen. Hands tap two fingers up to 200 apart, so a shorter wait lost taps after the pen.
 const TOGETHER_MS: f64 = 250.0;
 /// A finger's stroke shows the brush's outline (Brush cursor, while painting) only once it has
@@ -303,7 +309,17 @@ pub struct TouchSettings {
     pub pen_button_runs: Option<String>,
     #[uniffi(default = None)]
     pub pen_second_button_runs: Option<String>,
+    /// The system takes a hand resting by the pen back itself (an iPad does): fingers landing
+    /// together while the pen is held over the canvas still make a gesture. Off (Android, whose
+    /// screens mostly leave the hand's touches to the app), every finger landing while the pen is
+    /// held over the canvas is the hand's, as one landing while it is on the canvas is: it does
+    /// nothing until it lifts.
+    #[uniffi(default = false)]
+    pub system_palms: bool,
 }
+
+/// Whether the system this runs on takes a hand resting by the pen back itself (iPadOS does).
+pub(crate) const SYSTEM_PALMS: bool = cfg!(target_os = "ios");
 
 impl Default for TouchSettings {
     /// As the app ships.
@@ -335,6 +351,7 @@ impl Default for TouchSettings {
             pen_second_button_does: None,
             pen_button_runs: None,
             pen_second_button_runs: None,
+            system_palms: SYSTEM_PALMS,
         }
     }
 }
@@ -436,6 +453,20 @@ pub enum TouchCommand {
     /// A pen gesture chose another tool (the eraser and back, the previous tool): the top bar
     /// lights it, and its sliders and brush show it.
     ToolChanged,
+    /// The stroke going on is made with `tool` in place of the one chosen (the pen or a finger set to
+    /// erase or smudge, or □ held to), or is over (none): the top bar lights the tool in use
+    /// meanwhile, the one chosen staying so.
+    StrokeTool {
+        tool: Option<ToolKind>,
+    },
+    /// A stroke ended that erased or smudged (`purpose`) with the brush chosen, as Gesture controls set
+    /// the pen (`pen`) or a finger to: the app says so ([`crate::stroke_turned_notice`]), with a way to
+    /// that page. Told of the first in a run, and of one more that left nothing to see, on an empty
+    /// layer (#617: a pen set to erase long ago seemed to draw nothing).
+    StrokeTurned {
+        purpose: GesturePurpose,
+        pen: bool,
+    },
     /// Recolor's reticle dragged to window pixel (`x`, `y`)
     /// ([`CanvasSession::recolor_move_to`]), or a tap there starting it again
     /// ([`CanvasSession::recolor_tap`]): the app moves it, at once or on its fill thread.
@@ -545,6 +576,9 @@ pub enum TouchCommand {
     /// Crop and Resize ([`CanvasSession::set_touch_cropping`]): its frame moved or was let go
     /// (read it again with [`CanvasSession::crop_shown`]).
     CropChanged,
+    /// The pictures laid round the canvas ([`CanvasSession::arranging_pictures`]) were moved, scaled,
+    /// turned or cropped by hand: there is another step to undo.
+    PicturesArranged,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -591,6 +625,9 @@ enum Mode {
     Guide,
     /// Crop and Resize's touch: it drags the part of the frame it took.
     Crop,
+    /// The pictures laid round the canvas being arranged: the touch picks and drags them, or where
+    /// none lies moves the canvas.
+    Arrange,
     /// The touch that opened the QuickMenu: it aims at the menu's buttons as it moves and taps the
     /// one it aims at as it lifts (the app tells which). Others landing meanwhile are on the menu,
     /// so they do nothing here.
@@ -620,6 +657,54 @@ struct Held {
     moves: Vec<PenSample>,
 }
 
+/// A stroke a gesture setting turned from the brush chosen into another tool's, to be told of as it
+/// ends (see [`TouchCommand::StrokeTurned`]): what it was set to, by the pen or a finger, and whether
+/// its layer held nothing (so that it shows nothing either).
+#[derive(Clone, Copy, Debug)]
+struct Turned {
+    purpose: GesturePurpose,
+    pen: bool,
+    blank: bool,
+}
+
+/// Which strokes a gesture setting turned have been told of in this run: the first, and one that left
+/// nothing to see.
+#[derive(Debug, Default)]
+struct TurnedTold {
+    first: AtomicBool,
+    blank: AtomicBool,
+}
+
+impl TurnedTold {
+    const fn new() -> TurnedTold {
+        TurnedTold { first: AtomicBool::new(false), blank: AtomicBool::new(false) }
+    }
+
+    /// Whether another may still be told of.
+    fn left(&self) -> bool {
+        !self.first.load(Ordering::Relaxed) || !self.blank.load(Ordering::Relaxed)
+    }
+
+    /// Whether a stroke is told of, its layer `blank` or not.
+    fn tells(&self, blank: bool) -> bool {
+        !self.first.swap(true, Ordering::Relaxed) || (blank && !self.blank.swap(true, Ordering::Relaxed))
+    }
+}
+
+/// This run's (a test's own on its thread).
+fn turned_told<T>(with: impl FnOnce(&TurnedTold) -> T) -> T {
+    #[cfg(test)]
+    {
+        std::thread_local!(static TOLD: TurnedTold = const { TurnedTold::new() });
+        TOLD.with(with)
+    }
+    #[cfg(not(test))]
+    {
+        static TOLD: TurnedTold = TurnedTold::new();
+        with(&TOLD)
+    }
+}
+
 /// The touches' state: kept by the session, apart from the canvas's (they call into it).
 pub(crate) struct Touches {
     settings: TouchSettings,
@@ -635,6 +720,12 @@ pub(crate) struct Touches {
     stroke_pointer: u64,
     /// The tool chosen before this stroke used another (Touch set to erase), to put back after.
     tool_before: Option<ToolKind>,
+    /// The one it used instead, and the one the app was last told it uses
+    /// ([`TouchCommand::StrokeTool`]).
+    tool_borrowed: Option<ToolKind>,
+    tool_told: Option<ToolKind>,
+    /// Whether the app is to be told of it as it ends.
+    turned: Option<Turned>,
     /// The tool the pen's button left for the eraser, to go back to.
     tool_before_eraser: Option<ToolKind>,
     /// The pen's button held down to erase (Erase's Pen button): see [`pen::HeldEraser`].
@@ -689,6 +780,9 @@ pub(crate) struct Touches {
     pick_next: bool,
     /// The eyedropper open now was opened by a pen (its loupe on the pen's tip).
     pick_pen: bool,
+    /// Another finger landed while a touch holds the eyedropper: which, where and when. Lifted
+    /// soon and near there, it was a tap.
+    pick_tap: Option<(u64, (f32, f32), f64)>,
     modify_held: bool,
     modify_used: bool,
     /// The touch made while the modify button is held, and what it does.
@@ -838,6 +932,9 @@ impl Default for Touches {
             down: Vec::new(),
             stroke_pointer: 0,
             tool_before: None,
+            tool_borrowed: None,
+            tool_told: None,
+            turned: None,
             tool_before_eraser: None,
             held_eraser: None,
             pen_press_due: None,
@@ -870,6 +967,7 @@ impl Default for Touches {
             lift_wait: None,
             pick_next: false,
             pick_pen: false,
+            pick_tap: None,
             modify_held: false,
             modify_used: false,
             modify_pointer: None,
@@ -953,6 +1051,8 @@ impl Default for Touches {
 struct Travel {
     last: (f32, f32),
     all: f32,
+    /// How far its steadied point has gone since it landed, and since a hold's wait last began.
+    held: f32,
     hold: f32,
     shape: f32,
     recent: std::collections::VecDeque<(f64, f32, f32)>,
@@ -992,6 +1092,11 @@ impl Travel {
 }
 
 impl Touches {
+    /// Whether Crop and Resize or the guide editor is open: the touches are its own.
+    fn in_editor(&self) -> bool {
+        self.guide_editing || self.cropping
+    }
+
     /// When the touches' own waits next run out (a hold, draw and hold, a repeat, liquify held, a
     /// pen waited on for its pressure, a pen button's press let go: at once), if any is on.
     fn due(&self) -> Option<f64> {
@@ -1048,34 +1153,36 @@ impl Touches {
     }
 
     /// The touch waited on went on through `samples` (one delivery of them). A hold's wait starts
-    /// again each time it has gone [`STILL`] since it began, and is given up once it has gone
-    /// [`HOLD_REACH`] all told; with `shapes` (a stroke that may snap to a shape), draw and hold
-    /// waits only once it has gone [`QUICKSHAPE_FROM`] all told, starting again each time its
-    /// steadied point has gone [`STILL`] since, as of the delivery (see [`STEADY_MS`]). True if
-    /// draw and hold's wait began again. (It summed every sample's step: a pen's samples, several
-    /// a frame, each a little off, went 3 points in a fraction of a second held still, so a stroke
-    /// snapped only at the shortest delays, and then as it was drawn.)
+    /// again each time its steadied point (see [`STEADY_MS`]) has gone [`STILL`] since it began, and
+    /// is given up once that has gone [`HOLD_REACH`] since it landed; with `shapes` (a stroke that
+    /// may snap to a shape), draw and hold waits only once it has gone [`QUICKSHAPE_FROM`] all
+    /// told, starting again each time its steadied point has gone [`STILL`] since, as of the
+    /// delivery. True if draw and hold's wait began again. (Both summed every sample's step: a
+    /// pen's samples, several a frame, each a little off, went 3 points in a fraction of a second
+    /// held still, so a stroke snapped only at the shortest delays, and then as it was drawn; and a
+    /// finger held still on a screen whose samples wobble a pixel or two went 15 points well
+    /// before its hold's time, so Touch and hold never did what it was set to, #588.)
     fn travelled(&mut self, samples: &[PenSample], shapes: bool) -> bool {
         let (still, reach, from) = (STILL * self.scale, HOLD_REACH * self.scale, QUICKSHAPE_FROM * self.scale);
         for s in samples {
             let at = (s.x, s.y);
-            let step = dist(at, std::mem::replace(&mut self.travel.last, at));
+            self.travel.all += dist(at, std::mem::replace(&mut self.travel.last, at));
+        }
+        let step = self.travel.steady_step(samples, STEADY_REACH * self.scale);
+        if self.hold_due.is_some() {
             let travel = &mut self.travel;
-            travel.all += step;
-            if self.hold_due.is_some() {
-                travel.hold += step;
-                if travel.all > reach {
-                    self.hold_due = None;
-                } else if travel.hold > still {
-                    travel.hold = 0.0;
-                    self.hold_due = Some(s.time_ms + self.settings.hold_ms);
-                }
+            travel.held += step;
+            travel.hold += step;
+            if travel.held > reach {
+                self.hold_due = None;
+            } else if travel.hold > still {
+                travel.hold = 0.0;
+                self.hold_due = samples.last().map(|s| s.time_ms + self.settings.hold_ms);
             }
         }
         if !shapes {
             return false;
         }
-        let step = self.travel.steady_step(samples, STEADY_REACH * self.scale);
         let Some(newest) = samples.last().filter(|_| self.travel.all > from) else { return false };
         self.travel.shape += step;
         if self.travel.shape <= still {
@@ -1235,6 +1342,21 @@ impl CanvasSession {
         t.pen_pointer.is_some() || (!t.settings.hover_touch && (hovering || left || lifted))
     }
 
+    /// Whether the pen is held over the canvas now (or was until the system ended its hover just
+    /// now, as some end it as a touch lands: see [`HOVER_TOUCH_GRACE_S`]), so that every finger
+    /// landing is its hand's, alone or together with others: unless the system takes a hand back
+    /// itself ([`TouchSettings::system_palms`]), or Hover's touch takes fingers then. A hand drawing
+    /// lands as several touches at once, as two fingers tapped do, and its brushing the glass
+    /// between strokes undid them, and its dragging moved the canvas.
+    fn pen_over(t: &Touches) -> bool {
+        if t.settings.system_palms || t.settings.hover_touch {
+            return false;
+        }
+        let hovering = t.pen_hovering.is_some_and(|at| at.elapsed().as_secs_f32() < PEN_HOVER_STALE_S);
+        let just_ended = t.hover_ended.is_some_and(|at| at.elapsed().as_secs_f32() < HOVER_TOUCH_GRACE_S);
+        hovering || just_ended
+    }
+
     /// Whether the pen down holds a snapped shape (the stroke it drew, or a drag on its outline): a
     /// finger landing then snaps it, as it would beside a finger's stroke, rather than being taken
     /// for the hand.
@@ -1304,6 +1426,50 @@ impl CanvasSession {
         let t = self.touches();
         let mut ids = ids.filter(|id| t.down.iter().any(|d| d.id == *id)).peekable();
         t.pen_unpressed.is_none() && ids.peek().is_some() && ids.all(|id| t.strokes(id))
+    }
+
+    /// Whether any pointer is down.
+    pub(crate) fn any_touch_down(&self) -> bool {
+        !self.touches().down.is_empty()
+    }
+
+    /// What pointer `id` is doing as it lifts (or is taken back), as the log's ring of touches says
+    /// it (see `touch_ring.rs`), and whether that is anything: the hand's touch left alone, a
+    /// stroke, or what the touches are at.
+    pub(crate) fn doing(&self, id: u64) -> (&'static str, bool) {
+        let t = self.touches();
+        if t.palms.contains(&id) {
+            return ("the hand's, left alone", true); // i18n: literal
+        }
+        if t.strokes(id) {
+            return ("a stroke", true); // i18n: literal
+        }
+        let said = match t.mode {
+            Mode::None => return ("nothing", false),
+            Mode::Idle => return ("nothing (the touches idle)", false), // i18n: literal
+            Mode::Picture => "a picture placed on the model",           // i18n: literal
+            Mode::Pen => "beside the pen's stroke",                     // i18n: literal
+            Mode::Finger => "beside a finger's stroke",                 // i18n: literal
+            Mode::Gesture => "a gesture",                               // i18n: literal
+            Mode::Pick => "the eyedropper",                             // i18n: literal
+            Mode::Shape(_) | Mode::ShapePin | Mode::ShapeMove => "a shape edited", // i18n: literal
+            Mode::Pour => "a fill",                                     // i18n: literal
+            Mode::Transform => "a transform",                           // i18n: literal
+            Mode::Select => "a selection",                              // i18n: literal
+            Mode::Adjust => "an adjustment",                            // i18n: literal
+            Mode::Puck => "the clone source",                           // i18n: literal
+            Mode::Opacity => "the layer's opacity",                     // i18n: literal
+            Mode::Recolor => "recolor",
+            Mode::Companion => "the companion's zoom or move", // i18n: literal
+            Mode::Turn => "the model turned",                  // i18n: literal
+            Mode::Hover => "hover's touch",                    // i18n: literal
+            Mode::Held => "a touch by an open panel",          // i18n: literal
+            Mode::Guide => "the guide editor",                 // i18n: literal
+            Mode::Crop => "crop and resize",                   // i18n: literal
+            Mode::Arrange => "arranging pictures",             // i18n: literal
+            Mode::QuickMenu => "the quick menu",
+        };
+        (said, true)
     }
 
     /// Whether pointer `id` lifting now only leaves its stroke's end to the frames (see
@@ -1552,6 +1718,14 @@ impl CanvasSession {
         used
     }
 
+    /// Whether the modify button is held as a colour starts being dragged out: Continue filling then
+    /// goes on once it is let go and has filled. It used the button, whose tap so does nothing.
+    pub fn colour_drag_continues(&self) -> bool {
+        let mut t = self.touches();
+        t.modify_used |= t.modify_held;
+        t.modify_held
+    }
+
     /// The selection tool open (each touch selects, as `how` says) or not.
     pub fn set_touch_selecting(&self, how: Option<SelectTouch>) {
         // (closing, it takes the canvas)
@@ -1695,11 +1869,33 @@ impl CanvasSession {
         self.tell_touches(false, move |s| s.touches().transforming = transforming);
     }
 
+    /// Whether what goes down on the canvas now would be the brush's: no editor, adjustment,
+    /// selection, transform, recolour or layer opacity has it, and it picks no colour, moves no
+    /// snapped shape nor any picture.
+    pub(crate) fn touch_paints(&self) -> bool {
+        {
+            let t = self.touches();
+            if t.guide_editing
+                || t.cropping
+                || t.pick_next
+                || t.shape_editing
+                || t.selecting.is_some()
+                || t.transforming.is_some()
+                || t.layer_opacity.is_some()
+            {
+                return false;
+            }
+        }
+        let st = self.shared.lock();
+        st.adjust.open().is_none() && st.recolor.is_none() && !st.arranges()
+    }
+
     /// The guide editor open (or not): a touch drags the guide's handle it lands on, and a tap on
     /// one shows its menu; a tap elsewhere gives a perspective guide a point (up to three); two
     /// fingers move, zoom and turn the canvas as ever (a quick pinch in fitting it to the whole
-    /// window), and nothing else: nothing paints, and fingers tapped, held, scrubbed or swiped do
-    /// nothing.
+    /// window), and tapped undo the editor's last change (three redo it), held still
+    /// again and again. Nothing else: nothing paints, and one finger held, or fingers scrubbed or
+    /// swiped, do nothing.
     pub fn set_touch_guide_editing(&self, editing: bool) {
         self.tell_touches(false, move |s| {
             let mut t = s.touches();
@@ -1711,8 +1907,9 @@ impl CanvasSession {
     /// Crop and Resize open (or not): a touch drags the part of the frame it lands on (a corner,
     /// a side or the whole frame, see [`CanvasSession::crop_press`]); a second finger takes the
     /// frame back to where that touch found it, and two fingers move, zoom and turn the canvas
-    /// with the frame on it. Nothing else: nothing paints, no quick pinch fits the canvas and no
-    /// turn settles onto a right angle, and fingers tapped, held, scrubbed or swiped do nothing.
+    /// with the frame on it, and tapped undo the crop's last change (three redo it), held still
+    /// again and again. Nothing else: nothing paints, no quick pinch fits the canvas and no turn
+    /// settles onto a right angle, and one finger held, or fingers scrubbed or swiped, do nothing.
     pub fn set_touch_cropping(&self, cropping: bool) {
         self.tell_touches(false, move |s| s.touches().cropping = cropping);
     }
@@ -1735,10 +1932,14 @@ impl CanvasSession {
     ///
     /// The pen coming near a hand already on the screen (a finger alone, painting or waiting) takes
     /// back what it was doing and leaves it alone until it lifts, as a tablet made for a pen does.
+    /// Coming over the canvas where every finger is then the hand's (see
+    /// [`TouchSettings::system_palms`]), so do fingers together (moving the canvas or about to
+    /// tap), and one waiting for another.
     pub fn set_touch_pen_hovering(&self, hovering: bool) -> Vec<TouchCommand> {
         let mut out = Vec::new();
         let mut t = self.touches();
         let was_near = Self::pen_near(&t, None);
+        let was_over = Self::pen_over(&t);
         let now = std::time::Instant::now();
         if hovering {
             t.pen_hovering = Some(now);
@@ -1747,9 +1948,13 @@ impl CanvasSession {
             t.pen_left = Some(now);
             t.hover_ended = Some(now);
         }
+        let comes_over = hovering && !was_over && Self::pen_over(&t);
+        if comes_over && let Some((waiting, _, _)) = t.palm_wait.take() {
+            t.palms.push(waiting);
+        }
         let lone = matches!(t.mode, Mode::Finger | Mode::Idle | Mode::Pick | Mode::Held);
-        if hovering && !was_near && Self::pen_near(&t, None) && !t.down.is_empty() && t.modify_pointer.is_none() && lone
-        {
+        let hand = (lone && !was_near && Self::pen_near(&t, None)) || (comes_over && (lone || t.mode == Mode::Gesture));
+        if hovering && hand && !t.down.is_empty() && t.modify_pointer.is_none() {
             drop(self.hand_aside(t, None, &mut out));
         }
         out
@@ -1833,8 +2038,10 @@ impl CanvasSession {
 
     /// A pointer goes down on the canvas (`samples` its first input).
     ///
-    /// While the pen is near (on the canvas, held over it, or just gone), a finger landing alone
-    /// is a hand resting on the screen and does nothing until it lifts; fingers landing within
+    /// While the pen is on the canvas or held over it, every finger landing is the hand holding it,
+    /// resting or dragging on the screen, and does nothing until it lifts (where the system tells a
+    /// hand from fingers itself, see [`TouchSettings::system_palms`], only one landing alone is).
+    /// Just gone, a finger landing alone is still the hand's; fingers landing within
     /// [`TOGETHER_MS`] of each other make a gesture as ever.
     ///
     /// A pen known to give a pressure that touches at none is held near the glass: it hovers
@@ -1869,7 +2076,17 @@ impl CanvasSession {
         }
         // the guide editor: a touch takes a handle, more fingers move the view (and so in Crop and
         // Resize, the touch taking the frame)
-        if t.guide_editing || t.cropping {
+        if t.in_editor() {
+            if t.down.len() == 1 {
+                self.first_down(&mut t, kind, first, &samples, &mut out);
+            } else {
+                self.another_down(&mut t, kind, first.time_ms, &mut out);
+            }
+            return out;
+        }
+        // the pictures laid round the canvas being arranged: a touch takes one, whatever panel is
+        // open beside them, and more fingers do what they do anywhere
+        if !t.pick_next && self.shared.lock().arranges() {
             if t.down.len() == 1 {
                 self.first_down(&mut t, kind, first, &samples, &mut out);
             } else {
@@ -2102,12 +2319,20 @@ impl CanvasSession {
         } else if kind == PointerKind::Finger
             && !t.modify_held
             && Self::pen_near(&t, Some(first.time_ms))
-            && (t.pen_pointer.is_some() || t.down.is_empty())
+            && (t.pen_pointer.is_some() || t.down.is_empty() || Self::pen_over(&t))
             && !self.pen_holds_shape(&t)
         {
             let waiting = t.palm_wait.take();
             match waiting {
-                _ if t.pen_pointer.is_some() => t.palms.push(id),
+                // the pen on the canvas or held over it: the hand's, and any finger waiting
+                waiting if t.pen_pointer.is_some() || Self::pen_over(&t) => {
+                    t.palms.extend(waiting.map(|(other, _, _)| other));
+                    t.palms.push(id);
+                    // the pen holding the eyedropper, a finger may yet tap (a hand rests)
+                    if Self::pick_holder(&t).is_some() {
+                        t.pick_tap = Some((id, (first.x, first.y), first.time_ms));
+                    }
+                }
                 None => t.palm_wait = Some((id, kind, samples)),
                 Some((other, other_kind, other_samples)) => {
                     let landed = last_of(&other_samples).map_or(f64::MIN, |s| s.time_ms);
@@ -2223,7 +2448,8 @@ impl CanvasSession {
                 self.adjustment_clone_move(at.0 - gx, at.1 - gy);
                 out.push(TouchCommand::AdjustChanged);
             }
-            Mode::Pick => out.push(TouchCommand::Pick { x: at.0, y: at.1 }),
+            // only the touch holding the eyedropper moves it (another's tap switches what it reads)
+            Mode::Pick if id == t.stroke_pointer => out.push(TouchCommand::Pick { x: at.0, y: at.1 }),
             Mode::QuickMenu if id == t.stroke_pointer => out.push(TouchCommand::QuickMenuAim { x: at.0, y: at.1 }),
             Mode::Companion if id == t.stroke_pointer => {
                 let last = std::mem::replace(&mut t.companion_last, at);
@@ -2410,6 +2636,16 @@ impl CanvasSession {
                 drop(t);
                 self.crop_drag(at.0, at.1);
                 out.push(TouchCommand::CropChanged);
+            }
+            Mode::Arrange if id == t.stroke_pointer => {
+                let last = t.pan_last.replace(at).unwrap_or(at);
+                let several = t.modify_held;
+                t.modify_used |= several;
+                drop(t);
+                if self.arrange_drag(at, several) == crate::board::Arranged::Pans {
+                    self.view_gesture(at.0, at.1, at.0 - last.0, at.1 - last.1, 1.0, 0.0);
+                    out.push(TouchCommand::ViewMoved);
+                }
             }
             Mode::Guide if id == t.stroke_pointer => {
                 // the handle stays put until the touch has gone far enough not to be a tap
@@ -2609,6 +2845,14 @@ impl CanvasSession {
                 t = self.touches();
             }
         }
+        // the selection tool's touch held still with Color Fill on: the eyedropper takes it over, and
+        // it selects nothing
+        if t.mode == Mode::Select && t.hold_due.is_some_and(|due| due <= now_ms) {
+            t.hold_due = None;
+            t.mode = Mode::Pick;
+            let at = t.down_at;
+            out.push(TouchCommand::Pick { x: at.0, y: at.1 });
+        }
         if t.hold_due.is_some_and(|due| due <= now_ms) {
             t.hold_due = None;
             if matches!(t.mode, Mode::Finger | Mode::Idle | Mode::Turn)
@@ -2617,6 +2861,12 @@ impl CanvasSession {
                 let painting = t.mode == Mode::Finger;
                 let at = t.down_at;
                 t.mode = if purpose == GestureAction::Eyedropper { Mode::Pick } else { Mode::Idle };
+                if t.mode == Mode::Pick {
+                    self.pick_begins(&mut t);
+                    if let [held] = t.down.as_slice() {
+                        t.stroke_pointer = held.id;
+                    }
+                }
                 // the QuickMenu opened by the finger held: it goes on to aim at its buttons
                 if purpose == GestureAction::QuickMenu
                     && let [held] = t.down.as_slice()
@@ -2747,6 +2997,8 @@ impl CanvasSession {
             t.stroke_pointer = id;
             t.mode = Mode::Guide;
             t.guide_moved = false;
+            // (each drag is an undo step of its own)
+            self.editor_let_go();
             t.guide_grab = self.guide_grab(at.0, at.1, t.handle_scale);
             out.push(TouchCommand::GuideTouched);
             return;
@@ -2759,11 +3011,21 @@ impl CanvasSession {
             out.push(TouchCommand::CropChanged);
             return;
         }
+        // the pictures laid round the canvas: the touch takes one of them, or a node of the box
+        if !t.pick_next && self.shared.lock().arranges() {
+            t.stroke_pointer = id;
+            t.pan_last = Some(at);
+            t.mode = Mode::Arrange;
+            self.arrange_press(at);
+            return;
+        }
         // the modify button was tapped (or the pen is squeezed for the eyedropper, and touches):
         // this touch picks a colour
         if t.pick_next || (is_pen(kind) && t.pen.squeeze_takes_touch()) {
             t.mode = Mode::Pick;
             t.pick_pen = is_pen(kind);
+            t.stroke_pointer = id;
+            self.pick_begins(t);
             out.push(TouchCommand::Pick { x: at.0, y: at.1 });
             return;
         }
@@ -2898,6 +3160,11 @@ impl CanvasSession {
             t.pour_last = (at.0, now);
             t.select_threshold = t.selecting.map_or(0.5, |s| s.threshold);
             t.mode = Mode::Select;
+            // with Color Fill on, held still it picks the colour to fill with
+            if self.shared.lock().selection_display == crate::SelectionDisplay::ColourFill {
+                t.pick_pen = is_pen(kind);
+                t.hold_due = Some(now + t.settings.hold_ms);
+            }
             return;
         }
         // a transform: the touch takes the node it lands on (or the content), nothing paints
@@ -2955,6 +3222,8 @@ impl CanvasSession {
                 Some(GestureAction::Eyedropper) => {
                     t.mode = Mode::Pick;
                     t.pick_pen = false;
+                    t.stroke_pointer = id;
+                    self.pick_begins(t);
                     out.push(TouchCommand::Pick { x: at.0, y: at.1 });
                     return;
                 }
@@ -2999,8 +3268,15 @@ impl CanvasSession {
             Some(GestureAction::Smudge) => Some(ToolKind::Smudge),
             _ => None,
         };
+        t.turned = None;
         if let Some(tool) = other {
-            t.tool_before = Some(self.swap_tool(tool));
+            let before = self.swap_tool(tool);
+            t.tool_before = Some(before);
+            t.tool_borrowed = Some(tool);
+            // (the eraser or smudge chosen, the person knows)
+            if before == ToolKind::Paint {
+                t.turned = self.turned(tool, pen);
+            }
         }
         t.assisted = does == Some(GestureAction::Assisted);
         if t.assisted {
@@ -3058,7 +3334,15 @@ impl CanvasSession {
         }
         // (a pen waiting for a panel is a pen: fingers landing leave it to draw)
         let pen_held = t.held.as_ref().is_some_and(|h| is_pen(h.kind));
-        if matches!(t.mode, Mode::Pen | Mode::Pick) || pen_held {
+        // while a touch holds the eyedropper another finger only taps (see `pick_tapped`): no pan,
+        // zoom, undo or QuickMenu
+        if Self::pick_holder(t).is_some() {
+            if kind == PointerKind::Finger {
+                t.pick_tap = t.down.last().map(|d| (d.id, d.at, now));
+            }
+            return;
+        }
+        if t.mode == Mode::Pen || pen_held {
             return;
         }
         t.held = None;
@@ -3093,6 +3377,9 @@ impl CanvasSession {
             self.crop_cancel_drag();
             out.push(TouchCommand::CropChanged);
         }
+        if t.mode == Mode::Arrange {
+            self.arrange_release(false, true);
+        }
         out.push(TouchCommand::CursorGone);
         if t.mode == Mode::Finger {
             self.stroke_cancel();
@@ -3122,6 +3409,7 @@ impl CanvasSession {
                 | Mode::Held
                 | Mode::Guide
                 | Mode::Crop
+                | Mode::Arrange
         ) {
             t.gesture_scale = 1.0;
             t.pinch.clear();
@@ -3149,10 +3437,15 @@ impl CanvasSession {
         }
         t.rapid_due = Some(now + t.settings.rapid_undo_ms);
         // in the guide editor (and Crop and Resize) the fingers only move the view: the handle taken
-        // stays where it was dragged, and they neither repeat, clear the layer nor swipe
-        if t.guide_editing || t.cropping {
+        // stays where it was dragged, and they neither clear the layer nor swipe (held still they
+        // undo or redo the editor's own changes again and again, as the artwork's outside it)
+        if t.in_editor() {
             t.guide_grab = None;
-            t.rapid_due = None;
+            t.scrub_legs = -1;
+            t.swiped = true;
+        }
+        // (nor, arranging the pictures round the canvas, do three clear a layer or swipe)
+        if self.shared.lock().arranges() {
             t.scrub_legs = -1;
             t.swiped = true;
         }
@@ -3183,6 +3476,10 @@ impl CanvasSession {
         }
         if let Some(i) = t.palms.iter().position(|palm| *palm == id) {
             t.palms.remove(i);
+            if !cancelled {
+                let last = last_of(&samples);
+                self.pick_tapped(&mut t, id, last.map(|s| (s.x, s.y)), last.map(|s| s.time_ms), &mut out);
+            }
             return out;
         }
         let Some(i) = t.down.iter().position(|d| d.id == id) else { return out };
@@ -3231,6 +3528,22 @@ impl CanvasSession {
             return out;
         }
         if !t.down.is_empty() {
+            // another finger's lift while a touch holds the eyedropper is a tap's or nothing; the
+            // holder's own ends it, and those left do nothing until they lift
+            if let Some(holder) = Self::pick_holder(&t) {
+                if id == holder {
+                    t.pick_next = false;
+                    t.pick_tap = None;
+                    t.mode = Mode::Idle;
+                    t.tap_done = true;
+                    t.pan_last = None;
+                    out.push(if cancelled { TouchCommand::PickCancel } else { TouchCommand::PickDone });
+                } else if !cancelled {
+                    let last = last_of(&samples);
+                    self.pick_tapped(&mut t, id, last.map(|s| (s.x, s.y)), last.map(|s| s.time_ms), &mut out);
+                }
+                return out;
+            }
             // the touches on the menu lift doing nothing; the QuickMenu's own lifting first, they
             // do nothing more until they lift
             if t.mode == Mode::QuickMenu {
@@ -3315,11 +3628,13 @@ impl CanvasSession {
                 }
                 let before = t.tool_before.take();
                 self.end_stroke_tools(&mut t);
+                let turned = t.turned.take();
                 drop(t);
                 if cancelled {
                     self.stroke_cancel();
                 } else {
                     self.lift_stroke(samples, now, &mut out);
+                    Self::tell_turned(turned, &mut out);
                 }
                 if let Some(before) = before {
                     self.put_tool(before);
@@ -3354,6 +3669,7 @@ impl CanvasSession {
                 let before = t.tool_before.take();
                 self.end_stroke_tools(&mut t);
                 let text = t.text_touch.take();
+                let turned = t.turned.take();
                 drop(t);
                 if cancelled {
                     self.stroke_cancel();
@@ -3362,6 +3678,7 @@ impl CanvasSession {
                     // now is)
                     self.lift_stroke(samples, now, &mut out);
                     self.text_touched(text, &mut out);
+                    Self::tell_turned(turned, &mut out);
                 }
                 if let Some(before) = before {
                     self.put_tool(before);
@@ -3502,6 +3819,19 @@ impl CanvasSession {
                 }
                 out.push(TouchCommand::CropChanged);
             }
+            // a touch arranging the pictures laid round the canvas lifted: its drag kept, or a tap
+            // picked one
+            Mode::Arrange => {
+                let several = t.modify_held;
+                t.modify_used |= several;
+                t.pan_last = None;
+                drop(t);
+                let edits = self.edits();
+                self.arrange_release(several, cancelled);
+                if self.edits() != edits {
+                    out.push(TouchCommand::PicturesArranged);
+                }
+            }
             // a tap on a handle rather than a drag of it: a curve's anchor steps to its next state
             Mode::Shape(i) => {
                 let tapped = !t.shape_dragged && now - t.tap_start <= TAP_MS && !cancelled;
@@ -3549,6 +3879,43 @@ impl CanvasSession {
         }
     }
 
+    /// The touch holding the eyedropper open on the canvas, if one does.
+    fn pick_holder(t: &Touches) -> Option<u64> {
+        match t.modify_pointer {
+            Some((pointer, GestureAction::Eyedropper)) => Some(pointer),
+            _ => (t.mode == Mode::Pick).then_some(t.stroke_pointer),
+        }
+    }
+
+    /// The eyedropper opens, reading what the settings and plugins say.
+    fn pick_begins(&self, t: &mut Touches) {
+        t.pick_tap = None;
+        self.shared.pick_flipped.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Finger `id` lifts at `at`: if it tapped while another touch holds the eyedropper, what that
+    /// reads switches, the canvas as shown or the current layer alone, and it is read again where
+    /// it is.
+    fn pick_tapped(
+        &self,
+        t: &mut Touches,
+        id: u64,
+        at: Option<(f32, f32)>,
+        now: Option<f64>,
+        out: &mut Vec<TouchCommand>,
+    ) {
+        let Some((_, from, since)) = t.pick_tap.take_if(|tap| tap.0 == id) else { return };
+        let Some(holder) = Self::pick_holder(t) else { return };
+        let still = at.is_none_or(|at| dist(at, from) <= TAP_SLOP * t.scale);
+        if !still || now.is_some_and(|now| now - since > PICK_TAP_MS) {
+            return;
+        }
+        if let Some(held) = t.down.iter().find(|d| d.id == holder) {
+            self.shared.pick_flipped.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+            out.push(TouchCommand::Pick { x: held.at.0, y: held.at.1 });
+        }
+    }
+
     /// The touch made while the modify button is held begins.
     fn modify_begins(
         &self,
@@ -3561,14 +3928,24 @@ impl CanvasSession {
         let at = (first.x, first.y);
         match purpose {
             GestureAction::Eyedropper => {
-                self.touches().pick_pen = is_pen(kind);
+                let mut t = self.touches();
+                t.pick_pen = is_pen(kind);
+                self.pick_begins(&mut t);
+                drop(t);
                 out.push(TouchCommand::Pick { x: at.0, y: at.1 });
             }
             GestureAction::Smudge | GestureAction::Erase | GestureAction::Assisted => {
-                match purpose {
-                    GestureAction::Erase => self.touches().tool_before = Some(self.swap_tool(ToolKind::Erase)),
-                    GestureAction::Smudge => self.touches().tool_before = Some(self.swap_tool(ToolKind::Smudge)),
-                    _ => self.set_stroke_assist(true),
+                let tool = match purpose {
+                    GestureAction::Erase => Some(ToolKind::Erase),
+                    GestureAction::Smudge => Some(ToolKind::Smudge),
+                    _ => None,
+                };
+                if let Some(tool) = tool {
+                    let before = self.swap_tool(tool);
+                    let mut t = self.touches();
+                    (t.tool_before, t.tool_borrowed) = (Some(before), Some(tool));
+                } else {
+                    self.set_stroke_assist(true);
                 }
                 // (on a text layer, told as it lifts)
                 let pointer = self.touches().modify_pointer.map(|(pointer, _)| pointer);
@@ -3590,6 +3967,43 @@ impl CanvasSession {
         }
     }
 
+    /// The stroke about to begin with `tool` in place of the brush, by the `pen`'s or a finger's own
+    /// setting, if it may still be told of as it ends (see [`TouchCommand::StrokeTurned`]); not on a
+    /// layer that takes no paint whatever the tool (the app says why).
+    fn turned(&self, tool: ToolKind, pen: bool) -> Option<Turned> {
+        if !turned_told(TurnedTold::left) || self.current_is_text() || self.why_unpainted().is_some() {
+            return None;
+        }
+        let st = self.shared.lock();
+        let current = st.doc.current();
+        // (a mask holding nothing hides its layer or shows it, so erasing it may show)
+        let own = st.doc.layer(current).is_some_and(|l| l.kind == LayerKind::Paint && !l.drawn_from_data());
+        let blank = own && !st.scene_shown() && st.canvas.as_deref().is_some_and(|c| c.layer_is_blank(current));
+        let purpose = if tool == ToolKind::Smudge { GesturePurpose::Smudge } else { GesturePurpose::Erase };
+        Some(Turned { purpose, pen, blank })
+    }
+
+    /// A stroke ended: if it was `turned`, and is to be told of, it is (see [`TurnedTold`]).
+    fn tell_turned(turned: Option<Turned>, out: &mut Vec<TouchCommand>) {
+        if let Some(Turned { purpose, pen, blank }) = turned
+            && turned_told(|told| told.tells(blank))
+        {
+            let empty = if blank { ", its layer empty" } else { "" }; // i18n: literal
+            log::info!(
+                "a stroke with the brush chosen, set to {purpose:?} in Gesture controls (a pen: {pen}){empty}: said so"
+            );
+            out.push(TouchCommand::StrokeTurned { purpose, pen });
+        }
+    }
+
+    /// The tool the stroke going on uses in place of the one chosen, to tell the app of, if it is
+    /// another than it was last told (see [`TouchCommand::StrokeTool`]).
+    fn stroke_tool_told(&self) -> Option<TouchCommand> {
+        let mut t = self.touches();
+        let tool = t.tool_before.and(t.tool_borrowed);
+        (std::mem::replace(&mut t.tool_told, tool) != tool).then_some(TouchCommand::StrokeTool { tool })
+    }
+
     /// Paints with `tool` for a stroke; returns the tool chosen before, to put back after (as for
     /// the stroke only, neither counts as the tool chosen last).
     fn swap_tool(&self, tool: ToolKind) -> ToolKind {
@@ -3608,6 +4022,7 @@ impl CanvasSession {
         let start = t.down_at;
         if dist(at, start) > TRANSFORM_SLOP * t.scale {
             t.select_moved = true;
+            t.hold_due = None;
         }
         let moved = t.select_moved;
         // on a plugin's layer a tap takes the item under it, or on nothing lets the selection go
@@ -3827,15 +4242,15 @@ impl CanvasSession {
         lifted - t.tap_start <= TAP_MS && t.tap_moved < FINGERS_TAP_SLOP * t.scale && !t.tap_done
     }
 
-    /// The fingers were a tap: two undo, three redo, four do what Four-finger tap is set to (none
-    /// of them in the guide editor). Those left down do nothing more until all are up.
+    /// The fingers were a tap: two undo, three redo, four do what Four-finger tap is set to (not in
+    /// the guide editor or Crop and Resize, whose own steps two and three take). Those left down
+    /// do nothing more until all are up.
     fn fingers_did_tap(&self, t: &mut Touches, out: &mut Vec<TouchCommand>) {
         let undo_taps = self.undo_taps_allowed(t);
         match t.tap_pointers {
-            _ if t.guide_editing || t.cropping => {}
             2 if undo_taps => out.push(TouchCommand::Undo),
             3 if undo_taps => out.push(TouchCommand::Redo),
-            4 => {
+            4 if !t.in_editor() => {
                 if let Some(a) = t.settings.four_tap {
                     // in the middle of the screen, not under the fingers
                     t.pick_pen &= a != GestureAction::Eyedropper;
@@ -3933,15 +4348,25 @@ impl CanvasSession {
 
     /// Three fingers rubbed back and forth (three legs, whichever way across the screen) clear the
     /// current layer, once a gesture, as the third leg is made; swiped down, they do what
-    /// Three-finger swipe is set to as they lift (see [`Self::swiped_down`]).
+    /// Three-finger swipe is set to as they lift (see [`Self::swiped_down`]). Each leg after the
+    /// first is measured from where the fingers turned back: measured from where the leg before
+    /// was counted (as far as a move had taken them past [`SCRUB_LEG`], up to a move's length on
+    /// a fast scrub), a quick scrub's way back came up short and the layer was never cleared
+    /// (#588).
     fn scrub(t: &mut Touches, out: &mut Vec<TouchCommand>) {
         let c = Self::centre(t);
         if t.scrub_legs < 0 {
             return;
         }
-        // a leg counts once the fingers are far enough from where the last one counted, going
-        // the first way they go, or back more than a right angle from the last leg's way
+        // a leg counts once the fingers are far enough from where the last one turned back (or,
+        // the first, from where they landed), going the first way they go, or back more than a
+        // right angle from the last leg's way; going on the last leg's way, where it turns back
+        // goes on with them
         let (dx, dy) = (c.0 - t.scrub_from.0, c.1 - t.scrub_from.1);
+        if t.scrub_legs > 0 && dx * t.scrub_angle.cos() + dy * t.scrub_angle.sin() > 0.0 {
+            t.scrub_from = c;
+            return;
+        }
         if dx.hypot(dy) <= SCRUB_LEG * t.scale {
             return;
         }
@@ -4459,6 +4884,7 @@ mod tests {
         let mut t = s.touches();
         t.pen_left = None;
         t.pen_lifted_ms = None;
+        t.hover_ended = None;
     }
 
     #[test]
@@ -4473,12 +4899,23 @@ mod tests {
         assert!(s.touch_down(3, PointerKind::Finger, at(200.0, 300.0, 300.0)).is_empty());
         assert!(s.touch_up(3, at(200.0, 300.0, 350.0)).is_empty());
         assert!(s.touch_up(1, at(160.0, 320.0, 400.0)).is_empty());
-        // two fingers tapped together: undo, as ever
+        // two touches together while the pen hovers: the hand's as well
         assert!(s.touch_down(1, PointerKind::Finger, at(100.0, 100.0, 1000.0)).is_empty());
-        s.touch_down(2, PointerKind::Finger, at(200.0, 100.0, 1040.0));
+        assert!(s.touch_down(2, PointerKind::Finger, at(200.0, 100.0, 1040.0)).is_empty());
         let mut out = s.touch_up(2, at(200.0, 100.0, 1100.0));
         out.extend(s.touch_up(1, at(100.0, 100.0, 1110.0)));
+        assert!(out.is_empty(), "{out:?}");
+        // the pen gone from over the canvas (past the system's grace): two fingers tapped
+        // together undo, as ever
+        s.set_touch_pen_hovering(false);
+        let past = std::time::Duration::from_secs_f32(HOVER_TOUCH_GRACE_S + 0.05);
+        s.touches().hover_ended = std::time::Instant::now().checked_sub(past);
+        assert!(s.touch_down(1, PointerKind::Finger, at(100.0, 100.0, 1200.0)).is_empty());
+        s.touch_down(2, PointerKind::Finger, at(200.0, 100.0, 1240.0));
+        let mut out = s.touch_up(2, at(200.0, 100.0, 1300.0));
+        out.extend(s.touch_up(1, at(100.0, 100.0, 1310.0)));
         assert!(out.contains(&TouchCommand::Undo), "{out:?}");
+        s.set_touch_pen_hovering(true);
         // the pen drawing: a finger landing does nothing, the stroke goes on
         s.touch_down(5, PointerKind::Stylus, at(300.0, 100.0, 2000.0));
         assert!(s.touch_down(1, PointerKind::Finger, at(100.0, 300.0, 2010.0)).is_empty());
@@ -4494,6 +4931,600 @@ mod tests {
         s.touch_down(1, PointerKind::Finger, at(10.0, 10.0, 3000.0));
         s.touch_move(1, at(60.0, 10.0, 3020.0));
         assert!(s.touch_up(1, at(60.0, 10.0, 3040.0)).contains(&TouchCommand::StrokeEnded));
+    }
+
+    /// What a hand by the pen does on the glass (see [`hand_by_the_pen`]).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum HandDoes {
+        /// Brushes it between strokes: lifts within a tap's time, all but still.
+        Brushes,
+        /// Drags across it, its touches going together and spreading a little as the hand rolls.
+        Drags,
+        /// Presses in and twists: its touches spreading apart and turning.
+        Twists,
+        /// Rests on it a second, all but still, then lifts.
+        Rests,
+    }
+
+    /// A hand by the pen replayed as Android hands it over (Discord, 0.0.9 hotfix 1: a hand
+    /// resting or dragging while the pen was in use moved the canvas, and its brushing the glass
+    /// undid strokes). Its touches are the heel of the palm, the side of the hand and the little
+    /// finger's knuckle, each too small across for the platform's size rule to take for a palm,
+    /// on a tablet at two pixels a point, landing `gaps` ms after `from` (one touch each); then it
+    /// does `does`. With `hovering`, the pen's hover is told again before each event, as its own
+    /// events come between the hand's. Every touch's move comes in one event every 8 ms, and the
+    /// touches' waits run as they fall due. What the touches asked for, and whether the view moved.
+    fn hand_by_the_pen(
+        s: &CanvasSession,
+        gaps: &[f64],
+        does: HandDoes,
+        hovering: bool,
+        from: f64,
+    ) -> (Vec<TouchCommand>, bool) {
+        const CONTACTS: [(f32, f32); 3] = [(1400.0, 1000.0), (1240.0, 840.0), (1520.0, 850.0)];
+        let lasts = match does {
+            HandDoes::Brushes => 120.0,
+            HandDoes::Drags | HandDoes::Twists => 600.0,
+            HandDoes::Rests => 1000.0,
+        };
+        let n = gaps.len().min(CONTACTS.len());
+        let landed = from + gaps.iter().copied().fold(0.0, f64::max);
+        let lifts = landed + lasts;
+        let centre = {
+            let (sx, sy) = CONTACTS.iter().take(n).fold((0.0, 0.0), |(x, y), c| (x + c.0, y + c.1));
+            (sx / n.max(1) as f32, sy / n.max(1) as f32)
+        };
+        let place = |i: usize, ms: f64, k: usize| {
+            let u = ((ms - landed) / lasts).clamp(0.0, 1.0) as f32;
+            let (bx, by) = CONTACTS[i];
+            let wobble = ((k as f32 * 2.4 + i as f32).sin(), (k as f32 * 3.7 + i as f32).cos());
+            let (spread, turn, shift) = match does {
+                HandDoes::Brushes | HandDoes::Rests => (1.0, 0.0, (wobble.0, wobble.1)),
+                HandDoes::Drags => (1.0 + 0.1 * u, 0.0, (-500.0 * u, -150.0 * u)),
+                HandDoes::Twists => (1.0 + 0.3 * u, 20f32.to_radians() * u, (0.0, 0.0)),
+            };
+            let (dx, dy) = ((bx - centre.0) * spread, (by - centre.1) * spread);
+            let (cos, sin) = (turn.cos(), turn.sin());
+            at(centre.0 + dx * cos - dy * sin + shift.0, centre.1 + dx * sin + dy * cos + shift.1, ms)
+        };
+        let hover = |out: &mut Vec<TouchCommand>| {
+            if hovering {
+                out.extend(s.set_touch_pen_hovering(true));
+            }
+        };
+        let view = || s.shared.lock().view;
+        let before = view();
+        let mut out = Vec::new();
+        let mut down = vec![false; n];
+        let (mut ms, mut k) = (from, 0);
+        while ms <= lifts + 8.0 {
+            out.extend(wait_until(s, ms));
+            for i in 0..n {
+                if !down[i] && ms >= from + gaps[i] && ms < lifts {
+                    hover(&mut out);
+                    down[i] = true;
+                    out.extend(s.touch_down(i as u64 + 1, PointerKind::Finger, place(i, ms, k)));
+                }
+            }
+            let moves: Vec<TouchMove> = (0..n)
+                .filter(|&i| down[i] && ms < lifts)
+                .map(|i| TouchMove { id: i as u64 + 1, samples: place(i, ms, k) })
+                .collect();
+            if !moves.is_empty() {
+                hover(&mut out);
+                out.extend(s.touch_moves(moves));
+            }
+            for (i, is_down) in down.iter_mut().enumerate() {
+                if *is_down && ms + 8.0 > lifts {
+                    hover(&mut out);
+                    *is_down = false;
+                    out.extend(s.touch_up(i as u64 + 1, place(i, lifts, k)));
+                }
+            }
+            ms += 8.0;
+            k += 1;
+        }
+        out.extend(wait_until(s, lifts + 2000.0));
+        (out, view() != before)
+    }
+
+    /// A session as a tablet's: two pixels a point, the canvas shown.
+    fn tablet_session() -> std::sync::Arc<CanvasSession> {
+        let s = session();
+        s.set_display_scale(2.0);
+        s.shared.lock().view = Some(procraft_engine::view::View::from_affine(procraft_engine::geom::Affine::IDENTITY));
+        s
+    }
+
+    /// How a hand's touches land: one alone, or two or three, up to a quarter of a second apart,
+    /// as a palm and the side of a hand come down (the same spread as two fingers tapped).
+    const HAND_LANDINGS: [&[f64]; 8] = [
+        &[0.0],
+        &[0.0, 0.0],
+        &[0.0, 15.0],
+        &[0.0, 40.0],
+        &[0.0, 90.0],
+        &[0.0, 160.0],
+        &[0.0, 240.0],
+        &[0.0, 20.0, 60.0],
+    ];
+
+    /// Discord (0.0.9 hotfix 1): with the pen held over the canvas, a hand landing (however many of
+    /// its touches, however close together), brushing, dragging, twisting or resting, does nothing:
+    /// no undo or redo, no move of the canvas, no stroke, no colour picked. The same touches with
+    /// no pen near are fingers: two brushing undo, dragging moves the canvas (so the replay is one
+    /// the touches take for a gesture, as they did by the pen before).
+    #[test]
+    fn a_hand_by_the_hovering_pen_never_undoes_nor_moves_the_canvas() {
+        let does = [HandDoes::Brushes, HandDoes::Drags, HandDoes::Twists, HandDoes::Rests];
+        let mut cases = 0;
+        for gaps in HAND_LANDINGS {
+            for how in does {
+                let s = tablet_session();
+                let (out, moved) = hand_by_the_pen(&s, gaps, how, true, 0.0);
+                assert!(out.is_empty() && !moved, "{gaps:?}, {how:?}: moved {moved}, {out:?}");
+                assert!(!painting(&s), "{gaps:?}, {how:?}");
+                let t = s.touches();
+                assert!(t.down.is_empty() && t.palms.is_empty() && t.palm_wait.is_none(), "{gaps:?}, {how:?}: held");
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 32);
+        // the same touches with no pen near are fingers' (landing and lifting within a tap's time)
+        for gaps in [&[0.0, 15.0][..], &[0.0, 90.0]] {
+            let s = tablet_session();
+            let (out, _) = hand_by_the_pen(&s, gaps, HandDoes::Brushes, false, 0.0);
+            assert_eq!(undos(&out), 1, "{gaps:?}, brushing, no pen: {out:?}");
+            let s = tablet_session();
+            let (out, moved) = hand_by_the_pen(&s, gaps, HandDoes::Drags, false, 0.0);
+            assert!(moved && out.contains(&TouchCommand::ViewMoved), "{gaps:?}, dragging, no pen: {out:?}");
+            let s = tablet_session();
+            let (_, moved) = hand_by_the_pen(&s, gaps, HandDoes::Twists, false, 0.0);
+            assert!(moved, "{gaps:?}, twisting, no pen");
+        }
+        // three brushing: redo
+        let s = tablet_session();
+        let (out, _) = hand_by_the_pen(&s, &[0.0, 20.0, 60.0], HandDoes::Brushes, false, 0.0);
+        assert!(redid_once(&out), "{out:?}");
+    }
+
+    /// The hand comes down as the pen does: with the pen drawing it does nothing and the stroke
+    /// goes on; already down, two of its touches together (a gesture about to move the canvas or
+    /// tap) when the pen comes over the canvas, it is set aside: it moves nothing after, and lifts
+    /// undoing nothing. Its touches landing as the system ends the pen's hover (as some do as a
+    /// touch lands) are the hand's too.
+    #[test]
+    fn a_hand_landing_as_the_pen_draws_or_comes_over_does_nothing() {
+        // the pen drawing as the hand drags beside it
+        let s = tablet_session();
+        s.touch_down(9, PointerKind::Stylus, at(600.0, 400.0, 0.0));
+        let (out, moved) = hand_by_the_pen(&s, &[0.0, 30.0], HandDoes::Drags, false, 10.0);
+        assert!(!moved && undos(&out) == 0 && !out.contains(&TouchCommand::ViewMoved), "{out:?}");
+        assert!(painting(&s));
+        s.touch_move(9, at(700.0, 420.0, 2700.0));
+        assert!(s.touch_up(9, at(720.0, 430.0, 2720.0)).contains(&TouchCommand::StrokeEnded));
+        // two of the hand's touches down a moment before the pen comes over the canvas
+        let s = tablet_session();
+        let mut out = s.touch_down(1, PointerKind::Finger, at(1400.0, 1000.0, 0.0));
+        out.extend(s.touch_down(2, PointerKind::Finger, at(1240.0, 840.0, 20.0)));
+        assert_eq!(s.touches().mode, Mode::Gesture);
+        out.extend(s.set_touch_pen_hovering(true));
+        assert!(out.contains(&TouchCommand::CursorGone), "{out:?}");
+        let before = s.shared.lock().view;
+        for k in 1..=40 {
+            let ms = 20.0 + 8.0 * f64::from(k);
+            let dx = -10.0 * k as f32;
+            s.set_touch_pen_hovering(true);
+            out.extend(s.touch_moves(vec![
+                TouchMove { id: 1, samples: at(1400.0 + dx, 1000.0, ms) },
+                TouchMove { id: 2, samples: at(1240.0 + dx, 840.0, ms) },
+            ]));
+        }
+        out.extend(s.touch_up(2, at(840.0, 840.0, 360.0)));
+        out.extend(s.touch_up(1, at(1000.0, 1000.0, 370.0)));
+        out.extend(wait_until(&s, 3000.0));
+        assert_eq!(s.shared.lock().view, before, "the canvas moved");
+        assert!(!out.iter().any(|c| matches!(c, TouchCommand::Undo | TouchCommand::ViewMoved)), "{out:?}");
+        // the hover ended by the system as the hand lands: the hand's, brushing or dragging
+        for how in [HandDoes::Brushes, HandDoes::Drags] {
+            let s = tablet_session();
+            s.set_touch_pen_hovering(true);
+            s.set_touch_pen_hovering(false);
+            let (out, moved) = hand_by_the_pen(&s, &[0.0, 20.0], how, false, 0.0);
+            assert!(out.is_empty() && !moved, "{how:?}: {out:?}");
+        }
+    }
+
+    /// Where the system takes a hand resting by the pen back itself (an iPad), fingers landing
+    /// together while the pen is held over the canvas still make a gesture: two brushing the glass
+    /// undo, and dragging moves the canvas; one alone is still the hand's.
+    #[test]
+    fn where_the_system_takes_the_hand_fingers_together_by_the_hovering_pen_still_gesture() {
+        let s = tablet_session();
+        palms_by_system(&s);
+        let (out, _) = hand_by_the_pen(&s, &[0.0, 40.0], HandDoes::Brushes, true, 0.0);
+        assert_eq!(undos(&out), 1, "{out:?}");
+        let s = tablet_session();
+        palms_by_system(&s);
+        let (out, moved) = hand_by_the_pen(&s, &[0.0, 40.0], HandDoes::Drags, true, 0.0);
+        assert!(moved && out.contains(&TouchCommand::ViewMoved), "{out:?}");
+        let s = tablet_session();
+        palms_by_system(&s);
+        let (out, moved) = hand_by_the_pen(&s, &[0.0], HandDoes::Drags, true, 0.0);
+        assert!(out.is_empty() && !moved, "{out:?}");
+        // the core's own settings: the system's say on iOS only
+        assert_eq!(TouchSettings::default().system_palms, cfg!(target_os = "ios"));
+        let g = crate::gestures::GestureSettings::new(crate::gestures::KeptGestures::default());
+        assert_eq!(g.touch_settings(650.0).system_palms, cfg!(target_os = "ios"));
+    }
+
+    use crate::gestures::{GesturePurpose, Trigger};
+
+    /// Where the pen is as a way of touching is replayed (see [`android_does`]).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum PenThen {
+        /// Not near: long gone.
+        Away,
+        /// Lifted from the glass just before, no hover told (a pen that tells none).
+        JustLifted,
+        /// Held over the canvas, its hover told before every event.
+        Hovering,
+    }
+
+    /// What a way of touching did, replayed as Android hands it over (see [`android_does`]).
+    struct Done {
+        out: Vec<TouchCommand>,
+        /// The tool while its stroke was down, and whether that stroke followed the drawing guide.
+        tool: Option<ToolKind>,
+        assisted: bool,
+        /// Whether the layer's drawing assist turned over.
+        assist_turned: bool,
+    }
+
+    /// GitHub #588 (OnePlus Pad 3, 0.0.9: "most of the gestures don't work"): `trigger` replayed as
+    /// Android hands a touch over (a tablet at two pixels a point; every pointer's move in one
+    /// event every 8 ms, with the pen's hover told before each event while it hovers; the
+    /// touches' waits run as they fall due), the pen as `pen` is, from `from` ms. A pen button's
+    /// press is followed by a finger's touch (what an eyedropper it opens picks with) and a pen's
+    /// stroke (what a button held to erase erases with).
+    fn android_does(s: &CanvasSession, trigger: Trigger, pen: PenThen, from: f64) -> Done {
+        let mut out = Vec::new();
+        let (mut tool, mut assisted) = (None, false);
+        let assist_before = s.guide().assisted;
+        if pen == PenThen::JustLifted {
+            s.touch_down(9, PointerKind::Stylus, at(1800.0, 200.0, from - 120.0));
+            s.touch_move(9, at(1840.0, 220.0, from - 100.0));
+            s.touch_up(9, at(1860.0, 230.0, from - 80.0));
+        }
+        let hover = |out: &mut Vec<TouchCommand>| {
+            if pen == PenThen::Hovering {
+                out.extend(s.set_touch_pen_hovering(true));
+            }
+        };
+        // fingers (`kind`) landing (id, x, y, ms after `from`), moved to where `place` has them at
+        // each 8 ms, all lifting at `lifts`: what they asked for, and the tool and assist mid-way
+        let mut fingers = |out: &mut Vec<TouchCommand>,
+                           kind: PointerKind,
+                           lands: &[(u64, f32, f32, f64)],
+                           lifts: f64,
+                           place: &dyn Fn(usize, f64) -> (f32, f32)| {
+            let mut down = vec![false; lands.len()];
+            let mut ms = from;
+            while ms <= from + lifts + 8.0 {
+                out.extend(wait_until(s, ms));
+                for (i, &(id, x, y, t)) in lands.iter().enumerate() {
+                    if !down[i] && ms >= from + t && ms < from + lifts {
+                        hover(out);
+                        down[i] = true;
+                        out.extend(s.touch_down(id, kind, at(x, y, ms)));
+                    }
+                }
+                let moves: Vec<TouchMove> = lands
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| down[*i] && ms < from + lifts)
+                    .map(|(i, &(id, x, y, _))| {
+                        let (dx, dy) = place(i, ms - from);
+                        TouchMove { id, samples: at(x + dx, y + dy, ms) }
+                    })
+                    .collect();
+                if !moves.is_empty() {
+                    hover(out);
+                    out.extend(s.touch_moves(moves));
+                }
+                if ms >= from + lifts * 0.5 && tool.is_none() && down.iter().any(|d| *d) {
+                    tool = Some(s.info().tool);
+                    assisted = s.shared.lock().force_assist;
+                }
+                for (i, &(id, x, y, _)) in lands.iter().enumerate() {
+                    if down[i] && ms + 8.0 > from + lifts {
+                        hover(out);
+                        down[i] = false;
+                        let (dx, dy) = place(i, lifts);
+                        out.extend(s.touch_up(id, at(x + dx, y + dy, from + lifts)));
+                    }
+                }
+                ms += 8.0;
+            }
+        };
+        let wobble = |i: usize, t: f64| -> (f32, f32) {
+            (((t * 0.37) as f32 + i as f32).sin(), ((t * 0.53) as f32 + i as f32).cos())
+        };
+        let stroke = |_: usize, t: f64| -> (f32, f32) { ((t / 160.0).min(1.0) as f32 * 300.0, 0.0) };
+        let one = [(1, 800.0, 600.0, 0.0)];
+        match trigger {
+            Trigger::Touch => fingers(&mut out, PointerKind::Finger, &one, 160.0, &stroke),
+            Trigger::Pen => fingers(&mut out, PointerKind::Stylus, &one, 160.0, &stroke),
+            Trigger::ModifyTouch | Trigger::ModifyPen => {
+                s.set_modify_held(true);
+                let kind = if trigger == Trigger::ModifyTouch { PointerKind::Finger } else { PointerKind::Stylus };
+                fingers(&mut out, kind, &one, 160.0, &stroke);
+                s.set_modify_held(false);
+            }
+            Trigger::Hold => fingers(&mut out, PointerKind::Finger, &one, 1200.0, &wobble),
+            Trigger::FourTap => {
+                let lands =
+                    [(1, 500.0, 900.0, 0.0), (2, 660.0, 860.0, 15.0), (3, 820.0, 850.0, 30.0), (4, 980.0, 880.0, 45.0)];
+                fingers(&mut out, PointerKind::Finger, &lands, 150.0, &wobble);
+            }
+            Trigger::ThreeSwipe => {
+                let lands = [(1, 600.0, 400.0, 0.0), (2, 760.0, 380.0, 10.0), (3, 920.0, 400.0, 20.0)];
+                let down =
+                    |_: usize, t: f64| -> (f32, f32) { (0.0, ((t - 30.0).max(0.0) / 240.0).min(1.0) as f32 * 400.0) };
+                fingers(&mut out, PointerKind::Finger, &lands, 300.0, &down);
+            }
+            Trigger::Scrub => {
+                let lands = [(1, 600.0, 700.0, 0.0), (2, 760.0, 680.0, 10.0), (3, 920.0, 700.0, 20.0)];
+                // five legs 200 pixels (100 points) each way, 60 ms a leg
+                let scrub = |_: usize, t: f64| -> (f32, f32) {
+                    let leg = ((t - 30.0).max(0.0) / 60.0).min(5.0);
+                    let (n, part) = (leg.floor(), leg.fract() as f32);
+                    let x = if n as i32 % 2 == 0 { part * 200.0 } else { 200.0 - part * 200.0 };
+                    (if leg >= 5.0 { 200.0 } else { x }, 0.0)
+                };
+                fingers(&mut out, PointerKind::Finger, &lands, 360.0, &scrub);
+            }
+            Trigger::PenDoubleTap | Trigger::PenSqueeze => {
+                let second = trigger == Trigger::PenSqueeze;
+                hover(&mut out);
+                out.extend(s.touch_pen_button(second, 900.0, 500.0));
+                // a finger's touch, after a moment: what an eyedropper it opened picks with
+                let later = from + 400.0;
+                if pen == PenThen::Away {
+                    out.extend(s.touch_down(2, PointerKind::Finger, at(700.0, 700.0, later)));
+                    out.extend(s.touch_up(2, at(700.0, 700.0, later + 40.0)));
+                }
+                // the pen's stroke while the button is held
+                let before = s.info().tool;
+                hover(&mut out);
+                out.extend(s.touch_down(3, PointerKind::Stylus, at(900.0, 500.0, later + 300.0)));
+                out.extend(s.touch_move(3, at(1000.0, 520.0, later + 320.0)));
+                if tool.is_none() {
+                    tool = Some(s.info().tool);
+                }
+                out.extend(s.touch_up(3, at(1100.0, 540.0, later + 340.0)));
+                s.touch_pen_button_up(second);
+                out.extend(wait_until(s, later + 2000.0));
+                let _ = before;
+            }
+            Trigger::TapModify => {}
+        }
+        out.extend(wait_until(s, from + 5000.0));
+        let assist_turned = s.guide().assisted != assist_before;
+        Done { out, tool, assisted, assist_turned }
+    }
+
+    /// Whether what a way of touching did is what `purpose` set it to do.
+    fn did(purpose: GesturePurpose, trigger: Trigger, d: &Done) -> bool {
+        let has = |f: &dyn Fn(&TouchCommand) -> bool| d.out.iter().any(f);
+        let pen_button = matches!(trigger, Trigger::PenDoubleTap | Trigger::PenSqueeze);
+        match purpose {
+            GesturePurpose::Smudge => d.tool == Some(ToolKind::Smudge),
+            GesturePurpose::Erase => d.tool == Some(ToolKind::Erase),
+            GesturePurpose::Assisted if pen_button => d.assist_turned,
+            GesturePurpose::Assisted => d.assisted,
+            GesturePurpose::Eyedropper => has(&|c| matches!(c, TouchCommand::Pick { .. })),
+            GesturePurpose::Quickshape => has(&|c| *c == TouchCommand::QuickShapeLast),
+            GesturePurpose::Quickmenu => has(&|c| matches!(c, TouchCommand::QuickMenu { .. })),
+            GesturePurpose::FullScreen => has(&|c| *c == TouchCommand::ToggleBars),
+            GesturePurpose::ClearLayer => has(&|c| *c == TouchCommand::ClearLayer),
+            GesturePurpose::CopyPaste => has(&|c| *c == TouchCommand::CopyPaste),
+            GesturePurpose::LayerSelect => has(&|c| matches!(c, TouchCommand::LayerSelect { .. })),
+            GesturePurpose::Hover | GesturePurpose::General => true,
+        }
+    }
+
+    /// GitHub #588: every switch of Gesture controls that a touch on the canvas sets off (all but
+    /// Tap □, which the app's button does, and the pages' own settings), turned on alone as the
+    /// Android app sets it (the core's settings, a mouse doing what a finger does), and replayed as
+    /// Android hands its touches over: it does what its page says, with the pen away. With the pen
+    /// just lifted, fingers together, □ held, and the pen's own still do (a finger alone is the hand
+    /// that held it); with it held over the canvas, a finger without □ held is the hand's.
+    #[test]
+    fn every_gesture_control_does_what_it_is_set_to_as_android_hands_it_over() {
+        use crate::gestures::{GestureSettings, KeptGestures, gesture_options, gesture_purposes};
+        let (mut cases, mut wrong) = (0, Vec::new());
+        for purpose in gesture_purposes() {
+            for option in gesture_options(purpose) {
+                let Some(trigger) = option.trigger.filter(|t| *t != Trigger::TapModify) else { continue };
+                for pen in [PenThen::Away, PenThen::JustLifted, PenThen::Hovering] {
+                    let g = GestureSettings::new(KeptGestures::default());
+                    g.set(purpose, option.key.clone(), true);
+                    let s = tablet_session();
+                    s.set_touch_settings(TouchSettings { pointer_follows_touch: true, ..g.touch_settings(650.0) });
+                    let d = android_does(&s, trigger, pen, 1000.0);
+                    let alone = matches!(trigger, Trigger::Touch | Trigger::Hold);
+                    let finger = alone || matches!(trigger, Trigger::FourTap | Trigger::ThreeSwipe | Trigger::Scrub);
+                    let hand = match pen {
+                        PenThen::Away => false,
+                        PenThen::JustLifted => alone,
+                        PenThen::Hovering => finger,
+                    };
+                    let done = did(purpose, trigger, &d);
+                    if done == hand {
+                        wrong.push(format!(
+                            "{purpose:?} {trigger:?}, pen {pen:?}: {} (tool {:?}, assisted {}): {:?}",
+                            if hand { "done by the hand" } else { "not done" },
+                            d.tool,
+                            d.assisted,
+                            d.out
+                        ));
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} of {cases}:\n{}", wrong.len(), wrong.join("\n"));
+        assert!(cases >= 150, "{cases} cases");
+    }
+
+    /// A pen stroke across the canvas from `ms` on (its pointer `id`): what the app is asked.
+    fn crosses(s: &CanvasSession, id: u64, kind: PointerKind, ms: f64) -> Vec<TouchCommand> {
+        let mut out = s.touch_down(id, kind, at(10.0, 10.0, ms));
+        out.extend(s.touch_move(id, at(60.0, 10.0, ms + 20.0)));
+        out.extend(s.touch_up(id, at(60.0, 10.0, ms + 40.0)));
+        out
+    }
+
+    fn turned_in(out: &[TouchCommand]) -> Vec<&TouchCommand> {
+        out.iter().filter(|c| matches!(c, TouchCommand::StrokeTurned { .. })).collect()
+    }
+
+    /// #617: a pen set to erase in Gesture controls, the brush in hand. The app is told of the first
+    /// stroke it makes so as the stroke ends, once a run, and of the tool each uses while it goes on
+    /// (the top bar's); not of one taken back, nor with the eraser chosen, nor with □ held to erase.
+    #[test]
+    fn a_pen_set_to_erase_is_told_of_once_and_its_tool_while_it_is_down() {
+        let s = session();
+        let erase = Some(GestureAction::Erase);
+        let tells = TouchCommand::StrokeTurned { purpose: GesturePurpose::Erase, pen: true };
+        let (uses, over) =
+            (TouchCommand::StrokeTool { tool: Some(ToolKind::Erase) }, TouchCommand::StrokeTool { tool: None });
+        // □ held to erase: the person's own doing, though its tool is told
+        s.set_touch_settings(TouchSettings { modify_pen: erase, ..TouchSettings::default() });
+        s.set_modify_held(true);
+        let out = crosses(&s, 1, PointerKind::Stylus, 0.0);
+        s.set_modify_held(false);
+        assert!(turned_in(&out).is_empty() && out.contains(&uses) && out.last() == Some(&over), "{out:?}");
+        // the pen set so, the eraser chosen as well: nothing to say
+        s.set_touch_settings(TouchSettings { pen: erase, ..TouchSettings::default() });
+        s.set_tool(ToolKind::Erase);
+        assert!(turned_in(&crosses(&s, 2, PointerKind::Stylus, 1000.0)).is_empty());
+        s.set_tool(ToolKind::Paint);
+        // taken back (a hand's): not a stroke
+        s.touch_down(3, PointerKind::Stylus, at(10.0, 10.0, 2000.0));
+        let out = s.touch_cancel_one(3);
+        assert!(turned_in(&out).is_empty() && out.last() == Some(&over), "{out:?}");
+        // with the brush chosen: its tool as it lands, and as it lifts that it was set so
+        let down = s.touch_down(4, PointerKind::Stylus, at(10.0, 10.0, 3000.0));
+        assert!(down.contains(&uses) && turned_in(&down).is_empty(), "{down:?}");
+        assert!(!s.touch_move(4, at(60.0, 10.0, 3020.0)).contains(&uses), "told once a stroke");
+        let up = s.touch_up(4, at(60.0, 10.0, 3040.0));
+        assert!(up.contains(&TouchCommand::StrokeEnded) && turned_in(&up) == [&tells], "{up:?}");
+        assert_eq!(up.last(), Some(&over));
+        assert_eq!(s.info().tool, ToolKind::Paint);
+        // never again in the run, on whatever it erases (or in another artwork); the tool each time
+        for (k, again) in [&s, &s, &session()].into_iter().enumerate() {
+            again.set_touch_settings(TouchSettings { pen: erase, ..TouchSettings::default() });
+            let out = crosses(again, 5, PointerKind::Stylus, 4000.0 + 1000.0 * k as f64);
+            assert!(turned_in(&out).is_empty() && out.contains(&uses), "{out:?}");
+        }
+        // the pen painting as ever asks nothing of either
+        s.set_touch_settings(TouchSettings::default());
+        let out = crosses(&s, 6, PointerKind::Stylus, 9000.0);
+        assert!(!out.iter().any(|c| matches!(c, TouchCommand::StrokeTool { .. } | TouchCommand::StrokeTurned { .. })));
+    }
+
+    /// A finger set to smudge, under Touch: told as the pen is, but not for a pinch's first finger, nor
+    /// on a layer that takes no paint (which the app says as ever).
+    #[test]
+    fn a_finger_set_to_smudge_is_told_of_but_not_as_a_pinch_begins_or_on_a_locked_layer() {
+        let s = session();
+        s.set_touch_settings(TouchSettings { touch: Some(GestureAction::Smudge), ..TouchSettings::default() });
+        let mut out = s.touch_down(1, PointerKind::Finger, at(10.0, 10.0, 0.0));
+        out.extend(s.touch_down(2, PointerKind::Finger, at(50.0, 50.0, 60.0)));
+        out.extend(s.touch_up(1, at(10.0, 10.0, 400.0)));
+        out.extend(s.touch_up(2, at(50.0, 50.0, 420.0)));
+        assert!(turned_in(&out).is_empty(), "{out:?}");
+        assert!(out.contains(&TouchCommand::StrokeTool { tool: None }), "{out:?}");
+        let layer = s.layers()[0].id;
+        s.set_layer_locked(layer, true);
+        assert!(turned_in(&crosses(&s, 3, PointerKind::Finger, 1000.0)).is_empty());
+        s.set_layer_locked(layer, false);
+        let out = crosses(&s, 4, PointerKind::Finger, 2000.0);
+        assert_eq!(turned_in(&out), [&TouchCommand::StrokeTurned { purpose: GesturePurpose::Smudge, pen: false }]);
+        let said = crate::stroke_turned_notice(GesturePurpose::Smudge, false);
+        assert_eq!((said.as_str(), out.contains(&TouchCommand::StrokeEnded)), ("Touch is set to smudge", true));
+    }
+
+    /// Told once more, of a stroke that leaves nothing to see on an empty layer: the same layer as the
+    /// first's, though the first was undone; never a third time; and not of one erasing what is painted.
+    /// The canvas knows which layers are empty without asking the GPU, and says so of none that isn't:
+    /// held against the GPU's own finding at each step, in the artwork saved and opened again too.
+    #[test]
+    fn a_pen_set_to_erase_is_told_of_once_more_on_an_empty_layer() {
+        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        // which of the layers the canvas knows to be empty, the work so far done; none of them painted
+        let empty = |s: &CanvasSession| -> Vec<bool> {
+            let mut st = s.shared.lock();
+            st.flush();
+            let ids: Vec<_> = st.doc.pixel_layer_ids().collect();
+            let (canvas, gpu) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+            let painted = canvas.painted_boxes(gpu, &ids);
+            let known: Vec<bool> = ids.iter().map(|id| canvas.layer_is_blank(*id)).collect();
+            for (known, painted) in known.iter().zip(&painted) {
+                assert!(!known || painted.is_none(), "known as empty, painted within {painted:?}");
+            }
+            known
+        };
+        let erasing = TouchSettings { pen: Some(GestureAction::Erase), ..TouchSettings::default() };
+        let s = session();
+        s.use_gpu(gpu.clone());
+        s.show_in(64, 64);
+        let lower = s.layers()[0].id;
+        let upper = s.add_layer();
+        assert_eq!(empty(&s), [true, true], "just made");
+        // the lower layer painted: erasing there is told of, the run's first, and leaves the rest
+        s.select_layer(lower);
+        crosses(&s, 1, PointerKind::Stylus, 0.0);
+        assert!(!s.shared.lock().canvas.as_ref().unwrap().layer_is_blank(procraft_engine::document::LayerId(lower)));
+        assert_eq!(empty(&s), [false, true], "the lower painted");
+        s.set_touch_settings(erasing.clone());
+        assert_eq!(turned_in(&crosses(&s, 2, PointerKind::Stylus, 1000.0)).len(), 1);
+        assert!(turned_in(&crosses(&s, 3, PointerKind::Stylus, 2000.0)).is_empty(), "painted there");
+        // on the empty one: once more (a stroke there undone first leaves it known as empty), never again
+        s.select_layer(upper);
+        s.set_touch_settings(TouchSettings { modify_pen: Some(GestureAction::Erase), ..TouchSettings::default() });
+        s.set_modify_held(true);
+        crosses(&s, 4, PointerKind::Stylus, 3000.0);
+        s.set_modify_held(false);
+        assert_eq!(empty(&s), [false, true], "only erased");
+        s.undo();
+        assert_eq!(empty(&s), [false, true], "that undone");
+        s.redo();
+        assert_eq!(empty(&s), [false, true], "and redone");
+        s.set_touch_settings(erasing);
+        assert_eq!(turned_in(&crosses(&s, 5, PointerKind::Stylus, 4000.0)).len(), 1, "nothing to see");
+        for k in 0..3 {
+            assert!(turned_in(&crosses(&s, 6, PointerKind::Stylus, 5000.0 + 1000.0 * f64::from(k))).is_empty());
+        }
+        // saved and opened again: the empty layer known as it is read; painted, then undone, no more told
+        let dir = std::env::temp_dir().join(format!("procraft-turned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.to_string_lossy().into_owned();
+        s.save(path.clone()).unwrap();
+        let painted = empty(&s);
+        let again = CanvasSession::open(path).unwrap();
+        again.use_gpu(gpu);
+        again.show_in(64, 64);
+        assert_eq!(empty(&again).len(), 2);
+        assert!(empty(&again)[1] && painted[1], "read as empty");
+        again.select_layer(upper);
+        crosses(&again, 7, PointerKind::Stylus, 9000.0);
+        assert!(!empty(&again)[1], "painted");
+        again.undo();
+        empty(&again);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A stroke erasing or smudging in place of the brush (a touch set to erase or smudge) ends as
@@ -4561,19 +5592,47 @@ mod tests {
         out.iter().filter(|c| **c == TouchCommand::Undo).count()
     }
 
-    /// Two fingers tapped just after the pen lifts, or with it held over the canvas, landing as
-    /// far apart as hands land them: each tap undoes once (fingers landing up to 100 ms apart
-    /// did, and a tap 120 ms or more apart was taken for a hand: nothing).
+    /// The touches as on a system that takes a hand resting by the pen back itself (an iPad).
+    fn palms_by_system(s: &CanvasSession) {
+        s.set_touch_settings(TouchSettings { system_palms: true, ..TouchSettings::default() });
+    }
+
+    /// How the pen was just before two fingers tapped (see
+    /// [`two_fingers_tapped_by_the_pen_undo_however_far_apart_hands_land_them`]).
+    #[derive(Clone, Copy, Debug)]
+    enum PenBefore {
+        /// Lifted, no hover told.
+        Lifted,
+        /// Lifted, held over the canvas, then gone from over it (past the system's grace).
+        LeftHover,
+        /// Held over the canvas still, on a system that takes a hand back itself.
+        HoveringSystemPalms,
+    }
+
+    /// Two fingers tapped just after the pen lifts, or leaves from over the canvas, or with it held
+    /// over the canvas where the system takes a hand back itself, landing as far apart as hands
+    /// land them: each tap undoes once (fingers landing up to 100 ms apart did, and a tap 120 ms or
+    /// more apart was taken for a hand: nothing).
     #[test]
     fn two_fingers_tapped_by_the_pen_undo_however_far_apart_hands_land_them() {
         for gap in [0.0, 40.0, 90.0, 120.0, 160.0, 200.0, 240.0] {
-            for hovering in [false, true] {
+            for before in [PenBefore::Lifted, PenBefore::LeftHover, PenBefore::HoveringSystemPalms] {
                 let s = session();
                 s.touch_down(5, PointerKind::Stylus, at(300.0, 100.0, 0.0));
                 s.touch_move(5, at(340.0, 120.0, 20.0));
                 s.touch_up(5, at(360.0, 130.0, 50.0));
-                if hovering {
-                    s.set_touch_pen_hovering(true);
+                match before {
+                    PenBefore::Lifted => {}
+                    PenBefore::LeftHover => {
+                        s.set_touch_pen_hovering(true);
+                        s.set_touch_pen_hovering(false);
+                        let past = std::time::Duration::from_secs_f32(HOVER_TOUCH_GRACE_S + 0.05);
+                        s.touches().hover_ended = std::time::Instant::now().checked_sub(past);
+                    }
+                    PenBefore::HoveringSystemPalms => {
+                        palms_by_system(&s);
+                        s.set_touch_pen_hovering(true);
+                    }
                 }
                 // a tenth of a second after the pen lifts
                 let from = 150.0;
@@ -4582,12 +5641,13 @@ mod tests {
                 out.extend(wait_until(&s, from + gap + 90.0));
                 out.extend(s.touch_up(2, at(220.0, 300.0, from + gap + 90.0)));
                 out.extend(s.touch_up(1, at(100.0, 300.0, from + gap + 100.0)));
-                assert_eq!(undos(&out), 1, "{gap} ms apart, hovering {hovering}: {out:?}");
+                assert_eq!(undos(&out), 1, "{gap} ms apart, {before:?}: {out:?}");
                 assert!(!out.contains(&TouchCommand::StrokeEnded), "{gap} ms apart: {out:?}");
             }
         }
         // three fingers, the last landing 240 ms after the first: redo
         let s = session();
+        palms_by_system(&s);
         s.set_touch_pen_hovering(true);
         let mut out = s.touch_down(1, PointerKind::Finger, at(100.0, 300.0, 0.0));
         out.extend(s.touch_down(2, PointerKind::Finger, at(220.0, 300.0, 200.0)));
@@ -4598,6 +5658,7 @@ mod tests {
         assert!(redid_once(&out), "{out:?}");
         // fingers landing further apart than a gesture takes them are still the hand's
         let s = session();
+        palms_by_system(&s);
         s.set_touch_pen_hovering(true);
         let mut out = s.touch_down(1, PointerKind::Finger, at(100.0, 300.0, 0.0));
         out.extend(s.touch_down(2, PointerKind::Finger, at(220.0, 300.0, 300.0)));
@@ -4678,8 +5739,10 @@ mod tests {
         out.extend(s.touch_up(1, at(220.0, 100.0, 4100.0)));
         out.extend(s.touch_up(0, at(100.0, 100.0, 4110.0)));
         assert_eq!(undos(&out), 1, "{out:?}");
-        // the platform listing what the touches hold already changes nothing
+        // the platform listing what the touches hold already changes nothing (the pen held over a
+        // canvas whose system takes a hand back itself, a finger waits for another to land)
         let s = session();
+        palms_by_system(&s);
         s.set_touch_pen_hovering(true);
         assert!(s.touch_pointers(vec![1]).is_empty());
         assert!(s.touch_down(1, PointerKind::Finger, at(100.0, 300.0, 0.0)).is_empty());
@@ -5444,6 +6507,32 @@ mod tests {
         assert!(!pinch(&shown(1.0), -2.2, 150.0, 0.0).contains(&TouchCommand::Fit));
     }
 
+    /// Zoomed in and drawing, a pinch to zoom out a little never goes all the way out: however
+    /// quick, it fits only a canvas it leaves smaller than fitted; and a slow one whose moves come
+    /// in late, all at once (the interface held up), is as slow as its fingers were.
+    #[test]
+    fn a_pinch_out_from_close_up_or_held_up_on_its_way_fits_nothing() {
+        let s = shown(8.0);
+        let fitted = shown(1.0);
+        assert!(!pinch(&s, -5.0, 120.0, 0.0).contains(&TouchCommand::Fit));
+        assert!(zoom(&s) > zoom(&fitted) * 2.0, "{} of {}", zoom(&s), zoom(&fitted));
+        // a spread of 600 shrunk to 420 over 0.3 s, heard of only as the fingers lift
+        let s = shown(1.0);
+        s.touch_down(1, PointerKind::Finger, at(100.0, 300.0, 0.0));
+        s.touch_down(2, PointerKind::Finger, at(700.0, 300.0, 0.0));
+        let late = |x: f32, way: f32| -> Vec<PenSample> {
+            (1..=30).flat_map(|i| at(x + way * 3.0 * i as f32, 300.0, f64::from(i) * 10.0)).collect()
+        };
+        s.touch_moves(vec![
+            TouchMove { id: 1, samples: late(100.0, 1.0) },
+            TouchMove { id: 2, samples: late(700.0, -1.0) },
+        ]);
+        let mut out = s.touch_up(2, at(610.0, 300.0, 301.0));
+        out.extend(s.touch_up(1, at(190.0, 300.0, 305.0)));
+        assert!(zoom(&s) < zoom(&fitted), "it did end smaller than fitted");
+        assert!(!out.contains(&TouchCommand::Fit), "{out:?}");
+    }
+
     /// A list with a plugin on the gesture lock's hook that locks part `part` of the view.
     fn locking(part: i32) -> std::sync::Arc<crate::hooks::Hooks> {
         let code = format!(
@@ -5640,13 +6729,14 @@ mod tests {
         s.touch_up(1, at(260.0, 230.0, 132.0));
         assert!(s.shared.lock().stroke.is_none());
         assert_eq!(s.guide().centre, centre);
-        // two fingers held still don't undo again and again, nor tapped once
+        // two fingers held still undo again and again (see editor_undo_tests.rs); lifted sooner, a tap
         s.touch_down(1, PointerKind::Finger, at(100.0, 100.0, 1000.0));
         s.touch_down(2, PointerKind::Finger, at(300.0, 100.0, 1010.0));
-        assert_eq!(s.touch_deadline(), None);
+        assert!(s.touch_deadline().is_some());
         let mut out = s.touch_up(2, at(300.0, 100.0, 1080.0));
         out.extend(s.touch_up(1, at(100.0, 100.0, 1090.0)));
-        assert!(!out.contains(&TouchCommand::Undo), "{out:?}");
+        // (a tap asks once: the editor's own last change goes back)
+        assert_eq!(out.iter().filter(|c| **c == TouchCommand::Undo).count(), 1, "{out:?}");
         // a slow pinch zooms the canvas out, and it stays so
         let before = zoom(&s);
         let out = pinch(&s, -1.0, 450.0, 0.0);
@@ -5711,12 +6801,12 @@ mod tests {
         assert_eq!(frame(&s), narrower, "the frame stays on the canvas");
         let after = s.crop_shown().unwrap().corners;
         assert!(after[0] - before[0] > 30.0 && (after[1] - before[1]).abs() < 5.0, "{before:?} {after:?}");
-        // two fingers tapped undo nothing; a quick pinch in doesn't fit the canvas
+        // two fingers tapped undo the frame's last change; a quick pinch in doesn't fit the canvas
         s.touch_down(1, PointerKind::Finger, at(100.0, 100.0, 1000.0));
         s.touch_down(2, PointerKind::Finger, at(300.0, 100.0, 1010.0));
         let mut out = s.touch_up(2, at(300.0, 100.0, 1080.0));
         out.extend(s.touch_up(1, at(100.0, 100.0, 1090.0)));
-        assert!(!out.contains(&TouchCommand::Undo), "{out:?}");
+        assert_eq!(out.iter().filter(|c| **c == TouchCommand::Undo).count(), 1, "{out:?}");
         let out = pinch(&s, -5.0, 120.0, 0.0);
         assert!(!out.contains(&TouchCommand::Fit), "{out:?}");
         assert_eq!(frame(&s), narrower);
@@ -5854,6 +6944,93 @@ mod tests {
         s.shared.lock().display_scale
     }
 
+    /// Discord: while a finger holds the eyedropper, another finger's tap switches what it reads
+    /// (the canvas as shown, the current layer alone) and back at each next; the eyedropper is read
+    /// again where the first finger is, and the second finger moves nothing: no view, no undo, no
+    /// pick at its own place. A new pick begins on the canvas again. Before, the tap did nothing.
+    #[test]
+    fn another_fingers_tap_switches_what_the_eyedropper_reads() {
+        let s = session();
+        let flipped = || s.shared.pick_flipped.load(std::sync::atomic::Ordering::Relaxed);
+        let here = TouchCommand::Pick { x: 200.0, y: 200.0 };
+        s.touch_down(1, PointerKind::Finger, at(200.0, 200.0, 0.0));
+        assert!(s.touch_tick(400.0).contains(&here), "held still, it picks");
+        assert!(!flipped());
+        // another lands: nothing yet, and its moves pick nothing (the first finger holds it)
+        let out = s.touch_down(2, PointerKind::Finger, at(320.0, 300.0, 500.0));
+        assert!(out.is_empty(), "{out:?}");
+        assert!(!flipped());
+        assert_eq!(s.touches().mode, Mode::Pick);
+        let out = s.touch_move(2, at(325.0, 305.0, 520.0));
+        assert!(
+            !out.iter().any(|c| matches!(c, TouchCommand::Pick { .. })),
+            "the second finger's move picks nothing: {out:?}"
+        );
+        // lifted, it tapped: read again where the first finger is, and nothing else
+        assert_eq!(s.touch_up(2, at(325.0, 305.0, 540.0)), std::slice::from_ref(&here));
+        assert!(flipped(), "the layer alone");
+        // the first finger still moves it
+        assert!(s.touch_move(1, at(210.0, 205.0, 600.0)).contains(&TouchCommand::Pick { x: 210.0, y: 205.0 }));
+        // the next tap, by the same finger or another, switches back
+        s.touch_down(3, PointerKind::Finger, at(320.0, 300.0, 700.0));
+        assert_eq!(s.touch_up(3, at(320.0, 300.0, 740.0)), [TouchCommand::Pick { x: 210.0, y: 205.0 }]);
+        assert!(!flipped(), "the canvas again");
+        // a finger dragged, or resting a while, is no tap
+        s.touch_down(2, PointerKind::Finger, at(320.0, 300.0, 750.0));
+        s.touch_move(2, at(320.0, 380.0, 760.0));
+        assert_eq!(s.touch_up(2, at(320.0, 380.0, 770.0)), []);
+        s.touch_down(2, PointerKind::Finger, at(320.0, 300.0, 1000.0));
+        assert_eq!(s.touch_up(2, at(320.0, 300.0, 1900.0)), []);
+        assert!(!flipped());
+        // and once more, then it lets go
+        s.touch_down(2, PointerKind::Finger, at(320.0, 300.0, 2000.0));
+        s.touch_up(2, at(320.0, 300.0, 2030.0));
+        assert!(flipped());
+        assert!(s.touch_up(1, at(210.0, 205.0, 2100.0)).contains(&TouchCommand::PickDone));
+        // a pick after begins on the canvas; the holder lifting with another finger down ends it,
+        // and that finger does nothing more
+        s.touch_down(1, PointerKind::Finger, at(200.0, 200.0, 4000.0));
+        assert!(s.touch_tick(4400.0).contains(&here));
+        assert!(!flipped(), "each pick begins as the settings say");
+        s.touch_down(2, PointerKind::Finger, at(320.0, 300.0, 4500.0));
+        assert_eq!(s.touch_up(1, at(200.0, 200.0, 4550.0)), [TouchCommand::PickDone]);
+        assert_eq!(s.touch_move(2, at(300.0, 300.0, 4600.0)), []);
+        let out = s.touch_up(2, at(300.0, 300.0, 4650.0));
+        assert!(out.iter().all(|c| *c == TouchCommand::CursorGone), "{out:?}");
+        assert!(!flipped());
+    }
+
+    /// The eyedropper the modify button held opens, and the pen's (whose fingers are the hand's,
+    /// resting), switch by a finger's tap too, undoing nothing; the next pick opened so begins on
+    /// the canvas.
+    #[test]
+    fn a_fingers_tap_switches_the_modify_buttons_and_the_pens_eyedropper() {
+        let s = session();
+        let flipped = || s.shared.pick_flipped.load(std::sync::atomic::Ordering::Relaxed);
+        for kind in [PointerKind::Finger, PointerKind::Stylus] {
+            for (round, held) in [true, false].into_iter().enumerate() {
+                let t0 = 10_000.0 * (round + 1) as f64;
+                if held {
+                    s.set_modify_held(true);
+                } else {
+                    s.set_pick_next(true);
+                }
+                let here = TouchCommand::Pick { x: 70.0, y: 80.0 };
+                assert!(s.touch_down(1, kind, at(70.0, 80.0, t0)).contains(&here), "{kind:?} {held}");
+                assert!(!flipped(), "{kind:?} {held}: begins on the canvas");
+                assert_eq!(s.touch_down(2, PointerKind::Finger, at(300.0, 300.0, t0 + 100.0)), []);
+                assert_eq!(s.touch_up(2, at(300.0, 300.0, t0 + 160.0)), [here], "{kind:?} {held}");
+                assert!(flipped(), "{kind:?} {held}");
+                // a hand resting switches nothing
+                assert_eq!(s.touch_down(3, PointerKind::Finger, at(300.0, 300.0, t0 + 200.0)), []);
+                assert_eq!(s.touch_up(3, at(300.0, 300.0, t0 + 1500.0)), []);
+                assert!(flipped(), "{kind:?} {held}");
+                assert!(s.touch_up(1, at(70.0, 80.0, t0 + 1600.0)).contains(&TouchCommand::PickDone));
+                s.set_modify_held(false);
+            }
+        }
+    }
+
     /// A finger drawing small circles (2 points across, a turn every 200 ms, a sample every 8 ms)
     /// never stays within a still touch's 3 points long enough to hold, however near it stays to
     /// where it came down, and once it has gone 15 points all told it holds no more, kept still
@@ -5901,6 +7078,48 @@ mod tests {
         assert!(!s.touch_tick(1400.0).iter().any(|c| matches!(c, TouchCommand::Pick { .. })));
         assert!(!s.touch_tick(1699.0).iter().any(|c| matches!(c, TouchCommand::Pick { .. })));
         assert!(s.touch_tick(1700.0).iter().any(|c| matches!(c, TouchCommand::Pick { .. })));
+    }
+
+    /// #588: a finger held still on a screen whose samples wobble a pixel or two either way (a
+    /// touch screen's noise; a sample every 4 ms, a delivery every 8): it picks a colour at the
+    /// hold's 400 ms. It went 15 points all told within a tenth of a second or so, and the hold was
+    /// given up: Touch and hold never did what it was set to.
+    #[test]
+    fn a_finger_held_still_on_a_screen_that_wobbles_picks_at_the_hold_s_time() {
+        for (scale, wobble) in [(1.0f32, 1.0f32), (2.0, 1.0), (2.0, 2.0), (3.0, 2.0)] {
+            let s = session();
+            s.set_display_scale(scale);
+            s.touch_down(1, PointerKind::Finger, at(400.0, 400.0, 0.0));
+            let mut picked = None;
+            for k in 1..=100u32 {
+                let ms = 8.0 * f64::from(k);
+                let samples: Vec<PenSample> = (0..2u32)
+                    .map(|j| {
+                        let n = (2 * k + j) as f32;
+                        PenSample {
+                            x: 400.0 + (n * 2.4).sin() * wobble,
+                            y: 400.0 + (n * 3.7).cos() * wobble,
+                            pressure: 1.0,
+                            tilt: 0.0,
+                            orientation: 0.0,
+                            time_ms: ms - 4.0 * f64::from(1 - j),
+                            roll: 0.0,
+                        }
+                    })
+                    .collect();
+                let mut out = s.touch_move(1, samples);
+                out.extend(wait_until(&s, ms));
+                if picked.is_none() && out.iter().any(|c| matches!(c, TouchCommand::Pick { .. })) {
+                    picked = Some(ms);
+                }
+            }
+            let picked = picked.unwrap_or(f64::MAX);
+            assert!(
+                (400.0..=408.0).contains(&picked),
+                "{scale} pixels a point, {wobble} px wobble: picked at {picked}"
+            );
+            s.touch_up(1, at(400.0, 400.0, 900.0));
+        }
     }
 
     /// Draw and hold: a pen drawing small circles (2 points across) never keeps still for the
@@ -6254,6 +7473,48 @@ mod tests {
     /// the third held on, too), not before and not again; 60 points down, or 100 down and back up,
     /// do nothing. Scrubbed up and down in three legs of 100 points, they clear the layer on the
     /// third leg, still down, and open nothing as they lift. Legs of 46 points clear, 38 don't.
+    /// #588: three fingers scrubbed fast, as Android hands them over (a tablet at two pixels a
+    /// point, every finger's move in one event every 8 ms, none falling on a leg's end): five legs
+    /// of 100 points, each in 60 ms (a move of 13 points), clear the layer on the third leg; and
+    /// legs of 50 points as fast. The way back was measured from where the leg before counted, a
+    /// move past 40 points, so it came back only 40 points and never counted. Legs under 40
+    /// points still don't clear.
+    #[test]
+    fn three_fingers_scrubbed_fast_clear_the_layer() {
+        for (leg, clears) in [(200.0f32, true), (100.0, true), (70.0, false)] {
+            let s = session();
+            s.set_display_scale(2.0);
+            let fingers = [(1u64, 600.0f32, 700.0f32), (2, 760.0, 680.0), (3, 920.0, 700.0)];
+            for (k, (id, x, y)) in fingers.into_iter().enumerate() {
+                s.touch_down(id, PointerKind::Finger, at(x, y, 8.0 * k as f64));
+            }
+            let mut cleared_on = None;
+            for step in 1..=37u32 {
+                let ms = 16.0 + 8.0 * f64::from(step);
+                // (each move short of the legs' ends, as a touch screen's moves fall)
+                let along = ((f64::from(step) * 8.0 - 6.0) / 60.0).clamp(0.0, 5.0);
+                let (n, part) = (along.floor() as u32, along.fract() as f32);
+                let off = if along >= 5.0 {
+                    leg
+                } else if n % 2 == 0 {
+                    part * leg
+                } else {
+                    leg - part * leg
+                };
+                let moves = fingers.iter().map(|&(id, x, y)| TouchMove { id, samples: at(x + off, y, ms) }).collect();
+                if s.touch_moves(moves).contains(&TouchCommand::ClearLayer) {
+                    assert!(cleared_on.is_none(), "{leg} px legs: cleared twice");
+                    cleared_on = Some(n + 1);
+                }
+            }
+            if clears {
+                assert_eq!(cleared_on, Some(3), "{leg} px legs");
+            } else {
+                assert_eq!(cleared_on, None, "{leg} px legs");
+            }
+        }
+    }
+
     #[test]
     fn three_fingers_swiped_down_act_as_they_lift_and_scrubbed_clear_as_they_go() {
         let fingers = [(1, 560.0f32), (2, 640.0), (3, 720.0)];
@@ -6535,6 +7796,57 @@ mod tests {
         let out = s.touch_up(1, at(120.0, 50.0, 1040.0));
         assert!(out.iter().any(|c| matches!(c, TouchCommand::SelectionThreshold { done: true, .. })), "{out:?}");
         s.set_touch_selecting(None);
+    }
+
+    /// With Color Fill on, a touch held still in the selection tool picks a colour and selects
+    /// nothing; one that draws, or with Color Fill off, selects as ever.
+    #[test]
+    fn a_hold_in_the_selection_tool_picks_a_colour_with_color_fill_on() {
+        for kind in [SelectKind::Automatic, SelectKind::Freehand, SelectKind::Rectangle, SelectKind::Ellipse] {
+            for pointer in [PointerKind::Finger, PointerKind::Stylus] {
+                let s = session();
+                let hold = TouchSettings::default().hold_ms;
+                s.set_touch_selecting(Some(SelectTouch { kind, join: crate::SelectionJoin::Add, threshold: 0.5 }));
+                // off: held, it goes on selecting
+                s.touch_down(1, pointer, at(50.0, 50.0, 0.0));
+                let out = s.touch_tick(hold + 1.0);
+                assert!(!out.iter().any(|c| matches!(c, TouchCommand::Pick { .. })), "{kind:?} {out:?}");
+                s.touch_cancel();
+                s.set_selection_display(crate::SelectionDisplay::ColourFill);
+                // on: trembling, it picks where it went down, then under it, and is done as it lifts
+                s.touch_down(1, pointer, at(50.0, 50.0, 1000.0));
+                s.touch_move(1, at(52.0, 51.0, 1050.0));
+                assert!(s.touch_tick(1000.0 + hold - 1.0).is_empty());
+                let out = s.touch_tick(1000.0 + hold + 1.0);
+                assert!(out.contains(&TouchCommand::Pick { x: 50.0, y: 50.0 }), "{kind:?} {out:?}");
+                let out = s.touch_move(1, at(90.0, 80.0, 1100.0 + hold));
+                assert!(out.contains(&TouchCommand::Pick { x: 90.0, y: 80.0 }), "{kind:?} {out:?}");
+                let out = s.touch_up(1, at(90.0, 80.0, 1150.0 + hold));
+                assert!(out.contains(&TouchCommand::PickDone), "{kind:?} {out:?}");
+                assert!(!out.contains(&TouchCommand::SelectionChanged), "{kind:?} {out:?}");
+                assert!(s.freehand_path().is_empty() && !s.has_selection());
+                // drawn with, then held: it goes on selecting
+                s.touch_down(1, pointer, at(20.0, 20.0, 3000.0));
+                s.touch_move(1, at(90.0, 80.0, 3050.0));
+                let out = s.touch_tick(3000.0 + hold * 3.0);
+                assert!(!out.iter().any(|c| matches!(c, TouchCommand::Pick { .. })), "{kind:?} {out:?}");
+                s.touch_cancel();
+            }
+        }
+    }
+
+    /// A colour dragged out with the modify button held asks for Continue filling and uses the
+    /// button; without it, neither.
+    #[test]
+    fn a_colour_dragged_out_with_the_modify_button_held_goes_on_filling() {
+        let s = session();
+        assert!(!s.colour_drag_continues());
+        s.set_modify_held(true);
+        assert!(s.colour_drag_continues());
+        assert!(s.set_modify_held(false), "its tap does nothing");
+        assert!(!s.colour_drag_continues());
+        s.set_modify_held(true);
+        assert!(!s.set_modify_held(false));
     }
 
     #[test]
@@ -7034,10 +8346,21 @@ mod tests {
     #[test]
     fn three_fingers_tapped_with_the_pen_near_or_a_panel_open_redo_once() {
         for (k, fingers) in hands_three_finger_taps().iter().enumerate() {
-            // the pen held over the screen
+            // the pen just lifted
             let s = session();
+            s.touch_down(5, PointerKind::Stylus, at(600.0, 100.0, -100.0));
+            s.touch_up(5, at(640.0, 120.0, -60.0));
+            assert!(redid_once(&real_tap(&s, fingers, 1.0, 8.0, true)), "tap {k}, the pen just lifted");
+            // the pen held over the screen, where the system takes a hand back itself
+            let s = session();
+            palms_by_system(&s);
             s.set_touch_pen_hovering(true);
             assert!(redid_once(&real_tap(&s, fingers, 1.0, 8.0, true)), "tap {k}, the pen near");
+            // where it doesn't, the hand's: nothing
+            let s = session();
+            s.set_touch_pen_hovering(true);
+            let out = real_tap(&s, fingers, 1.0, 8.0, true);
+            assert!(out.is_empty(), "tap {k}, the pen held over the screen: {out:?}");
             // a panel open: the first finger waits to be a tap or a drag, then the others land
             let s = session();
             s.set_touch_panel_open(true);
@@ -7130,6 +8453,8 @@ mod tests {
         for hovering in [false, true] {
             let s = session();
             s.set_display_scale(2.0);
+            // the iPad's system takes a hand resting by the Pencil back itself
+            palms_by_system(&s);
             if hovering {
                 s.touch_pen_hover(Some(PenHover { x: 900.0, y: 300.0, height: 0.4, time_ms: 0.0 }));
             }

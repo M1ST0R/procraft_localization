@@ -6,7 +6,17 @@
 use std::borrow::Cow;
 
 pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
-    if let Some(translated) = crate::language_packs::translate_override(source) { return translated; }
+    translate_for_language(source, procraft_core::app_language())
+}
+
+fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, str> {
+    if let Some(translated) = crate::language_packs::translate_override(source) {
+        return translated;
+    }
+    // The fork's refined Russian overlay must not replace another language selected in the app.
+    if app_language != "ru" {
+        return Cow::Borrowed(procraft_core::tr(source));
+    }
     let translated = match source {
         "2D Grid" => "Сетка 2D",
         "2D Guide visibility" => "Показать направляющую 2D",
@@ -15,16 +25,26 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "3D painting with a finger" => "Рисование на 3D-модели пальцем",
         "3D preview" => "Предпросмотр 3D",
         "6B Pencil" => "Карандаш 6B",
-        "A Randomise button in the brush studio sets the brush's settings at random. Cancel takes it back." => "Кнопка «Случайно» в Студии кистей задаёт случайные параметры кисти. Отмена возвращает прежние настройки.",
+        "A Randomise button in the brush studio sets the brush's settings at random. Cancel takes it back." => {
+            "Кнопка «Случайно» в Студии кистей задаёт случайные параметры кисти. Отмена возвращает прежние настройки."
+        }
         "A finger kept still on the canvas clears the layer" => "Неподвижное касание холста пальцем очищает слой",
-        "A finger kept still on the canvas opens the copy and paste menu" => "Неподвижное касание холста пальцем открывает меню копирования и вставки",
-        "A finger kept still on the canvas opens the quick menu" => "Неподвижное касание холста пальцем открывает быстрое меню",
+        "A finger kept still on the canvas opens the copy and paste menu" => {
+            "Неподвижное касание холста пальцем открывает меню копирования и вставки"
+        }
+        "A finger kept still on the canvas opens the quick menu" => {
+            "Неподвижное касание холста пальцем открывает быстрое меню"
+        }
         "A finger kept still on the canvas picks a colour" => "Неподвижное касание холста пальцем выбирает цвет",
         "A finger kept still picks the layer drawn there" => "Неподвижное касание пальцем выбирает слой под ним",
         "A finger on the canvas picks a colour" => "Касание холста пальцем выбирает цвет",
-        "A finger opens the copy and paste menu while □ is held down" => "Палец открывает меню копирования и вставки при удержании □",
+        "A finger opens the copy and paste menu while □ is held down" => {
+            "Палец открывает меню копирования и вставки при удержании □"
+        }
         "A finger opens the quick menu while □ is held down" => "Палец открывает быстрое меню при удержании □",
-        "A finger paints a model; with □ held it turns it" => "Палец рисует на модели, а при удержании □ поворачивает её",
+        "A finger paints a model; with □ held it turns it" => {
+            "Палец рисует на модели, а при удержании □ поворачивает её"
+        }
         "A finger picks a colour while □ is held down" => "Палец выбирает цвет при удержании □",
         "A finger picks the layer drawn there while □ is held down" => "Палец выбирает слой под ним при удержании □",
         "A finger touch opens the copy and paste menu" => "Касание пальцем открывает меню копирования и вставки",
@@ -32,16 +52,30 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "A finger touch picks the layer drawn there" => "Касание пальцем выбирает слой под ним",
         "A finger touch shows or hides the interface" => "Касание пальцем показывает или скрывает интерфейс",
         "A finger touch turns the last stroke into a shape" => "Касание пальцем преобразует последний мазок в фигуру",
-        "A fitted canvas keeps clear of the top bar and the sidebar." => "Вписанный холст не заходит под верхнюю и боковую панели.",
-        "A floating bar of undo, redo, zoom, move and fit for one finger." => "Плавающая панель отмены, повтора, масштабирования и перемещения для управления одним пальцем.",
+        "A fitted canvas keeps clear of the top bar and the sidebar." => {
+            "Вписанный холст не заходит под верхнюю и боковую панели."
+        }
+        "A floating bar of undo, redo, zoom, move and fit for one finger." => {
+            "Плавающая панель отмены, повтора, масштабирования и перемещения для управления одним пальцем."
+        }
         "A line along it" => "Линия вдоль контура",
-        "A locked layer can’t be deleted. Unlock it first." => "Заблокированный слой нельзя удалить. Сначала разблокируйте его.",
-        "A message names the colour once it stops changing." => "Когда цвет перестаёт меняться, приложение показывает его название.",
+        "A locked layer can’t be deleted. Unlock it first." => {
+            "Заблокированный слой нельзя удалить. Сначала разблокируйте его."
+        }
+        "A message names the colour once it stops changing." => {
+            "Когда цвет перестаёт меняться, приложение показывает его название."
+        }
         "A picture tip" => "Графический наконечник",
         "A ribbon" => "Лента",
-        "A sound as you draw: an eraser, pencil, pen, paintbrush, airbrush or spray can, by the brush. Import a recording for any of them. A brush can have its own in the Brush Studio." => "Звук сопровождает рисование выбранной кистью: ластиком, карандашом, пером, кистью, аэрографом или распылителем. Для каждого инструмента можно импортировать собственную запись. Для каждой кисти можно задать отдельный звук в Студии кистей.",
-        "A stroke that bends more than once snaps to a curve you can reshape: drag its points, tap one to make it a corner." => "Мазок с несколькими изгибами превращается в кривую, которую можно менять: перетаскивайте точки или нажмите на точку, чтобы сделать её угловой.",
-        "A tap lands where the finger first touched, even if it drifts before lifting." => "Касание регистрируется в точке первого контакта, даже если палец немного смещается перед отрывом.",
+        "A sound as you draw: an eraser, pencil, pen, paintbrush, airbrush or spray can, by the brush. Import a recording for any of them. A brush can have its own in the Brush Studio." => {
+            "Звук сопровождает рисование выбранной кистью: ластиком, карандашом, пером, кистью, аэрографом или распылителем. Для каждого инструмента можно импортировать собственную запись. Для каждой кисти можно задать отдельный звук в Студии кистей."
+        }
+        "A stroke that bends more than once snaps to a curve you can reshape: drag its points, tap one to make it a corner." => {
+            "Мазок с несколькими изгибами превращается в кривую, которую можно менять: перетаскивайте точки или нажмите на точку, чтобы сделать её угловой."
+        }
+        "A tap lands where the finger first touched, even if it drifts before lifting." => {
+            "Касание регистрируется в точке первого контакта, даже если палец немного смещается перед отрывом."
+        }
         "A tap sets where it clones from." => "Коснитесь холста, чтобы выбрать источник клонирования.",
         "ACCESSIBILITY" => "СПЕЦИАЛЬНЫЕ ВОЗМОЖНОСТИ",
         "About" => "О программе",
@@ -67,7 +101,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Add a photo" => "Добавить фото",
         "Add text" => "Добавить текст",
         "Additive" => "Аддитивный",
-        "Adds a layer with a grid on it in the brush's colour, its squares as far apart as you choose." => "Добавляет слой с сеткой цвета кисти. Расстояние между линиями можно настроить.",
+        "Adds a layer with a grid on it in the brush's colour, its squares as far apart as you choose." => {
+            "Добавляет слой с сеткой цвета кисти. Расстояние между линиями можно настроить."
+        }
         "Adjust" => "Настроить",
         "Adjustments" => "Коррекция",
         "Advanced Mesh" => "Расширенная сетка",
@@ -85,7 +121,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Alpha Threshold" => "Порог альфа-канала",
         "Amount" => "Значение",
         "Amplitude" => "Амплитуда",
-        "An artwork opens zoomed and turned as it was left." => "Работа открывается с тем же масштабом и поворотом, с которыми вы её закрыли.",
+        "An artwork opens zoomed and turned as it was left." => {
+            "Работа открывается с тем же масштабом и поворотом, с которыми вы её закрыли."
+        }
         "Analogous" => "Аналогичная",
         "Angle" => "Угол",
         "Angle and crosshatching" => "Угол и перекрёстная штриховка",
@@ -94,7 +132,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Animated MP4" => "Анимированный MP4",
         "Animated PNG" => "Анимированный PNG",
         "Animation Assist" => "Помощник анимации",
-        "Animation Assist's frame options get In-between: a frame drawn between a frame and the next, the drawings slid and faded between them. Tap again for more." => "Добавляет промежуточные кадры между соседними. Изображения между ними плавно смещаются и растворяются. Нажмите ещё раз, чтобы добавить больше кадров.",
+        "Animation Assist's frame options get In-between: a frame drawn between a frame and the next, the drawings slid and faded between them. Tap again for more." => {
+            "Добавляет промежуточные кадры между соседними. Изображения между ними плавно смещаются и растворяются. Нажмите ещё раз, чтобы добавить больше кадров."
+        }
         "Anti Aliasing" => "Сглаживание",
         "Anti-aliasing" => "Сглаживание",
         "App Pressure Sensitivity" => "Чувствительность приложения к нажиму",
@@ -171,7 +211,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Brush set" => "Набор кистей",
         "Brush sounds" => "Звуки кистей",
         "Brushes" => "Кисти",
-        "Brushes will be added to the library when a canvas opens." => "Кисти будут добавлены в библиотеку при открытии холста.",
+        "Brushes will be added to the library when a canvas opens." => {
+            "Кисти будут добавлены в библиотеку при открытии холста."
+        }
         "Build up" => "Наращивание цвета",
         "Burn" => "Выгорание",
         "Burnt Stick" => "Обожжённая палочка",
@@ -201,7 +243,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Change Color V" => "Изменение яркости (V)",
         "Change color profile?" => "Изменить цветовой профиль?",
         "Change shortcuts" => "Изменить сочетания клавиш",
-        "Changing the opacity of one of several picked layers changes them all to match." => "Изменение непрозрачности одного выбранного слоя устанавливает такое же значение для всех выбранных слоёв.",
+        "Changing the opacity of one of several picked layers changes them all to match." => {
+            "Изменение непрозрачности одного выбранного слоя устанавливает такое же значение для всех выбранных слоёв."
+        }
         "Channel" => "Канал",
         "Channels" => "Каналы",
         "Charcoal" => "Уголь",
@@ -254,8 +298,12 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Color tilt" => "Цвет при наклоне",
         "ColorDrop" => "Заливка цветом",
         "ColorDrop fills by all layers" => "ColorDrop учитывает все слои",
-        "ColorDrop fills up to the lines on every layer you see, and keeps out of gaps in your lines." => "ColorDrop заполняет области до линий на всех видимых слоях и не выходит за пробелы между линиями.",
-        "ColorDrop fills up to the lines on every layer you see, not only the current one." => "ColorDrop заполняет область до линий на всех видимых слоях, а не только на текущем.",
+        "ColorDrop fills up to the lines on every layer you see, and keeps out of gaps in your lines." => {
+            "ColorDrop заполняет области до линий на всех видимых слоях и не выходит за пробелы между линиями."
+        }
+        "ColorDrop fills up to the lines on every layer you see, not only the current one." => {
+            "ColorDrop заполняет область до линий на всех видимых слоях, а не только на текущем."
+        }
         "ColorDrop gap closing" => "Закрытие пробелов ColorDrop",
         "ColorDrop tools" => "Инструменты ColorDrop",
         "Colorize" => "Раскрашивание",
@@ -300,7 +348,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Create new reset point" => "Создать новую точку сброса",
         "Create new set" => "Создать набор",
         "Create translation" => "Создать перевод",
-        "Create, edit, import and export translations. Missing strings fall back to English." => "Создавайте, редактируйте, импортируйте и экспортируйте переводы. Отсутствующие строки отображаются на английском.",
+        "Create, edit, import and export translations. Missing strings fall back to English." => {
+            "Создавайте, редактируйте, импортируйте и экспортируйте переводы. Отсутствующие строки отображаются на английском."
+        }
         "Creative" => "Творчество",
         "Crop & Resize" => "Обрезать и изменить размер",
         "Crop and Resize" => "Обрезка и изменение размера",
@@ -393,7 +443,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Drawing Pad" => "Поле рисования",
         "Drawing angle" => "Угол рисования",
         "Draws" => "Рисует",
-        "Draws a line round what is on the layer, in place of it." => "Создаёт обводку по контуру содержимого слоя вместо самого содержимого.",
+        "Draws a line round what is on the layer, in place of it." => {
+            "Создаёт обводку по контуру содержимого слоя вместо самого содержимого."
+        }
         "Dry Brush" => "Сухая кисть",
         "Dry Ink" => "Сухие чернила",
         "Dry Wash" => "Сухая заливка",
@@ -402,7 +454,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Duplicate layer" => "Дублировать слой",
         "Dyna" => "Динамическая кисть",
         "Dynamics" => "Динамика",
-        "Each particle is the brush's tip (see Tip)." => "Каждая частица использует наконечник кисти (см. «Наконечник»).",
+        "Each particle is the brush's tip (see Tip)." => {
+            "Каждая частица использует наконечник кисти (см. «Наконечник»)."
+        }
         "Early" => "Раннее срабатывание",
         "Earth" => "Земля",
         "Edge" => "Край",
@@ -453,13 +507,17 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Fill Layer" => "Заливочный слой",
         "Fill layer" => "Залить слой",
         "Filled as the stroke ends." => "Заливка выполняется в конце мазка.",
-        "Fills a layer for you: a grid in the brush's colour, or paper behind the layer's paint." => "Заполняет слой за вас: сеткой цветом кисти или текстурой бумаги позади рисунка на слое.",
+        "Fills a layer for you: a grid in the brush's colour, or paper behind the layer's paint." => {
+            "Заполняет слой за вас: сеткой цветом кисти или текстурой бумаги позади рисунка на слое."
+        }
         "Fills close gaps" => "Заливка закрывает пробелы",
         "Filter" => "Фильтр",
         "Filter: Blur." => "Фильтр: размытие.",
         "Filter: Gaussian blur." => "Фильтр: размытие по Гауссу.",
         "Filter: Unsharp mask." => "Фильтр: маска нерезкости.",
-        "Filters for Adjustments: the lines of a scanned drawing kept off the paper, an outline, and colours held to a few flat steps." => "Фильтры коррекции: удаление бумажного фона со сканированного рисунка, добавление обводки и упрощение цветов до нескольких сплошных тонов.",
+        "Filters for Adjustments: the lines of a scanned drawing kept off the paper, an outline, and colours held to a few flat steps." => {
+            "Фильтры коррекции: удаление бумажного фона со сканированного рисунка, добавление обводки и упрощение цветов до нескольких сплошных тонов."
+        }
         "Find" => "Найти",
         "Fine Detail" => "Мелкие детали",
         "Fine Liner" => "Тонкий линер",
@@ -469,7 +527,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Finger strokes erase" => "Рисование пальцем стирает мазки",
         "Finger strokes erase while □ is held down" => "Палец стирает мазки при удержании □",
         "Finger strokes follow the drawing guide" => "Рисование пальцем следует направляющей",
-        "Finger strokes follow the guide while □ is held down" => "Рисование пальцем следует направляющей при удержании □",
+        "Finger strokes follow the guide while □ is held down" => {
+            "Рисование пальцем следует направляющей при удержании □"
+        }
         "Finger strokes smudge" => "Рисование пальцем размазывает мазки",
         "Finger strokes smudge while □ is held down" => "Палец размазывает мазки при удержании □",
         "Fit Canvas" => "Вписать холст",
@@ -496,10 +556,18 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Follow size" => "Следовать за размером",
         "Follow stroke" => "Следовать за мазком",
         "Four fingers tapped clear the layer" => "Касание четырьмя пальцами очищает слой",
-        "Four fingers tapped open or close the quick menu" => "Касание четырьмя пальцами открывает или закрывает быстрое меню",
-        "Four fingers tapped open the copy and paste menu" => "Касание четырьмя пальцами открывает меню копирования и вставки",
-        "Four fingers tapped show or hide the interface" => "Касание четырьмя пальцами показывает или скрывает интерфейс",
-        "Four fingers tapped turn the last stroke into a shape" => "Касание четырьмя пальцами преобразует последний мазок в фигуру",
+        "Four fingers tapped open or close the quick menu" => {
+            "Касание четырьмя пальцами открывает или закрывает быстрое меню"
+        }
+        "Four fingers tapped open the copy and paste menu" => {
+            "Касание четырьмя пальцами открывает меню копирования и вставки"
+        }
+        "Four fingers tapped show or hide the interface" => {
+            "Касание четырьмя пальцами показывает или скрывает интерфейс"
+        }
+        "Four fingers tapped turn the last stroke into a shape" => {
+            "Касание четырьмя пальцами преобразует последний мазок в фигуру"
+        }
         "Four-finger tap" => "Касание четырьмя пальцами",
         "Frame" => "Кадр",
         "Frame options" => "Параметры кадра",
@@ -586,12 +654,16 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Highlight" => "Света",
         "Highlights" => "Света",
         "History" => "История",
-        "Holds each colour to a few flat steps." => "Сокращает количество оттенков каждого цвета до нескольких уровней.",
+        "Holds each colour to a few flat steps." => {
+            "Сокращает количество оттенков каждого цвета до нескольких уровней."
+        }
         "Home" => "Главный экран",
         "Horizontal" => "Горизонтальная",
         "Hover" => "При наведении",
         "Hover fill" => "Заливка при наведении",
-        "How far the pen moves before a brush's speed dynamics count it as fast." => "Какое расстояние должен пройти стилус, чтобы динамика скорости кисти считала движение быстрым.",
+        "How far the pen moves before a brush's speed dynamics count it as fast." => {
+            "Какое расстояние должен пройти стилус, чтобы динамика скорости кисти считала движение быстрым."
+        }
         "Hue" => "Оттенок",
         "Hue ring around the triangle" => "Цветовое кольцо вокруг треугольника",
         "Hue, Saturation, Brightness" => "Тон, насыщенность, яркость",
@@ -630,23 +702,35 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Isometric" => "Изометрия",
         "Isometric Guide visibility" => "Показать изометрическую сетку",
         "It can't be brought back." => "Восстановить её будет невозможно.",
-        "It goes back to its last reset point, or to how it came. It can't be undone." => "Кисть вернётся к последней точке сброса или к исходным настройкам. Это действие нельзя отменить.",
+        "It goes back to its last reset point, or to how it came. It can't be undone." => {
+            "Кисть вернётся к последней точке сброса или к исходным настройкам. Это действие нельзя отменить."
+        }
         "Iterations" => "Итерации",
-        "Its colours keep their values and look as the new profile shows them, in the time-lapse recording too." => "Значения цветов сохранятся, но их отображение изменится в соответствии с новым профилем. Это также отразится на записи таймлапса.",
+        "Its colours keep their values and look as the new profile shows them, in the time-lapse recording too." => {
+            "Значения цветов сохранятся, но их отображение изменится в соответствии с новым профилем. Это также отразится на записи таймлапса."
+        }
         "Its outline" => "Её контур",
         "Its own" => "Собственный",
         "Its sets and brushes go with it." => "Все её наборы и кисти также будут удалены.",
-        "Its text can't be edited afterwards; you can paint on it." => "После растрирования текст нельзя будет редактировать, но на нём можно рисовать.",
+        "Its text can't be edited afterwards; you can paint on it." => {
+            "После растрирования текст нельзя будет редактировать, но на нём можно рисовать."
+        }
         "JPEG" => "JPEG",
         "Jitter" => "Разброс",
         "Jitter Lateral" => "Боковой разброс",
         "Jitter Linear" => "Линейный разброс",
         "Keep the colour" => "Сохранить цвет",
-        "Keeps ColorDrop from running out through gaps in your lines, up to this wide." => "Не позволяет заливке ColorDrop вытекать через пробелы в линиях заданной ширины.",
-        "Keeps the dark lines of a scanned drawing and clears the paper, so you can colour under them." => "Сохраняет тёмные линии отсканированного рисунка и убирает фон бумаги, чтобы можно было раскрашивать под ними.",
+        "Keeps ColorDrop from running out through gaps in your lines, up to this wide." => {
+            "Не позволяет заливке ColorDrop вытекать через пробелы в линиях заданной ширины."
+        }
+        "Keeps the dark lines of a scanned drawing and clears the paper, so you can colour under them." => {
+            "Сохраняет тёмные линии отсканированного рисунка и убирает фон бумаги, чтобы можно было раскрашивать под ними."
+        }
         "Kerning" => "Кернинг",
         "Keyboard shortcuts" => "Сочетания клавиш",
-        "Krita brush presets and bundles drawn as Krita draws them: their tips, spacing, pen dynamics, textures and masking brushes, edited in a Krita brush studio of their own." => "Наборы и пресеты кистей Krita отображаются так же, как в самой Krita: с наконечниками, интервалами, динамикой пера, текстурами и маскирующими кистями; для них предусмотрена отдельная студия кистей Krita.",
+        "Krita brush presets and bundles drawn as Krita draws them: their tips, spacing, pen dynamics, textures and masking brushes, edited in a Krita brush studio of their own." => {
+            "Наборы и пресеты кистей Krita отображаются так же, как в самой Krita: с наконечниками, интервалами, динамикой пера, текстурами и маскирующими кистями; для них предусмотрена отдельная студия кистей Krita."
+        }
         "Krita brush studio" => "Студия кистей Krita",
         "Krita brushes" => "Кисти Krita",
         "Language code (e.g. es-ES)" => "Код языка (например, es-ES)",
@@ -666,12 +750,18 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Layers" => "Слои",
         "Layers available" => "Доступно слоёв",
         "Layers used" => "Использовано слоёв",
-        "Layers whose strokes stay strokes: drawn with any brush, then moved, restyled, cut or hidden as strokes, and filled by dropping a colour in them." => "Слои, в которых мазки остаются отдельными мазками: их можно перемещать, менять стиль, вырезать, скрывать и заливать цветом.",
+        "Layers whose strokes stay strokes: drawn with any brush, then moved, restyled, cut or hidden as strokes, and filled by dropping a colour in them." => {
+            "Слои, в которых мазки остаются отдельными мазками: их можно перемещать, менять стиль, вырезать, скрывать и заливать цветом."
+        }
         "Lead Holder" => "Цанговый карандаш",
         "Leaves" => "Листья",
         "Length" => "Длина",
-        "Lets you change which keys do what, and give keys to zooming, turning and panning the canvas: pick a shortcut and press the new keys." => "Позволяет назначать клавиши для действий и задавать сочетания для масштабирования, поворота и перемещения холста: выберите действие и нажмите новые клавиши.",
-        "Lets you change which keys do what: pick a shortcut and press the new keys." => "Позволяет переназначать клавиши: выберите действие и нажмите новую комбинацию.",
+        "Lets you change which keys do what, and give keys to zooming, turning and panning the canvas: pick a shortcut and press the new keys." => {
+            "Позволяет назначать клавиши для действий и задавать сочетания для масштабирования, поворота и перемещения холста: выберите действие и нажмите новые клавиши."
+        }
+        "Lets you change which keys do what: pick a shortcut and press the new keys." => {
+            "Позволяет переназначать клавиши: выберите действие и нажмите новую комбинацию."
+        }
         "Lettering" => "Леттеринг",
         "Letterpress" => "Высокая печать",
         "Library" => "Библиотека",
@@ -718,8 +808,12 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Magnetics" => "Магнитное притяжение",
         "Magnetify" => "Магнитное притяжение",
         "Main screen" => "Главный экран",
-        "Make a set with +, then brushes in it, or bring brushes in from your files." => "Создайте набор кнопкой «+», затем добавьте в него кисти или импортируйте их из файлов.",
-        "Makes the bars, panels and text bigger or smaller to suit your screen." => "Изменяет размер панелей, панелей инструментов и текста под размер экрана.",
+        "Make a set with +, then brushes in it, or bring brushes in from your files." => {
+            "Создайте набор кнопкой «+», затем добавьте в него кисти или импортируйте их из файлов."
+        }
+        "Makes the bars, panels and text bigger or smaller to suit your screen." => {
+            "Изменяет размер панелей, панелей инструментов и текста под размер экрана."
+        }
         "Marker" => "Маркер",
         "Markers" => "Маркеры",
         "Mask" => "Маска",
@@ -759,7 +853,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Move" => "Перемещение",
         "Move the canvas with one finger" => "Перемещать холст одним пальцем",
         "Movement" => "Смещение",
-        "Moves where your strokes land, for a pen whose ink doesn't sit under its tip." => "Смещает точку появления мазков, если перо рисует не прямо под наконечником.",
+        "Moves where your strokes land, for a pen whose ink doesn't sit under its tip." => {
+            "Смещает точку появления мазков, если перо рисует не прямо под наконечником."
+        }
         "Moving" => "Движущаяся",
         "Multiply" => "Умножение",
         "MyPaint brush" => "Кисть MyPaint",
@@ -790,7 +886,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Next frame" => "Следующий кадр",
         "No Action" => "Нет действия",
         "No camera app is available." => "Приложение камеры недоступно.",
-        "No custom packs yet. Create one or import a .procraft-lang file." => "Пользовательских пакетов пока нет. Создайте новый или импортируйте файл .procraft-lang.",
+        "No custom packs yet. Create one or import a .procraft-lang file." => {
+            "Пользовательских пакетов пока нет. Создайте новый или импортируйте файл .procraft-lang."
+        }
         "No filtering" => "Без фильтрации",
         "No results" => "Ничего не найдено",
         "No room" => "Недостаточно места",
@@ -799,7 +897,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Noise" => "Шум",
         "None" => "Нет",
         "Normal" => "Обычный",
-        "Nothing imported yet. Import a .procraft-plugin file to add one." => "Пока ничего не импортировано. Импортируйте файл .procraft-plugin, чтобы добавить плагин.",
+        "Nothing imported yet. Import a .procraft-plugin file to add one." => {
+            "Пока ничего не импортировано. Импортируйте файл .procraft-plugin, чтобы добавить плагин."
+        }
         "Now a plugin" => "Плагин добавлен",
         "OK" => "ОК",
         "Octaves" => "Октавы",
@@ -816,7 +916,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Oils" => "Масляные краски",
         "Ok" => "ОК",
         "On" => "Вкл.",
-        "One finger drags the canvas instead of painting; the pen still paints" => "Один палец перемещает холст вместо рисования; перо продолжает рисовать",
+        "One finger drags the canvas instead of painting; the pen still paints" => {
+            "Один палец перемещает холст вместо рисования; перо продолжает рисовать"
+        }
         "One finger paints as the pen does" => "Один палец рисует так же, как перо",
         "Onion skin" => "Калька",
         "Onion skin colors" => "Цвета кальки",
@@ -860,7 +962,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Painting" => "Живопись",
         "Painting mode" => "Режим рисования",
         "Painting with a finger" => "Рисование пальцем",
-        "Painting with a panel open leaves it open. Its button on the top bar closes it." => "Если рисовать с открытой панелью, она останется открытой. Закрыть её можно кнопкой на верхней панели.",
+        "Painting with a panel open leaves it open. Its button on the top bar closes it." => {
+            "Если рисовать с открытой панелью, она останется открытой. Закрыть её можно кнопкой на верхней панели."
+        }
         "Paints" => "Краски",
         "Palette" => "Палитра",
         "Palette Knife" => "Мастихин",
@@ -899,10 +1003,14 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Photo" => "Фото",
         "Physical height" => "Физическая высота",
         "Physical width" => "Физическая ширина",
-        "Pick a brush that came from a Krita file, then open its studio." => "Выберите кисть из файла Krita и откройте её студию.",
+        "Pick a brush that came from a Krita file, then open its studio." => {
+            "Выберите кисть из файла Krita и откройте её студию."
+        }
         "Pick from the current layer" => "Выбирать цвет с текущего слоя",
         "Picked" => "Выбрано",
-        "Picked layers take one opacity together, Paste can go into a mask, and the eyedropper can pick from the current layer alone." => "Выбранные слои можно регулировать с общей непрозрачностью, вставлять изображение в маску и брать цвет пипеткой только с текущего слоя.",
+        "Picked layers take one opacity together, Paste can go into a mask, and the eyedropper can pick from the current layer alone." => {
+            "Выбранные слои можно регулировать с общей непрозрачностью, вставлять изображение в маску и брать цвет пипеткой только с текущего слоя."
+        }
         "Picker only in the floating window" => "Только палитра в плавающем окне",
         "Picking color from canvas" => "Выбор цвета с холста",
         "Picking color from reference" => "Выбор цвета с референса",
@@ -953,7 +1061,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Pull" => "Вытягивание",
         "Purge Video?" => "Удалить записанное видео?",
         "Push" => "Сдвиг",
-        "Puts paper behind the layer's paint: a warm white with a grain of fibres. On an empty layer at the bottom, it's paper under your drawing." => "Добавляет под рисунок текстуру бумаги: тёплый белый фон с волокнистой фактурой. На пустом нижнем слое она служит бумагой под рисунком.",
+        "Puts paper behind the layer's paint: a warm white with a grain of fibres. On an empty layer at the bottom, it's paper under your drawing." => {
+            "Добавляет под рисунок текстуру бумаги: тёплый белый фон с волокнистой фактурой. На пустом нижнем слое она служит бумагой под рисунком."
+        }
         "Quadrant" => "Квадрант",
         "Quick brush" => "Быстрая кисть",
         "QuickMenu" => "Быстрое меню",
@@ -962,7 +1072,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "QuickShape curves" => "Кривые автофигуры",
         "QuickShape stroke" => "Обводка автофигуры",
         "Radial" => "Радиальная",
-        "Radial symmetry makes as many parts as you choose, not only eight." => "Позволяет задать количество сегментов радиальной симметрии, а не ограничиваться восемью.",
+        "Radial symmetry makes as many parts as you choose, not only eight." => {
+            "Позволяет задать количество сегментов радиальной симметрии, а не ограничиваться восемью."
+        }
         "Radial symmetry segments" => "Сегменты радиальной симметрии",
         "Radius" => "Радиус",
         "Radius Logarithmic" => "Логарифмический радиус",
@@ -998,7 +1110,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Reset gesture controls?" => "Сбросить управление жестами?",
         "Reset this brush?" => "Сбросить эту кисть?",
         "Reset to defaults" => "Сбросить настройки",
-        "Resetting the brush will bring it back to how it is now. It can't be undone." => "Сброс сохранит текущее состояние кисти как исходное. Это действие нельзя отменить.",
+        "Resetting the brush will bring it back to how it is now. It can't be undone." => {
+            "Сброс сохранит текущее состояние кисти как исходное. Это действие нельзя отменить."
+        }
         "Restore default library" => "Восстановить исходную библиотеку",
         "Restore example palettes" => "Восстановить примеры палитр",
         "Retouch" => "Ретушь",
@@ -1021,7 +1135,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Roundness" => "Округлость",
         "Roundness Horizontal Jitter" => "Разброс горизонтальной округлости",
         "Roundness Vertical Jitter" => "Разброс вертикальной округлости",
-        "Rubbing three fingers back and forth clears the layer" => "Проведение тремя пальцами вперёд-назад очищает слой",
+        "Rubbing three fingers back and forth clears the layer" => {
+            "Проведение тремя пальцами вперёд-назад очищает слой"
+        }
         "Sable" => "Кисть из колонка",
         "Salt" => "Соль",
         "Saturation" => "Насыщенность",
@@ -1185,7 +1301,9 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Stroke color jitter" => "Случайное изменение цвета мазка",
         "Stroke path" => "Траектория штриха",
         "Stroke properties" => "Параметры штриха",
-        "Strokes made in an adjustment undo together once it is left." => "Все мазки, сделанные в режиме коррекции, отменяются одним действием после выхода из него.",
+        "Strokes made in an adjustment undo together once it is left." => {
+            "Все мазки, сделанные в режиме коррекции, отменяются одним действием после выхода из него."
+        }
         "Strong rise" => "Сильное нарастание",
         "Studio Ink" => "Студийные чернила",
         "Studio quality" => "Студийное качество",
@@ -1212,21 +1330,39 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Textures" => "Текстуры",
         "Texturing" => "Текстурирование",
         "Texturized" => "Текстурированная",
-        "The blue of what's chosen and switched on, in a colour of your own." => "Позволяет выбрать собственный цвет для выделенных элементов и включённых переключателей.",
-        "The brush library couldn't be kept. The disk may be full: brushes brought in or changed since are lost when ProCraft closes, unless some room is made." => "Не удалось сохранить библиотеку кистей. Возможно, на диске закончилось место: добавленные или изменённые кисти будут потеряны после закрытия ProCraft, если не освободить место.",
-        "The colour panel's Classic tab picks saturation and brightness in a triangle instead of a square, with the hue on a ring round it if you like." => "На вкладке «Классика» насыщенность и яркость выбираются в треугольнике вместо квадрата; при желании вокруг него можно включить кольцо оттенков.",
-        "The colour panel's Classic tab picks saturation and brightness in a triangle instead of a square." => "На вкладке «Классическая» панели цвета насыщенность и яркость выбираются в треугольнике, а не в квадрате.",
-        "The eyedropper picks from the current layer alone, not the whole canvas." => "Пипетка берёт цвет только с текущего слоя, а не со всего холста.",
+        "The blue of what's chosen and switched on, in a colour of your own." => {
+            "Позволяет выбрать собственный цвет для выделенных элементов и включённых переключателей."
+        }
+        "The brush library couldn't be kept. The disk may be full: brushes brought in or changed since are lost when ProCraft closes, unless some room is made." => {
+            "Не удалось сохранить библиотеку кистей. Возможно, на диске закончилось место: добавленные или изменённые кисти будут потеряны после закрытия ProCraft, если не освободить место."
+        }
+        "The colour panel's Classic tab picks saturation and brightness in a triangle instead of a square, with the hue on a ring round it if you like." => {
+            "На вкладке «Классика» насыщенность и яркость выбираются в треугольнике вместо квадрата; при желании вокруг него можно включить кольцо оттенков."
+        }
+        "The colour panel's Classic tab picks saturation and brightness in a triangle instead of a square." => {
+            "На вкладке «Классическая» панели цвета насыщенность и яркость выбираются в треугольнике, а не в квадрате."
+        }
+        "The eyedropper picks from the current layer alone, not the whole canvas." => {
+            "Пипетка берёт цвет только с текущего слоя, а не со всего холста."
+        }
         "The interface steps aside while you paint" => "Интерфейс автоматически скрывается во время рисования",
-        "The interface to suit you: its size, part by part if you like, and colour, undo and redo without their notice, and panels that stay open." => "Настройте интерфейс под себя: общий размер или размер отдельных частей, цвет, скрытие уведомлений об отмене и повторе, а также постоянно открытые панели.",
-        "The pair becomes two brushes again, side by side in the set. It can't be undone." => "Кисти снова станут двумя отдельными кистями в наборе. Это действие нельзя отменить.",
-        "The pen opens the copy and paste menu while □ is held down" => "Перо открывает меню копирования и вставки при удержании □",
+        "The interface to suit you: its size, part by part if you like, and colour, undo and redo without their notice, and panels that stay open." => {
+            "Настройте интерфейс под себя: общий размер или размер отдельных частей, цвет, скрытие уведомлений об отмене и повторе, а также постоянно открытые панели."
+        }
+        "The pair becomes two brushes again, side by side in the set. It can't be undone." => {
+            "Кисти снова станут двумя отдельными кистями в наборе. Это действие нельзя отменить."
+        }
+        "The pen opens the copy and paste menu while □ is held down" => {
+            "Перо открывает меню копирования и вставки при удержании □"
+        }
         "The pen opens the quick menu while □ is held down" => "Перо открывает быстрое меню при удержании □",
         "The pen picks a colour while □ is held down" => "Перо выбирает цвет при удержании □",
         "The pen picks the layer drawn there while □ is held down" => "Перо выбирает слой под ним при удержании □",
         "The photo couldn't be kept." => "Не удалось сохранить фотографию.",
         "The signature couldn't be kept." => "Не удалось сохранить подпись.",
-        "The video recorded so far will be deleted.\nIt can't be brought back." => "Записанное видео будет удалено.\nВосстановить его будет невозможно.",
+        "The video recorded so far will be deleted.\nIt can't be brought back." => {
+            "Записанное видео будет удалено.\nВосстановить его будет невозможно."
+        }
         "Thick Liner" => "Толстый линер",
         "Thickness" => "Толщина",
         "This brush's tip can't be read." => "Не удалось прочитать наконечник этой кисти.",
@@ -1237,13 +1373,21 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "This library has no brushes yet" => "В этой библиотеке пока нет кистей",
         "This picture can't be opened." => "Не удалось открыть это изображение.",
         "This picture can't be read." => "Не удалось прочитать это изображение.",
-        "This sound couldn't be used. On the computer, pick a WAV file." => "Не удалось использовать этот звук. Выберите WAV-файл на компьютере.",
+        "This sound couldn't be used. On the computer, pick a WAV file." => {
+            "Не удалось использовать этот звук. Выберите WAV-файл на компьютере."
+        }
         "Those meshes aren't in the same texture set" => "Эти сетки не входят в один набор текстур.",
         "Three fingers swiped down clear the layer" => "Смахивание вниз тремя пальцами очищает слой",
-        "Three fingers swiped down open the copy and paste menu" => "Смахивание вниз тремя пальцами открывает меню копирования и вставки",
+        "Three fingers swiped down open the copy and paste menu" => {
+            "Смахивание вниз тремя пальцами открывает меню копирования и вставки"
+        }
         "Three fingers swiped down open the quick menu" => "Смахивание вниз тремя пальцами открывает быстрое меню",
-        "Three fingers swiped down show or hide the interface" => "Смахивание вниз тремя пальцами показывает или скрывает интерфейс",
-        "Three fingers swiped down turn the last stroke into a shape" => "Смахивание вниз тремя пальцами преобразует последний мазок в фигуру",
+        "Three fingers swiped down show or hide the interface" => {
+            "Смахивание вниз тремя пальцами показывает или скрывает интерфейс"
+        }
+        "Three fingers swiped down turn the last stroke into a shape" => {
+            "Смахивание вниз тремя пальцами преобразует последний мазок в фигуру"
+        }
         "Three-finger swipe" => "Смахивание тремя пальцами",
         "Threshold" => "Порог",
         "Threshold Amount" => "Величина порога",
@@ -1275,8 +1419,12 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Transform" => "Трансформация",
         "Transform tool" => "Инструмент трансформации",
         "Transition" => "Переход",
-        "Translate English source strings. Empty values use English fallback." => "Переводите английские исходные строки. Пустые значения используют английский оригинал.",
-        "Translate the English source below. Leave a field empty to use English fallback." => "Переведите английский исходный текст. Пустое поле означает использование английского оригинала.",
+        "Translate English source strings. Empty values use English fallback." => {
+            "Переводите английские исходные строки. Пустые значения используют английский оригинал."
+        }
+        "Translate the English source below. Leave a field empty to use English fallback." => {
+            "Переведите английский исходный текст. Пустое поле означает использование английского оригинала."
+        }
         "Translation" => "Перевод",
         "Transparency" => "Прозрачность",
         "Triadic" => "Триадная",
@@ -1292,14 +1440,20 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Twirl Left" => "Завихрение влево",
         "Twirl Right" => "Завихрение вправо",
         "Two fingers turn the canvas as they zoom it" => "Два пальца поворачивают и масштабируют холст",
-        "Two- and three-finger taps leave the history alone" => "Касания двумя и тремя пальцами не изменяют историю действий",
+        "Two- and three-finger taps leave the history alone" => {
+            "Касания двумя и тремя пальцами не изменяют историю действий"
+        }
         "Uncombine" => "Разъединить",
         "Uncombine these brushes?" => "Разъединить эти кисти?",
         "Underline" => "Подчёркивание",
         "Undo" => "Отменить",
-        "Undo and redo go by without the notice at the top that names what they took back." => "При отмене и повторе действий сверху не появляется уведомление с названием действия.",
+        "Undo and redo go by without the notice at the top that names what they took back." => {
+            "При отмене и повторе действий сверху не появляется уведомление с названием действия."
+        }
         "Undo brings them back." => "Отмена действия восстановит их.",
-        "Undo, redo, tools and panels click as they are used." => "При использовании отмены, повтора, инструментов и панелей воспроизводятся щелчки.",
+        "Undo, redo, tools and panels click as they are used." => {
+            "При использовании отмены, повтора, инструментов и панелей воспроизводятся щелчки."
+        }
         "Uniform" => "Равномерное",
         "Uniform Blending" => "Равномерное смешивание",
         "Uniformed Glaze" => "Равномерная глазурь",
@@ -1346,12 +1500,16 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "Wet edges" => "Влажные края",
         "Wet mix" => "Смешивание красок",
         "Wetness jitter" => "Разброс влажности",
-        "While the pen hovers, drag a finger for opacity and pinch for size" => "При наведении пера двигайте пальцем для изменения непрозрачности и сведите пальцы для изменения размера",
+        "While the pen hovers, drag a finger for opacity and pinch for size" => {
+            "При наведении пера двигайте пальцем для изменения непрозрачности и сведите пальцы для изменения размера"
+        }
         "Whole" => "Полностью",
         "Width" => "Ширина",
         "Willow Charcoal" => "Ивовый уголь",
         "Winding fill" => "Заливка по правилу обхода",
-        "With a mask selected, Paste puts the picture's brightness into the mask." => "Если выбрана маска, команда «Вставить» переносит яркость изображения в маску.",
+        "With a mask selected, Paste puts the picture's brightness into the mask." => {
+            "Если выбрана маска, команда «Вставить» переносит яркость изображения в маску."
+        }
         "Worn Ink" => "Состаренные чернила",
         "X offset" => "Смещение по X",
         "X-Ray" => "Рентген",
@@ -1391,15 +1549,67 @@ pub fn translate<'a>(source: &'a str) -> Cow<'a, str> {
         "← Packs" => "← Пакеты",
         "□ + Pen" => "□ + перо",
         "□ + Touch" => "□ + касание",
+        "Checking the translation catalogue…" => "Проверка каталога переводов…",
+        "{0} translation update(s) available. Open Community translations to review them." => {
+            "Доступно обновлений переводов: {0}. Откройте раздел «Переводы сообщества», чтобы просмотреть их."
+        }
+        "{0} new community translation(s) available." => "Доступно новых переводов сообщества: {0}.",
+        "Could not check for updates. The last cached catalogue is still available." => {
+            "Не удалось проверить обновления. Последний сохранённый каталог по-прежнему доступен."
+        }
+        "‹ Language packs" => "‹ Языковые пакеты",
+        "Reviewed community translations. Packages are checked before installation." => {
+            "Переводы сообщества проходят проверку перед публикацией. Каждый пакет проверяется перед установкой."
+        }
+        "Connecting to the community catalogue…" => "Подключение к каталогу сообщества…",
+        "No translations are currently listed. Check back after new packs are reviewed." => {
+            "Сейчас в каталоге нет переводов. Загляните позже, когда появятся новые проверенные пакеты."
+        }
+        "by {0}" => "от {0}",
+        "Update available" => "Доступно обновление",
+        "Installed version is up to date" => "Установлена последняя версия",
+        "Local edits detected. Updates preserve them and keep a backup." => {
+            "Обнаружены локальные изменения. При обновлении они сохранятся, а резервная копия останется доступной."
+        }
+        "Update installed translation?" => "Обновить установленный перевод?",
+        "The app compares your installed pack with its previous Hub version. " => {
+            "Приложение сравнит установленный пакет с его предыдущей версией в каталоге. "
+        }
+        "Your local changes are preserved, conflicting local values win, and a backup is created before changed content is saved." => {
+            "Ваши локальные изменения сохранятся, при конфликтах приоритет останется за локальными значениями, а перед сохранением изменённых данных будет создана резервная копия."
+        }
+        "Update and merge" => "Обновить и объединить",
+        "{0} · {1} translated strings" => "{0} · переведено строк: {1}",
+        "{0} translated strings · Updated {1}" => "Переведено строк: {0} · обновлено {1}",
+        "{} is installed and active." => "{} установлен и активен.",
+        "Could not save the pack." => "Не удалось сохранить языковой пакет.",
+        "Could not share pack." => "Не удалось поделиться языковым пакетом.",
+        "Could not delete pack." => "Не удалось удалить языковой пакет.",
+        "Could not create the pack." => "Не удалось создать языковой пакет.",
+        "Refresh" => "Обновить",
         _ => source,
     };
-    if translated == source { translate_dynamic(source) } else { Cow::Borrowed(translated) }
+    if translated != source {
+        Cow::Borrowed(translated)
+    } else {
+        let upstream = procraft_core::tr(source);
+        if upstream != source { Cow::Borrowed(upstream) } else { translate_dynamic(source, app_language) }
+    }
 }
 
 /// Short labels for the six narrow tabs in the Actions panel.
 /// These are deliberately shorter than the full translations so they fit without touching.
 pub fn tab_label<'a>(source: &'a str) -> Cow<'a, str> {
-    if let Some(translated) = crate::language_packs::translate_override(source) { return translated; }
+    tab_label_for_language(source, procraft_core::app_language())
+}
+
+fn tab_label_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, str> {
+    if let Some(translated) = crate::language_packs::translate_override(source) {
+        return translated;
+    }
+    if app_language != "ru" {
+        return Cow::Borrowed(procraft_core::tr(source));
+    }
     match source {
         "Add" => Cow::Borrowed("Добавить"),
         "Canvas" => Cow::Borrowed("Холст"),
@@ -1407,13 +1617,13 @@ pub fn tab_label<'a>(source: &'a str) -> Cow<'a, str> {
         "Video" => Cow::Borrowed("Видео"),
         "Prefs" => Cow::Borrowed("Настр."),
         "Help" => Cow::Borrowed("Справка"),
-        _ => translate(source),
+        _ => translate_for_language(source, app_language),
     }
 }
 
-fn translate_dynamic<'a>(source: &'a str) -> Cow<'a, str> {
+fn translate_dynamic<'a>(source: &'a str, app_language: &str) -> Cow<'a, str> {
     if let Some(rest) = source.strip_prefix("Share ") {
-        return Cow::Owned(format!("Поделиться {}", translate(rest).as_ref()));
+        return Cow::Owned(format!("Поделиться {}", translate_for_language(rest, app_language).as_ref()));
     }
     if let Some(rest) = source.strip_prefix("Version ") {
         return Cow::Owned(format!("Версия {rest}"));
@@ -1456,8 +1666,8 @@ fn translate_dynamic<'a>(source: &'a str) -> Cow<'a, str> {
     if source.starts_with("Selection Threshold ") {
         return Cow::Owned(format!("Порог выделения {}", source.trim_start_matches("Selection Threshold ")));
     }
-    if let Some(count) = source.strip_prefix("This canvas holds at most ")
-        .and_then(|rest| rest.strip_suffix(" layers."))
+    if let Some(count) =
+        source.strip_prefix("This canvas holds at most ").and_then(|rest| rest.strip_suffix(" layers."))
         && count.chars().all(|c| c.is_ascii_digit())
     {
         return Cow::Owned(format!("На этом холсте можно создать не более {count} слоёв."));
@@ -1499,7 +1709,18 @@ fn artwork_word(number: &str, accusative: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::translate;
+    use super::{tab_label_for_language, translate_for_language};
+    use std::borrow::Cow;
+
+    // Test the Russian overlay with an explicit language argument. Do not mutate the
+    // process-wide core locale: Rust runs unit tests in parallel.
+    fn translate(source: &str) -> Cow<'_, str> {
+        translate_for_language(source, "ru")
+    }
+
+    fn tab_label(source: &str) -> Cow<'_, str> {
+        tab_label_for_language(source, "ru")
+    }
 
     #[test]
     fn canvas_information_is_translated() {
@@ -1530,21 +1751,35 @@ mod tests {
         assert_eq!(translate("Tap + to start a new canvas"), "Нажмите «+», чтобы создать холст");
         assert_eq!(translate("Made by "), "Автор: ");
         for (source, expected) in [
-            ("Snapping", "Привязка"), ("Width", "Ширина"), ("Millimeters", "Миллиметры"),
-            ("Centimeters", "Сантиметры"), ("Inches", "Дюймы"), ("Pixels", "Пиксели"),
-            ("Backspace", "Удалить"), ("Next", "Далее"), ("Lossless", "Без потерь"),
-            ("Automatic", "Авто"), ("Freehand", "От руки"), ("Rectangle", "Прямоуг."),
-            ("Ellipse", "Эллипс"), ("Invert", "Инверт."), ("Feather", "Растуш."),
-            ("Save & Load", "Сохр."), ("Color Fill", "Залив."),
-            ("Flip Horizontal", "Гориз."), ("Flip Vertical", "Вертик."),
-        ] { assert_eq!(translate(source), expected, "{source}"); }
+            ("Snapping", "Привязка"),
+            ("Width", "Ширина"),
+            ("Millimeters", "Миллиметры"),
+            ("Centimeters", "Сантиметры"),
+            ("Inches", "Дюймы"),
+            ("Pixels", "Пиксели"),
+            ("Backspace", "Удалить"),
+            ("Next", "Далее"),
+            ("Lossless", "Без потерь"),
+            ("Automatic", "Авто"),
+            ("Freehand", "От руки"),
+            ("Rectangle", "Прямоуг."),
+            ("Ellipse", "Эллипс"),
+            ("Invert", "Инверт."),
+            ("Feather", "Растуш."),
+            ("Save & Load", "Сохр."),
+            ("Color Fill", "Залив."),
+            ("Flip Horizontal", "Гориз."),
+            ("Flip Vertical", "Вертик."),
+        ] {
+            assert_eq!(translate(source), expected, "{source}");
+        }
     }
 
     #[test]
     fn narrow_actions_tabs_use_compact_russian_labels() {
-        assert_eq!(super::tab_label("Share"), "Экспорт");
-        assert_eq!(super::tab_label("Prefs"), "Настр.");
-        assert_eq!(super::tab_label("Help"), "Справка");
+        assert_eq!(tab_label("Share"), "Экспорт");
+        assert_eq!(tab_label("Prefs"), "Настр.");
+        assert_eq!(tab_label("Help"), "Справка");
     }
 
     #[test]

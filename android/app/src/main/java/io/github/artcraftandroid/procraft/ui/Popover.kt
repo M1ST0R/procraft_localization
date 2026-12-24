@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraft.ui
 
+import androidx.compose.ui.graphics.nativePaint
+
 import android.graphics.BlurMaskFilter
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -316,7 +318,7 @@ private fun PopoverBody(
             drawIntoCanvas { canvas ->
                 val shadow = Paint().apply {
                     color = Pc.PopoverShadow
-                    asFrameworkPaint().maskFilter = BlurMaskFilter(Pc.PopoverShadowRadius.toPx(), BlurMaskFilter.Blur.NORMAL)
+                    nativePaint.maskFilter = BlurMaskFilter(Pc.PopoverShadowRadius.toPx(), BlurMaskFilter.Blur.NORMAL)
                 }
                 // only around the panel: none of it shows through
                 canvas.save()

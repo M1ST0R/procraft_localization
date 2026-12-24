@@ -9,8 +9,11 @@
 //!
 //! A frame notes these as it is drawn, while it holds the canvas anyway, under a lock of their own
 //! held only to copy them, and that neither side waits for: a slow frame's line reads them without
-//! the canvas's lock (the desktop's after its frame has let go of it), and never waits.
+//! the canvas's lock (the desktop's after its frame has let go of it), and never waits. What the
+//! system is asked (the memory the app holds) and what the log is told of it wait until the frame
+//! has let go of the canvas (see [`FrameNotes::look`]): the system may take its time over either.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -37,9 +40,42 @@ pub(crate) fn resident_in(status: &str) -> Option<u64> {
 }
 
 /// The memory the app holds resident now (MB), where the system says (Android's and Linux's
-/// `/proc`); none elsewhere.
+/// `/proc`); none elsewhere, where nothing is asked (see [`crate::device::proc_file`]).
 fn resident_mb() -> Option<u64> {
-    resident_in(&std::fs::read_to_string("/proc/self/status").ok()?)
+    #[cfg(test)]
+    asking::asked();
+    resident_in(&crate::device::proc_file("self/status")?)
+}
+
+/// The tests' stand-in for a system slow to say what memory the app holds: each time this thread
+/// asks takes as long as the test says, and is counted.
+#[cfg(test)]
+pub(crate) mod asking {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    std::thread_local! {
+        static TAKES: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+        static ASKED: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// From now on the system takes `long` to answer this thread.
+    pub(crate) fn takes(long: Duration) {
+        TAKES.with(|t| t.set(long));
+    }
+
+    /// How many times this thread has asked since this was last asked.
+    pub(crate) fn take_asked() -> u32 {
+        ASKED.with(Cell::take)
+    }
+
+    pub(super) fn asked() {
+        ASKED.with(|n| n.set(n.get() + 1));
+        let long = TAKES.with(Cell::get);
+        if !long.is_zero() {
+            std::thread::sleep(long);
+        }
+    }
 }
 
 /// The line telling the app's memory grown to `resident` MB, of which the canvas holds `canvas` MB
@@ -174,13 +210,19 @@ impl BrushNote {
     /// The current tool's brush in `st`, named by `kept` if that is its name already (so a frame
     /// makes nothing new while the brush stays).
     pub(crate) fn of(st: &State, kept: Option<&Arc<str>>) -> BrushNote {
-        let brush = st.brush(st.tool);
+        BrushNote::of_tool(st, st.tool, kept)
+    }
+
+    /// [`BrushNote::of`] for `tool`'s brush: a stroke's own tool, which may not be the one chosen
+    /// (a pen's eraser end erases with the eraser's brush).
+    pub(crate) fn of_tool(st: &State, tool: ToolKind, kept: Option<&Arc<str>>) -> BrushNote {
+        let brush = st.brush(tool);
         let name = match kept {
             Some(kept) if **kept == *brush.name => Arc::clone(kept),
             _ => Arc::from(brush.name.as_str()),
         };
         BrushNote {
-            tool: st.tool,
+            tool,
             name,
             size: brush.diameter(st.shown_sliders().size) * st.brush_scale(),
             dual: brush.secondary.is_some(),
@@ -221,6 +263,113 @@ impl std::fmt::Display for BrushNote {
         }
         Ok(())
     }
+}
+
+/// The stroke just begun in `st`, for its line in the log (`stroke with …`): its brush as its own
+/// tool has it, and how it lays its paint, so that a stroke that leaves nothing on the layer tells
+/// why (#585): the opacity and colour it lays, the layer it goes onto (its place, and whatever of
+/// it hides or holds back paint), a selection it keeps to, and the graphics API the GPU is on.
+/// None with no stroke open.
+pub(crate) fn stroke_note(st: &State) -> Option<String> {
+    use procraft_gpu::StrokeTool;
+    let canvas = st.canvas.as_ref()?;
+    let style = canvas.stroke_style()?;
+    let tool = match style.tool {
+        StrokeTool::Erase => ToolKind::Erase,
+        StrokeTool::Smudge => ToolKind::Smudge,
+        StrokeTool::Paint | StrokeTool::Laid => ToolKind::Paint,
+    };
+    let current = st.doc.current();
+    let place = st.doc.layers().iter().position(|l| l.id == current).map_or(0, |i| i + 1);
+    let layer = st.doc.layer(current).map(layer_flags).unwrap_or_else(|| vec!["gone".to_owned()]);
+    let selection = if st.selection.is_some() { ", inside a selection" } else { "" }; // i18n: literal
+    let api = match st.gpu.as_ref().map(procraft_gpu::Gpu::backend) {
+        Some(procraft_gpu::wgpu::Backend::Vulkan) => "Vulkan", // i18n: literal
+        Some(procraft_gpu::wgpu::Backend::Gl) => "OpenGL",
+        Some(procraft_gpu::wgpu::Backend::Metal) => "Metal", // i18n: literal
+        Some(procraft_gpu::wgpu::Backend::Dx12) => "Direct3D 12",
+        Some(_) => "another graphics API", // i18n: literal
+        None => "no GPU",                  // i18n: literal
+    };
+    Some(stroke_line_start(
+        &BrushNote::of_tool(st, tool, None),
+        &StrokeLaid {
+            opacity: style.opacity,
+            colour: style.color,
+            alpha_lock: style.preserve_alpha,
+            layer: (place, st.doc.layers().len()),
+            flags: layer,
+            selection,
+            api,
+        },
+    ))
+}
+
+/// How a stroke lays its paint (see [`stroke_note`]).
+struct StrokeLaid {
+    opacity: f32,
+    colour: [f32; 3],
+    alpha_lock: bool,
+    /// The layer's place from the bottom (1 the first; 0 not found), of how many.
+    layer: (usize, usize),
+    /// What of the layer hides or holds back paint (see [`layer_flags`]).
+    flags: Vec<String>,
+    selection: &'static str,
+    api: &'static str,
+}
+
+/// What of `layer` hides or holds back what is painted on it, or makes it other than a plain
+/// layer of paint, for the log: nothing for a plain, visible, unlocked, full-opacity normal layer.
+fn layer_flags(layer: &procraft_engine::document::Layer) -> Vec<String> {
+    let mut flags = Vec::new();
+    match layer.kind {
+        LayerKind::Paint => {}
+        LayerKind::Group => flags.push("a group".to_owned()), // i18n: literal
+        LayerKind::Mask => flags.push("a mask".to_owned()),   // i18n: literal
+    }
+    if layer.plugin.is_some() {
+        flags.push("a plugin's".to_owned()); // i18n: literal
+    }
+    if !layer.visible {
+        flags.push("hidden".to_owned());
+    }
+    if layer.alpha_lock {
+        flags.push("alpha locked".to_owned()); // i18n: literal
+    }
+    if layer.clipped {
+        flags.push("clipped".to_owned());
+    }
+    if layer.reference {
+        flags.push("reference".to_owned());
+    }
+    if layer.opacity.is_nan() || layer.opacity < 0.995 {
+        flags.push(format!("{:.0}% opacity", layer.opacity.clamp(0.0, 1.0) * 100.0));
+    }
+    if layer.blend != procraft_engine::document::BlendMode::Normal {
+        flags.push(format!("{:?}", layer.blend).to_lowercase());
+    }
+    flags
+}
+
+/// `"Round Pen" (paint) 12 px, laid at 80% opacity in #1E3A8A onto layer 2 of 3, on Vulkan`: the
+/// brush, then how the stroke lays its paint (see [`stroke_note`]).
+fn stroke_line_start(brush: &BrushNote, laid: &StrokeLaid) -> String {
+    let [r, g, b] = laid.colour.map(|c| if c.is_finite() { (c.clamp(0.0, 1.0) * 255.0).round() as u8 } else { 0 });
+    let opacity = if laid.opacity.is_finite() { laid.opacity.clamp(0.0, 1.0) * 100.0 } else { f32::NAN };
+    let mut line = format!("{brush}, laid at {opacity:.0}% opacity"); // i18n: literal
+    if brush.tool == ToolKind::Paint {
+        let _ = write!(line, " in #{r:02X}{g:02X}{b:02X}");
+    }
+    if laid.alpha_lock {
+        line.push_str(" (alpha locked)"); // i18n: literal
+    }
+    let (place, of) = laid.layer;
+    let _ = write!(line, " onto layer {place} of {of}");
+    if !laid.flags.is_empty() {
+        let _ = write!(line, " ({})", laid.flags.join(", "));
+    }
+    let _ = write!(line, "{}, on {}", laid.selection, laid.api);
+    line
 }
 
 /// What a frame was drawn with.
@@ -330,19 +479,47 @@ struct Notes {
     /// The canvas the peak below is of (its address), and the most it has held since it was made
     /// (MB), as told (see [`peak_after`]).
     peak: Option<(usize, u64)>,
+    /// What the last frame noted found with a look at the app's memory due, until that look is
+    /// made (see [`FrameNotes::look`]).
+    looking: Option<Looking>,
 }
+
+/// What a frame found as a look at the app's memory came due (see [`FrameNotes::note`]), copied
+/// while it held the canvas: what the canvas holds on the GPU (MB: its textures and work buffers,
+/// its undo history), the canvas (its address and its size), what the frame was drawn with, and,
+/// where a line telling what wgpu's allocator holds is due, what makes that line of the device.
+struct Looking {
+    held: u64,
+    /// What its layers' textures hold of it, bytes.
+    layers_hold: u64,
+    history: u64,
+    canvas: usize,
+    size: (u32, u32),
+    painting: Painting,
+    allocator: Option<Told>,
+}
+
+/// A line of the log yet to be made (none, if nothing comes of making it). Kept as what makes it,
+/// not as the device it asks, so that the notes hold none of the device's own types: with the
+/// device among them, the compiler ran past its recursion limit telling whether a session may be
+/// sent to another thread (in the tests of `tests/`, which keep that limit as it comes).
+type Told = Box<dyn FnOnce() -> Option<String> + Send>;
 
 impl Drop for FrameNotes {
     /// Its session gone, what its canvas held goes from what the lines add up.
     fn drop(&mut self) {
         let key = std::ptr::from_ref::<FrameNotes>(self) as usize;
         HELD_BY.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|h| h.key != key);
+        crate::memory_ceiling::session_gone(key);
     }
 }
 
 impl FrameNotes {
     /// Notes what the frame just drawn from `st` was drawn with. (Never waits: should a line be
-    /// reading the notes just then, this frame goes unnoted, its stamps counted in the next.)
+    /// reading the notes just then, this frame goes unnoted, its stamps counted in the next.) Made
+    /// while the frame holds the canvas, it only copies: where a look at the app's memory is due, what
+    /// the canvas holds is kept for [`FrameNotes::look`], which the frame makes once it has let go
+    /// of the canvas.
     pub(crate) fn note(&self, st: &State) {
         let Some(mut notes) = self.0.try_lock() else { return };
         notes.filters = procraft_gpu::take_filter_times();
@@ -352,52 +529,87 @@ impl FrameNotes {
         // (a canvas made anew counts from nought)
         let stamps = queued.checked_sub(notes.queued).unwrap_or(queued);
         notes.queued = queued;
-        // the memory the app holds, a second apart: a line each step it grows past
+        // the memory the app holds, a second apart: what the canvas holds of it is copied now, and
+        // the system asked once the canvas is let go (see `look`)
         let now = Instant::now();
         if notes.memory_looked.is_none_or(|at| now.saturating_duration_since(at) >= MEMORY_LOOK_EVERY) {
             notes.memory_looked = Some(now);
-            notes.resident = resident_mb();
-            // what the canvas holds, for a warning of memory from the system (see
-            // [`log_memory_warning`])
             let canvas = st.canvas.as_deref();
             let held = canvas.map_or(0, |c| c.texture_bytes().saturating_add(c.work_buffer_bytes()) >> 20);
+            let layers_hold = canvas.map_or(0, layers_bytes);
             let history = canvas.map_or(0, |c| c.history_bytes() >> 20);
-            CANVAS_HELD_MB.store(held, Ordering::Relaxed);
-            HISTORY_MB.store(history, Ordering::Relaxed);
-            // beside what the other sessions' canvases hold
-            let key = std::ptr::from_ref::<FrameNotes>(self) as usize;
             let size = canvas.map_or((0, 0), procraft_gpu::Canvas::size);
-            let layers = painting.layers.1;
-            let others = {
-                let mut all = HELD_BY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                note_holding(&mut all, Holding { key, size, layers, held_mb: held, history_mb: history });
-                others_said(&all, key)
-            };
-            // a new peak of what this canvas holds on the GPU, a step at a time
             let at = canvas.map_or(0, |c| std::ptr::from_ref::<procraft_gpu::Canvas>(c) as usize);
-            let (peak, tell) = peak_after(notes.peak, at, held);
-            notes.peak = peak;
-            if tell {
-                GPU_PEAK_MB.store(held, Ordering::Relaxed);
-                log::info!("{}", gpu_peak_line(held, GPU_BUDGET_MB.load(Ordering::Relaxed)));
-            }
-            if let Some(mb) = notes.resident.filter(|&mb| mb >= notes.memory_told.saturating_add(MEMORY_STEP_MB)) {
-                notes.memory_told = mb / MEMORY_STEP_MB * MEMORY_STEP_MB;
-                log::warn!("{}", memory_line(mb, held, history, &others, &painting.to_string()));
-            }
             // what wgpu's allocator holds on the GPU, every few minutes (where the backend says)
-            let gpu = st.gpu.as_ref().filter(|_| gpu_memory_due(notes.gpu_memory_told, now));
-            if let Some(gpu) = gpu {
-                notes.gpu_memory_told = Some(now);
-                if let Some(report) = gpu.device.generate_allocator_report() {
+            let allocator = st.gpu.as_ref().filter(|_| gpu_memory_due(notes.gpu_memory_told, now)).map(|gpu| {
+                let gpu = gpu.clone();
+                Box::new(move || {
+                    let report = gpu.device.generate_allocator_report()?;
                     let (allocated, reserved) = (report.total_allocated_bytes, report.total_reserved_bytes);
                     let (blocks, allocations) = (report.blocks.len(), report.allocations.len());
-                    log::info!("{}", gpu_memory_line(gpu.backend().to_str(), allocated, reserved, blocks, allocations));
-                }
+                    Some(gpu_memory_line(gpu.backend().to_str(), allocated, reserved, blocks, allocations))
+                }) as Told
+            });
+            if allocator.is_some() {
+                notes.gpu_memory_told = Some(now);
             }
+            let painting = painting.clone();
+            notes.looking = Some(Looking { held, layers_hold, history, canvas: at, size, painting, allocator });
         }
         notes.last = Some((painting, stamps));
         notes.laid = st.canvas.as_deref().map(procraft_gpu::Canvas::last_render);
+    }
+
+    /// Looks at the memory the app holds, where the last frame noted found a look due, and tells
+    /// the lines that come of it: a line each step the app's memory grows past, a new peak of what
+    /// the canvas holds on the GPU, what wgpu's allocator holds. For the frame's thread once it
+    /// has let go of the canvas: the system is asked here (a file read where it says what the app
+    /// holds, the log's file written), and may take its time. Asked while the frame held the
+    /// canvas, the canvas was held as long, the touches and the interface waiting on it: a Windows
+    /// PC with its disk busy took up to 14 s to say the file it was asked for wasn't there.
+    /// Nothing where no look is due (most frames).
+    pub(crate) fn look(&self) {
+        let Some(looking) = self.0.try_lock().and_then(|mut notes| notes.looking.take()) else { return };
+        let Looking { held, layers_hold, history, canvas, size, painting, allocator } = looking;
+        let resident = resident_mb();
+        // what the canvas holds, for a warning of memory from the system (see
+        // [`log_memory_warning`])
+        CANVAS_HELD_MB.store(held, Ordering::Relaxed);
+        HISTORY_MB.store(history, Ordering::Relaxed);
+        // beside what the other sessions' canvases hold
+        let key = std::ptr::from_ref::<FrameNotes>(self) as usize;
+        // (and what the layers hold, for the next start: see `memory_ceiling`)
+        crate::memory_ceiling::layers_hold(key, layers_hold);
+        let layers = painting.layers.1;
+        let others = {
+            let mut all = HELD_BY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            note_holding(&mut all, Holding { key, size, layers, held_mb: held, history_mb: history });
+            others_said(&all, key)
+        };
+        // a new peak of what this canvas holds on the GPU, a step at a time; and the app's memory
+        // grown past another step (the notes kept, then the lines told with them let go: a line
+        // reading them meanwhile, which never waits, finds them free)
+        let (peak, grown) = {
+            let mut notes = self.0.lock();
+            notes.resident = resident;
+            let (peak, tell) = peak_after(notes.peak, canvas, held);
+            notes.peak = peak;
+            let grown = resident.filter(|&mb| mb >= notes.memory_told.saturating_add(MEMORY_STEP_MB));
+            if let Some(mb) = grown {
+                notes.memory_told = mb / MEMORY_STEP_MB * MEMORY_STEP_MB;
+            }
+            (tell, grown)
+        };
+        if peak {
+            GPU_PEAK_MB.store(held, Ordering::Relaxed);
+            log::info!("{}", gpu_peak_line(held, GPU_BUDGET_MB.load(Ordering::Relaxed)));
+        }
+        if let Some(mb) = grown {
+            log::warn!("{}", memory_line(mb, held, history, &others, &painting.to_string()));
+        }
+        if let Some(line) = allocator.and_then(|told| told()) {
+            log::info!("{line}");
+        }
     }
 
     /// What a slow frame's line says after its time at `now`: what the last frame noted was drawn
@@ -525,12 +737,19 @@ pub(crate) fn gpu_held_said() -> String {
     )
 }
 
+/// What `canvas`'s layers' textures hold, bytes.
+fn layers_bytes(canvas: &procraft_gpu::Canvas) -> u64 {
+    let (w, h) = canvas.size();
+    canvas.layer_texture_count() as u64 * u64::from(w) * u64::from(h) * 4
+}
+
 /// A canvas made: what it holds on the GPU, and its budget (see [`gpu_budget_line`]); the peak
 /// counts from it.
 pub(crate) fn canvas_on_gpu(canvas: &procraft_gpu::Canvas) {
     let (textures, budget) = (canvas.texture_bytes() >> 20, canvas.resident_budget() >> 20);
-    let (w, h) = canvas.size();
-    let layers = (canvas.layer_texture_count() as u64 * u64::from(w) * u64::from(h) * 4) >> 20;
+    let layers = layers_bytes(canvas);
+    crate::memory_ceiling::making(layers);
+    let layers = layers >> 20;
     GPU_BUDGET_MB.store(budget, Ordering::Relaxed);
     GPU_PEAK_MB.store(textures, Ordering::Relaxed);
     log::info!("{}", gpu_budget_line(textures, layers, budget, canvas.history_most() >> 20));
@@ -540,6 +759,7 @@ pub(crate) fn canvas_on_gpu(canvas: &procraft_gpu::Canvas) {
 pub(crate) fn canvas_made(made: Option<((u32, u32), usize)>) {
     *CANVAS_MADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = made.map(|((w, h), l)| (w, h, l));
     if made.is_none() {
+        crate::memory_ceiling::artwork_left();
         CANVAS_HELD_MB.store(0, Ordering::Relaxed);
         HISTORY_MB.store(0, Ordering::Relaxed);
     }
@@ -697,12 +917,15 @@ pub fn log_crash_trail() {
     tell_pace(true);
     crate::worst::tell(why);
     crate::trail::write_recent(why, CRASH_ACTIONS);
+    // and the touches' last presses and lifts (see `touch_ring.rs`)
+    crate::touch_ring::write_recent(why);
 }
 
 /// Writes into the log what waits to be told as the app goes to the background (see
 /// [`log_action_trail`]), with the worst moments of the run so far (see `worst.rs`).
 #[uniffi::export]
 pub fn log_app_in_background() {
+    crate::memory_ceiling::front_left();
     tell_what_waits("as the app went to the background");
 }
 
@@ -991,6 +1214,71 @@ mod tests {
         );
     }
 
+    /// A stroke's line says how it lays its paint, so that one that leaves nothing tells why
+    /// (#585): the opacity, the colour painted, the layer (its place, and whatever of it hides or
+    /// holds back paint), a selection and the graphics API; a plain layer says nothing of itself.
+    #[test]
+    fn a_stroke_s_line_says_how_it_lays_its_paint() {
+        let laid = StrokeLaid {
+            opacity: 0.8,
+            colour: [0.118, 0.227, 0.541],
+            alpha_lock: false,
+            layer: (2, 3),
+            flags: Vec::new(),
+            selection: "",
+            api: "Vulkan",
+        };
+        let pen = BrushNote { dual: false, wet: false, ..pencil() };
+        assert_eq!(
+            stroke_line_start(&pen, &laid),
+            r#""6B Pencil" (paint) 24 px, laid at 80% opacity in #1E3A8A onto layer 2 of 3, on Vulkan"#
+        );
+        let held = StrokeLaid {
+            opacity: 0.0,
+            alpha_lock: true,
+            flags: vec!["hidden".to_owned(), "0% opacity".to_owned()],
+            selection: ", inside a selection",
+            api: "OpenGL",
+            colour: [f32::NAN, 2.0, -1.0],
+            ..laid
+        };
+        assert_eq!(
+            stroke_line_start(&pen, &held),
+            r#""6B Pencil" (paint) 24 px, laid at 0% opacity in #00FF00 (alpha locked) onto layer 2 of 3 (hidden, 0% opacity), inside a selection, on OpenGL"#
+        );
+        // an eraser's says no colour
+        let eraser = BrushNote { tool: ToolKind::Erase, ..pen };
+        let line = stroke_line_start(&eraser, &StrokeLaid { flags: Vec::new(), ..held });
+        assert!(line.starts_with(r#""6B Pencil" (erase) 24 px, laid at 0% opacity (alpha locked) onto"#), "{line}");
+        // a layer's flags: what hides or holds back paint, or makes it no plain layer
+        let mut doc = Document::new(8, 8);
+        let id = doc.current();
+        assert!(layer_flags(doc.layer(id).unwrap()).is_empty(), "a plain layer");
+        doc.set_alpha_lock(id, true);
+        doc.set_blend(id, procraft_engine::document::BlendMode::Multiply);
+        assert_eq!(layer_flags(doc.layer(id).unwrap()), ["alpha locked", "multiply"]);
+    }
+
+    /// A stroke's line names its own tool and that tool's brush: a pen's eraser end erases with the
+    /// eraser's brush while Paint is chosen, and the line said "(paint)" and the paint brush.
+    #[test]
+    fn a_stroke_s_line_names_the_tool_it_lays_with() {
+        use crate::PointerKind;
+        let Some(s) = crate::tests::session(100, 100) else { return };
+        s.set_color(0.2, 0.4, 0.6);
+        let painting = s.current_brush().name;
+        s.stroke_begin(PointerKind::Finger, vec![crate::tests::sample(50.0, 50.0, 0.0)]);
+        let line = stroke_note(&s.shared.lock()).unwrap();
+        s.stroke_end(vec![]);
+        assert!(line.starts_with(&format!("{painting:?} (paint) ")), "{line}");
+        assert!(line.contains("% opacity in #") && line.contains(" onto layer 1 of 1, on "), "{line}");
+        s.stroke_begin(PointerKind::StylusEraser, vec![crate::tests::sample(50.0, 50.0, 0.0)]);
+        let line = stroke_note(&s.shared.lock()).unwrap();
+        s.stroke_end(vec![]);
+        assert!(line.starts_with(&format!("{:?} (erase) ", s.shared.lock().brush(ToolKind::Erase).name)), "{line}");
+        assert!(!line.contains(" in #"), "{line}");
+    }
+
     /// A slow frame's line says the brush, the canvas, the zoom, the layers visible and the stamps
     /// new to it; within a while of saying them, an unchanged brush and canvas are as before, and
     /// said again once they change or the while is out.
@@ -1044,6 +1332,49 @@ mod tests {
             "the app holds 3072 MB resident: the canvas 274 MB in its textures and work buffers, 14 MB in its undo \
              history; brush x"
         );
+    }
+
+    /// A frame's note asks the system nothing: made while the frame holds the canvas, it copies
+    /// what the canvas holds, and the look at the app's memory waits for [`FrameNotes::look`],
+    /// which the frame makes once it has let go of the canvas. With the system taking 120 ms over
+    /// each answer, three notes with a look due ask it nothing and take under half that with the
+    /// canvas held (each asked it there, and took its while: a PC's busy disk took seconds), and
+    /// each look after asks once, taking the system's while; with no look due, nothing is asked.
+    #[test]
+    fn a_frame_s_note_asks_the_system_nothing_while_the_canvas_is_held() {
+        const ANSWER: Duration = Duration::from_millis(120);
+        let s = CanvasSession::new(64, 64);
+        let notes = FrameNotes::default();
+        let _ = asking::take_asked();
+        asking::takes(ANSWER);
+        let (mut noted, mut looked) = (Duration::ZERO, Duration::MAX);
+        for _ in 0..3 {
+            // (a look due again)
+            notes.0.lock().memory_looked = None;
+            let st = s.shared.lock();
+            let t = Instant::now();
+            notes.note(&st);
+            noted = noted.max(t.elapsed());
+            let asked_held = asking::take_asked();
+            drop(st);
+            assert_eq!(asked_held, 0, "the system was asked with the canvas held");
+            let t = Instant::now();
+            notes.look();
+            looked = looked.min(t.elapsed());
+            assert_eq!(asking::take_asked(), 1, "the look asks the system once");
+        }
+        // none due (the last look a moment ago, whatever the time since): nothing asked
+        notes.0.lock().memory_looked = Some(Instant::now() + MEMORY_LOOK_EVERY);
+        notes.note(&s.shared.lock());
+        notes.look();
+        asking::takes(Duration::ZERO);
+        assert_eq!(asking::take_asked(), 0, "a look asked the system with none due");
+        println!(
+            "with the system {ANSWER:?} over an answer, a note with a look due took {noted:?} at most with the canvas \
+             held, and the look after it {looked:?} at least"
+        );
+        assert!(noted < ANSWER / 2, "a note took {noted:?} with the canvas held");
+        assert!(looked >= ANSWER, "a look took {looked:?}");
     }
 
     /// The layers counted visible are those holding pixels with their own eye on, in no hidden

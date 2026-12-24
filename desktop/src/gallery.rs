@@ -245,6 +245,13 @@ pub struct Gallery {
     /// Artworks being duplicated on threads of their own (a big one's files take a while): the
     /// gallery is read again as each batch is done.
     duplicating: Vec<std::sync::mpsc::Receiver<()>>,
+    /// Artworks and stacks on their way into the system's trash; those it didn't take, and the alert
+    /// asking whether to delete them for good (see `trash.rs`).
+    deletes: crate::trash::Deletes,
+    refused: Vec<crate::trash::Doomed>,
+    refused_alert: crate::alert::Alert,
+    /// Held by each thread reading an artwork's files for Preview: a delete waits for them.
+    in_hand: Arc<()>,
     new_open: bool,
     /// While the New canvas list is open: the picture on the system's clipboard its Clipboard row
     /// makes an artwork of, the look at the clipboard under way, and when the last one began (it
@@ -416,7 +423,7 @@ impl Gallery {
     }
 
     /// The gallery of the artworks kept in `store`.
-    fn with_store(store: Arc<ArtworkStore>) -> Gallery {
+    pub(crate) fn with_store(store: Arc<ArtworkStore>) -> Gallery {
         let presets = presets_from_json(std::fs::read_to_string(presets_path()).ok());
         let mut gallery = Gallery {
             store,
@@ -427,6 +434,13 @@ impl Gallery {
             reading: Default::default(),
             reader: None,
             duplicating: Vec::new(),
+            // (no test goes near the system's own trash: each says what it answers)
+            deletes: crate::trash::Deletes::new(Box::new(|path| {
+                if cfg!(test) { Err(crate::trash::Refused::Kept) } else { crate::trash::to_trash(path) }
+            })),
+            refused: Vec::new(),
+            refused_alert: crate::alert::Alert::default(),
+            in_hand: Arc::new(()),
             new_open: false,
             clipboard_picture: None,
             clipboard_look: None,
@@ -653,8 +667,10 @@ impl Gallery {
     pub fn show(&mut self, ctx: &egui::Context, look: &mut Look, colours: &crate::colours::Colours) -> Option<Asked> {
         self.thumbnails_read(ctx);
         self.duplicated(ctx);
+        self.deleted(ctx);
         let screen = ctx.content_rect();
-        let mut asked = self.page(ctx, look, Order::Background, 1.0, false);
+        // (nothing is touched while artworks are on their way into the trash: a moment, if at all)
+        let mut asked = self.page(ctx, look, Order::Background, 1.0, self.deletes.under_way());
         self.stack_flights(ctx, look);
         self.follow_clipboard(ctx);
         if self.new_open && self.custom.is_none() {
@@ -706,18 +722,19 @@ impl Gallery {
             Some(crate::alert::Answer::Action) => {
                 // into the system's trash, where it can be got back (see `trash.rs`)
                 if let Some(dir) = self.deleting.take() {
-                    crate::trash::delete(&self.store, dir);
-                    self.refresh();
+                    self.delete(vec![dir]);
                 } else {
                     // those picked still shown, a stack with its artworks
-                    for dir in self.pick().dirs {
-                        crate::trash::delete(&self.store, dir);
-                    }
+                    let dirs = self.pick().dirs;
+                    self.delete(dirs);
                     self.end_selecting();
                 }
             }
             Some(_) => self.deleting = None,
             None => {}
+        }
+        if let Some(answer) = self.refused_alert.show(ctx, look) {
+            self.refused_answered(answer);
         }
         match self.restore_alert.show(ctx, look) {
             Some(crate::alert::Answer::Action) => {
@@ -837,16 +854,11 @@ impl Gallery {
         );
         // The core chooses the adaptive actions; measure their translated labels here so Russian
         // and custom packs get enough width without changing the upstream action-selection rules.
-        let more_alone = fit.buttons.len() == 1
-            && fit.buttons.first().is_some_and(|button| button.action == GalleryAction::More);
+        let more_alone =
+            fit.buttons.len() == 1 && fit.buttons.first().is_some_and(|button| button.action == GalleryAction::More);
         if !more_alone {
             for button in &mut fit.buttons {
-                let measured = crate::look::text_width(
-                    ui.painter(),
-                    &button.label,
-                    16.0,
-                    Weight::Regular,
-                ) + 24.0;
+                let measured = crate::look::text_width(ui.painter(), &button.label, 16.0, Weight::Regular) + 24.0;
                 button.width = button.width.max(measured);
             }
         }
@@ -854,11 +866,7 @@ impl Gallery {
         let gap = if self.selecting { 13.0 } else { 12.0 };
         fit.capsule_left = screen.width() - 20.0 - 44.0 - gap - fit.capsule_width;
         fit.title_room = (fit.capsule_left - 12.0 - title_x).max(0.0);
-        fit.title_scale = if title_width > 0.0 {
-            (fit.title_room / title_width).clamp(0.3, 1.0)
-        } else {
-            1.0
-        };
+        fit.title_scale = if title_width > 0.0 { (fit.title_room / title_width).clamp(0.3, 1.0) } else { 1.0 };
         self.header_fit = Some(fit.clone());
         fit
     }
@@ -936,7 +944,7 @@ impl Gallery {
         };
         let width = 250.0;
         let more_x = self.more_button.center().x;
-        let left = (more_x - width / 2.0).clamp(screen.left() + 4.0, screen.right() - 4.0 - width);
+        let left = crate::panel::within(more_x - width / 2.0, screen.left() + 4.0, screen.right() - 4.0 - width);
         let n = rows.len() as f32;
         let height = panel::ARROW_HEIGHT + 14.0 + 29.0 + 12.0 + 44.0 * n + (n - 1.0) + 12.0;
         let rect = Rect::from_min_size(pos2(left, screen.top() + 57.0), vec2(width, height));
@@ -1338,7 +1346,7 @@ impl Gallery {
             .as_ref()
             .is_none_or(|s| s.dir != a.dir || s.modified_ms != a.modified_ms || (s.read.is_none() && side > s.side));
         if again {
-            self.sharp = Some(Sharp::start(a, side));
+            self.sharp = Some(Sharp::start(a, side, Arc::clone(&self.in_hand)));
         }
         self.sharp.as_mut()?.texture(ctx)
     }
@@ -1347,7 +1355,8 @@ impl Gallery {
     /// settings say (its thumbnail shows until then).
     fn play(&mut self, ctx: &egui::Context, a: &GalleryArtwork) {
         if self.played.as_ref().is_none_or(|p| p.dir != a.dir) {
-            self.played = Some(Played::start(a.dir.clone(), self.screen_px.0.max(self.screen_px.1)));
+            let side = self.screen_px.0.max(self.screen_px.1);
+            self.played = Some(Played::start(a.dir.clone(), side, Arc::clone(&self.in_hand)));
         }
         if let Some(p) = self.played.as_mut() {
             p.go_on(ctx);
@@ -1928,7 +1937,8 @@ impl Gallery {
             }
             None => {
                 let centre = self.share_button.center().x;
-                let left = (centre - width / 2.0).clamp(screen.left() + 4.0, screen.right() - 4.0 - width);
+                let left =
+                    crate::panel::within(centre - width / 2.0, screen.left() + 4.0, screen.right() - 4.0 - width);
                 (Rect::from_min_size(pos2(left, screen.top() + 69.0), vec2(width, height)), None)
             }
         };
@@ -2038,7 +2048,8 @@ impl Gallery {
     fn texture(&mut self, a: &GalleryArtwork) -> Option<egui::TextureId> {
         let fresh = self.thumbs.get(&a.dir).is_none_or(|(when, _)| *when != a.modified_ms);
         let asked = (a.dir.clone(), a.modified_ms);
-        if fresh && !self.reading.contains(&asked) {
+        // (not while a delete waits for the artworks' files to be let go of)
+        if fresh && !self.reading.contains(&asked) && !self.deletes.under_way() {
             let path = std::path::Path::new(&a.dir).join("thumbnail.png");
             let reader = self.reader.get_or_insert_with(ThumbnailReader::start);
             if reader.asks.send((asked.0.clone(), asked.1, path)).is_ok() {
@@ -2073,6 +2084,70 @@ impl Gallery {
         }
         if !self.duplicating.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Deletes the artworks and stacks in `dirs` into the system's trash, letting go of what the app
+    /// has of them first: Preview, and the thumbnails still to be read (asked again as they show).
+    fn delete(&mut self, dirs: Vec<String>) {
+        self.reader = None;
+        self.reading.clear();
+        if self.preview.is_none() {
+            (self.played, self.sharp) = (None, None);
+        }
+        let doomed = dirs.into_iter().map(|dir| {
+            let name = self.entries.iter().find(|e| entry_dir(e) == dir).map(|e| match e {
+                GalleryEntry::Artwork { artwork } => artwork.name.clone(),
+                GalleryEntry::Stack { name, .. } => name.clone(),
+            });
+            crate::trash::Doomed { dir, name: name.unwrap_or_default() }
+        });
+        let doomed = doomed.collect();
+        self.deletes.start(doomed, Instant::now());
+        self.refresh();
+    }
+
+    /// The deletes under way gone on with; what the trash won't take is asked about, all together,
+    /// once no other question is up.
+    fn deleted(&mut self, ctx: &egui::Context) {
+        if self.deletes.under_way() {
+            let held = !self.duplicating.is_empty()
+                || self.bringing.as_ref().is_some_and(|b| !b.is_finished())
+                || crate::files::still_writing()
+                || Arc::strong_count(&self.in_hand) > 1;
+            let refused = self.deletes.go_on(Instant::now(), held);
+            if self.deletes.under_way() {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            } else {
+                self.refresh();
+            }
+            self.refused.extend(refused);
+        }
+        let asking = [&self.alert, &self.restore_alert, &self.pdf_alert, &self.refused_alert];
+        if !self.refused.is_empty() && !asking.iter().any(|a| a.is_open()) {
+            let (title, message) = crate::trash::for_good(&self.refused);
+            self.refused_alert.open(&title, &message, tr("Delete"), Some(&icons::TRASH));
+        }
+    }
+
+    /// The question about those the trash didn't take answered: erased for good, or kept. One that
+    /// couldn't be erased either (a file of it in use) is told.
+    fn refused_answered(&mut self, answer: crate::alert::Answer) {
+        let refused = std::mem::take(&mut self.refused);
+        if answer != crate::alert::Answer::Action || refused.is_empty() {
+            return;
+        }
+        let mut left = false;
+        for d in refused {
+            left |= !crate::trash::erase(&self.store, &d.dir);
+        }
+        self.refresh();
+        if left {
+            self.refused_alert.tell(
+                tr("Couldn't be deleted"),
+                tr("Some files are still in use. Try again in a moment."),
+                None,
+            );
         }
     }
 
@@ -2532,7 +2607,8 @@ struct Sharp {
 }
 
 impl Sharp {
-    fn start(a: &GalleryArtwork, side: u32) -> Sharp {
+    /// Starts making it; `in_hand` is let go of once the artwork's files are.
+    fn start(a: &GalleryArtwork, side: u32, in_hand: Arc<()>) -> Sharp {
         let (done, read) = std::sync::mpsc::channel();
         let dir = a.dir.clone();
         let _ = std::thread::Builder::new().name("preview".into()).spawn(move || {
@@ -2542,6 +2618,7 @@ impl Sharp {
                 .and_then(|png| crate::files::png_rgba(&png))
                 .filter(|(w, h, rgba)| rgba.len() == *w as usize * *h as usize * 4)
                 .map(|(w, h, rgba)| egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba));
+            drop(in_hand);
             let _ = done.send(image);
         });
         Sharp { dir: a.dir.clone(), modified_ms: a.modified_ms, side, read: Some(read), texture: None }
@@ -2585,12 +2662,17 @@ struct Played {
 }
 
 impl Played {
-    /// Starts reading the artwork in `dir`, if it plays, at no more than `side` pixels.
-    fn start(dir: String, side: u32) -> Played {
+    /// Starts reading the artwork in `dir`, if it plays, at no more than `side` pixels; `in_hand` is
+    /// let go of once its files are.
+    fn start(dir: String, side: u32, in_hand: Arc<()>) -> Played {
         let (done, read) = std::sync::mpsc::channel();
         let (from, plays) = (dir.clone(), procraft_core::artwork_plays(dir.clone()));
         if plays {
-            std::thread::spawn(move || _ = done.send(read_frames(from, side)));
+            std::thread::spawn(move || {
+                let frames = read_frames(from, side);
+                drop(in_hand);
+                let _ = done.send(frames);
+            });
         }
         Played {
             dir,
@@ -2993,6 +3075,51 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert!(words.contains("the Trash"), "{words}");
         assert!(std::path::Path::new(&c).exists(), "nothing goes before the answer");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What the trash doesn't take stays, and once it was tried for a moment the app's own alert asks
+    /// about all of it: Cancel (or a tap beside, or Escape) keeps it, Delete erases it for good.
+    #[test]
+    fn what_the_trash_does_not_take_is_kept_until_deleting_it_for_good_is_chosen() {
+        use crate::alert::Answer;
+        let (mut shown, stack, root) = with_a_stack("refused");
+        let store = Arc::clone(&shown.gallery.store);
+        let c = store.new_folder(None);
+        let json = r#"{"name":"C","document":{"width":64,"height":32}}"#;
+        std::fs::write(std::path::Path::new(&c).join("artwork.json"), json).unwrap();
+        shown.gallery.refresh();
+        let there = |dir: &str| std::path::Path::new(dir).join("artwork.json").exists();
+        shown.gallery.deletes =
+            crate::trash::Deletes::new(Box::new(|_| Err(crate::trash::Refused::CantTake("a test".into()))));
+        let deleted = |shown: &mut Shown, dirs: &[&String]| {
+            let ctx = shown.ctx.clone();
+            shown.gallery.delete(dirs.iter().map(|d| (*d).clone()).collect());
+            let until = Instant::now() + Duration::from_secs(60);
+            while !shown.gallery.refused_alert.is_open() {
+                assert!(Instant::now() < until, "never asked");
+                std::thread::sleep(Duration::from_millis(20));
+                shown.gallery.deleted(&ctx);
+            }
+            assert!(!shown.gallery.deletes.under_way());
+            let asked = shown.gallery.refused_alert.asking().expect("asked about").message.clone();
+            // as answering closes it
+            shown.gallery.refused_alert = crate::alert::Alert::default();
+            asked
+        };
+        let asked = deleted(&mut shown, &[&stack, &c]);
+        assert!(asked.starts_with("2 items couldn't"), "{asked}");
+        assert!(there(&c) && std::path::Path::new(&stack).exists(), "nothing goes before the answer");
+        shown.gallery.refused_answered(Answer::Cancel);
+        shown.gallery.deleted(&shown.ctx.clone());
+        assert!(!shown.gallery.refused_alert.is_open(), "kept, and not asked again");
+        assert!(there(&c) && shown.gallery.entries.len() == 2);
+        // chosen: gone for good, only that one
+        let asked = deleted(&mut shown, &[&c]);
+        assert!(asked.starts_with("\u{201c}C\u{201d} couldn't"), "{asked}");
+        shown.gallery.refused_answered(Answer::Action);
+        assert!(!there(&c) && std::path::Path::new(&stack).exists());
+        assert_eq!(shown.gallery.entries.len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -177,6 +177,7 @@ abstract class UniffiBindgen : DefaultTask() {
 android {
     namespace = "io.github.artcraftandroid.procraft"
     compileSdk = 37
+    compileSdkMinor = 1
     sourceSets["main"].res.directories.add("src/main/locale-res")
     ndkVersion = "29.0.14206865"
 
@@ -327,8 +328,10 @@ abstract class LocalizedResources : DefaultTask() {
 androidComponents {
     onVariants { variant ->
         val name = variant.name.replaceFirstChar { it.uppercase() }
-        // the task's own appVersion hides the script's inside the block
-        val appVersionName = if (variant.flavorName == "pocket") pocketVersion else appVersion
+        // (the task's own appVersion hides the script's inside the block) ProCraft's version in both
+        // editions: plugins say the oldest ProCraft they run on, and Pocket's own number, behind it,
+        // had the library refuse the bundled ones
+        val libraryVersion = appVersion
         val cargoBuild = tasks.register<CargoNdkBuild>("cargoBuild$name") {
             group = "rust"
             description = "Builds libprocraft_core.so for $rustAbis"
@@ -337,7 +340,7 @@ androidComponents {
             ndkDir.set(androidComponents.sdkComponents.ndkDirectory.map { it.asFile.absolutePath })
             abis.set(rustAbis)
             apiLevel.set(minApi)
-            appVersion.set(appVersionName)
+            appVersion.set(libraryVersion)
             // cargo knows what changed
             outputs.upToDateWhen { false }
         }
@@ -367,6 +370,8 @@ tasks.configureEach {
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
+    // the settings page's Language row (AppLanguage.kt)
+    implementation(libs.androidx.appcompat)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     // the phone interface follows the app coming to the front and going away
     implementation("androidx.lifecycle:lifecycle-runtime-compose:${libs.versions.lifecycle.get()}")

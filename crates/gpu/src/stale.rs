@@ -27,8 +27,17 @@
 //! canvas let go before, scrambled, and in one layer rows of the interface's own lettering), and
 //! the next save wrote them into its files. So on a computer every GPU has its textures cleared as
 //! they are made (see [`clears_new_textures`]), on every backend, whatever its maker: a clear
-//! drawn as each texture is made costs little beside losing an artwork. (Tablets and phones keep
-//! wgpu's own clear until a GPU of theirs shows the same.)
+//! drawn as each texture is made costs little beside losing an artwork.
+//!
+//! A phone showed it too: on an Adreno 610's OpenGL ES (an OPPO CPH2727, 2026-12) the Water Pen
+//! left square blocks of white, blue, black and yellow over and beside its strokes. Paint laid in
+//! place keeps each tile of its layer it reaches as it was, copied whole into a new texture, and
+//! puts tiles back as its tip laid in place comes off each frame and as it goes back over its end:
+//! the layer's clear parts came back holding what the memory held (other textures', the last
+//! stroke's tiles' among them). So Adreno GPUs on OpenGL ES clear each new texture as it is made
+//! as well (see [`starts_stale`]). Other tablets and phones keep wgpu's own clear, unless the check
+//! made as their device is made finds a new texture holding what its memory held (see
+//! `fresh_check.rs`): theirs are cleared from then on.
 //!
 //! Tests on other GPUs can make textures as such a GPU's (see [`Gpu::emulate_stale_textures`]):
 //! with the clear, or without it, when a copy into a texture not yet written leaves the blocks it
@@ -100,9 +109,16 @@ pub(crate) struct StaleLayer {
 const INTEL: u32 = 0x8086;
 
 /// Whether new textures start stale on a GPU (see the module's note): Intel's on Direct3D 12,
-/// whatever it is named (by its maker, or by its name where the driver doesn't say the maker).
+/// whatever it is named (by its maker, or by its name where the driver doesn't say the maker), and
+/// Adreno GPUs on OpenGL ES.
 pub fn starts_stale(info: &wgpu::AdapterInfo) -> bool {
-    info.backend == wgpu::Backend::Dx12 && (info.vendor == INTEL || info.name.starts_with("Intel(R)"))
+    let intel = info.vendor == INTEL || info.name.starts_with("Intel(R)");
+    let adreno = info.name.to_ascii_lowercase().contains("adreno");
+    match info.backend {
+        wgpu::Backend::Dx12 => intel,
+        wgpu::Backend::Gl => adreno,
+        _ => false,
+    }
 }
 
 /// The most mip levels and layers one command buffer clearing a new texture clears (see
@@ -153,8 +169,13 @@ pub(crate) struct Stale {
     drawn: AtomicBool,
     copies_drawn: AtomicU64,
     copies_not_drawn: AtomicU64,
-    /// How many textures have been made through [`Gpu::texture`] (for tests and their numbers).
+    /// How many textures have been made through [`Gpu::texture`] (for tests and their numbers), and
+    /// the bytes they hold.
     made: AtomicU64,
+    made_bytes: AtomicU64,
+    /// Whether each texture made is noted, and those noted, by label and bytes (for tests).
+    noting: AtomicBool,
+    noted: Mutex<Vec<(String, u64)>>,
     /// How many command buffers clearing textures as they are made have been sent, and how many
     /// levels and layers they cleared (see [`Gpu::clear_by_drawing`]; for tests).
     clear_submits: AtomicU64,
@@ -174,11 +195,29 @@ impl Stale {
             copies_drawn: AtomicU64::new(0),
             copies_not_drawn: AtomicU64::new(0),
             made: AtomicU64::new(0),
+            made_bytes: AtomicU64::new(0),
+            noting: AtomicBool::new(false),
+            noted: Mutex::new(Vec::new()),
             clear_submits: AtomicU64::new(0),
             parts_cleared: AtomicU64::new(0),
             drawers: Mutex::new(Vec::new()),
         }
     }
+}
+
+/// The bytes a texture as `desc` asks holds: every mip level and layer of it.
+fn texture_bytes(desc: &wgpu::TextureDescriptor<'_>) -> u64 {
+    let format = desc.format;
+    let (block_w, block_h) = format.block_dimensions();
+    let block = u64::from(format.block_copy_size(None).unwrap_or(4));
+    (0..desc.mip_level_count)
+        .filter_map(|mip| desc.mip_level_size(mip))
+        .map(|size| {
+            let size = size.physical_size(format);
+            let blocks = u64::from(size.width / block_w.max(1)) * u64::from(size.height / block_h.max(1));
+            blocks * block * u64::from(size.depth_or_array_layers)
+        })
+        .sum()
 }
 
 /// Whether texture copies are drawn on a GPU (see the module's note): PowerVR's on OpenGL ES,
@@ -277,6 +316,13 @@ impl Gpu {
         self.stale_textures() != StaleTextures::Fresh
     }
 
+    /// Each new texture cleared as it is made from now on, on this device and its clones: where
+    /// they were found to start stale (see `fresh_check.rs`). Copies a test makes as the driver of
+    /// such a GPU makes them stay so (see [`Gpu::emulate_stale_textures`]).
+    pub(crate) fn clear_new_textures_from_now(&self) {
+        self.stale.how.store(StaleTextures::Cleared.as_u8(), Ordering::Relaxed);
+    }
+
     /// Textures made from now on as `how` says, on this device and its clones, copies into them
     /// made as the driver of a GPU whose textures start stale makes them (see the module's note):
     /// [`StaleTextures::Fresh`] as this GPU makes them. For tests on other GPUs.
@@ -329,6 +375,23 @@ impl Gpu {
         self.stale.made.load(Ordering::Relaxed)
     }
 
+    /// The bytes the textures made through [`Gpu::texture`] on this device and its clones hold, all
+    /// told (every mip level and layer). On a phone, memory for big new textures comes from the
+    /// system, which clears every page of it first: a canvas's worth made in a frame held it a
+    /// tenth of a second (for tests and their numbers).
+    #[doc(hidden)]
+    pub fn texture_bytes_made(&self) -> u64 {
+        self.stale.made_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Notes each texture made from now on (`on`), by its label and bytes, until told otherwise;
+    /// and takes those noted so far (for tests: what a frame made).
+    #[doc(hidden)]
+    pub fn note_textures(&self, on: bool) -> Vec<(String, u64)> {
+        self.stale.noting.store(on, Ordering::Relaxed);
+        std::mem::take(&mut *self.stale.noted.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
     /// How many texture copies couldn't be drawn where copies are (copied as before).
     #[doc(hidden)]
     pub fn copies_not_drawn_count(&self) -> u64 {
@@ -355,6 +418,12 @@ impl Gpu {
     /// and drawn into when it is copied (see [`Gpu::copies_drawn`]).
     pub fn texture(&self, desc: &wgpu::TextureDescriptor<'_>) -> wgpu::Texture {
         self.stale.made.fetch_add(1, Ordering::Relaxed);
+        let bytes = texture_bytes(desc);
+        self.stale.made_bytes.fetch_add(bytes, Ordering::Relaxed);
+        if self.stale.noting.load(Ordering::Relaxed) {
+            let label = desc.label.unwrap_or_default().to_owned();
+            self.stale.noted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((label, bytes));
+        }
         let desc = &wgpu::TextureDescriptor { usage: self.usage_for_copies(desc), ..desc.clone() };
         let how = self.stale_textures();
         if how == StaleTextures::Fresh {
@@ -538,6 +607,7 @@ impl Gpu {
 
     /// `queue.write_texture`, made as the driver of a GPU whose textures start stale makes it
     /// where a test asks (see [`Gpu::emulate_stale_textures`]).
+    #[track_caller]
     pub fn write_texture(
         &self,
         into: wgpu::TexelCopyTextureInfo<'_>,

@@ -29,6 +29,14 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
         google()
+        // Use Google's independently hosted Maven Central mirror for Robolectric.
+        // Maven Central has repeatedly rate-limited GitHub-hosted CI runners (HTTP 429).
+        maven {
+            url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
+            content {
+                includeGroupAndSubgroups("org.robolectric")
+            }
+        }
         mavenCentral()
     }
 }

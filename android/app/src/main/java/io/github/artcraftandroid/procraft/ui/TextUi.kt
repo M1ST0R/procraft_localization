@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.PaddingValues
@@ -62,6 +63,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -77,7 +79,9 @@ import androidx.compose.ui.unit.sp
 import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
 import io.github.artcraftandroid.procraft.canvas.TextRenderer
 import io.github.artcraftandroid.procraft.core.TextAlignment
+import io.github.artcraftandroid.procraft.core.TextHandle
 import io.github.artcraftandroid.procraft.core.TextInfo
+import io.github.artcraftandroid.procraft.core.TextSide
 import io.github.artcraftandroid.procraft.core.TextRunInfo
 import io.github.artcraftandroid.procraft.core.TextStyleChange
 import kotlin.math.roundToInt
@@ -96,13 +100,9 @@ private val DoneBlue get() = Pc.tinted(Color(0xFF0190FF))
 private val BoxLine get() = Pc.tinted(Color(0xFF0076FD))
 /** The box's outline and the dots on its sides (as measured, a lighter blue than the caret's). */
 private val BoxOutline = Color(0xFF0184FF)
-/** A side's dot: how wide it is, and how near a finger takes it. */
+/** A side's dot: how wide it is, and how near (dp) a finger takes it. */
 private val SideDot = 7.5.dp
-private val SideReach = 20.dp
-/** Fingers tapped outside the box this quickly (ms) undo or redo, as on the canvas. */
-private const val EditTapMs = 300L
-/** Taps on the text this near the last one (the platform's double-tap reach) count on from it. */
-private val TapsReach = 100.dp
+private const val SIDE_REACH_DP = 20f
 /** The sheet's words: white, black on the light interface. */
 // a design row's track and the middle tick of one that runs both ways
 private val DesignTrack get() = if (Pc.light) Color(0xFFE3E3E3) else Color(0xFF5A5A5A)
@@ -120,9 +120,6 @@ fun BoxScope.TextEditor(vm: CanvasViewModel) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val box by rememberUpdatedState(windowBox(vm, info))
-    // quick taps on the text one after another: one puts the caret there, two choose the word,
-    // three all of it
-    val taps = remember { TextTaps() }
     // a touch on the text brings the keyboard back if it was put away; not while the style sheet
     // has its place: the sheet stays (its keyboard button swaps them back), never under the keyboard
     fun touchedText() {
@@ -131,91 +128,35 @@ fun BoxScope.TextEditor(vm: CanvasViewModel) {
         focus.requestFocus()
         keyboard?.show()
     }
-    // a tap outside the box ends the edit, keeping it; dragging inside it moves the text, and
-    // dragging a side's dot (past the touch slop) moves that side: the box's width
-    Box(Modifier.fillMaxSize().pointerInput(Unit) {
-        awaitEachGesture {
-            val down = awaitFirstDown()
-            // let go at upAt (ms) without moving: a tap on the text, counted on from the last
-            fun tapped(upAt: Long) {
-                if (upAt - down.uptimeMillis > viewConfiguration.longPressTimeoutMillis) return
-                taps.count = tapsCounted(
-                    taps.count, taps.lastUp, taps.lastAt, down.uptimeMillis, down.position,
-                    viewConfiguration.doubleTapTimeoutMillis, TapsReach.toPx(),
-                )
-                taps.lastUp = upAt
-                taps.lastAt = down.position
-                vm.tapText(down.position, taps.count)
-            }
-            vm.textSideAt(down.position, SideReach.toPx())?.let { side ->
-                down.consume()
-                var dragging = false
-                var upAt: Long? = null
-                while (true) {
-                    val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                    if (!dragging && (c.position - down.position).getDistance() > viewConfiguration.touchSlop) {
-                        dragging = vm.beginTextSide(side, down.position)
-                    }
-                    if (dragging) vm.dragTextSide(c.position)
-                    c.consume()
-                    // after the move: a finger's lift can carry its last one
-                    if (!c.pressed) {
-                        upAt = c.uptimeMillis
-                        break
-                    }
-                }
-                // a tap on the dot is a tap on the text
-                if (dragging) vm.endTextSide() else {
-                    touchedText()
-                    upAt?.let { tapped(it) }
-                }
-                return@awaitEachGesture
-            }
-            if (!box.contains(down.position)) {
-                // one finger there ends the edit, keeping it; two tapped undo and three redo
-                // inside it (a width changed goes back a step at a time), as on the canvas
-                var most = 1
-                var moved = false
-                var lastAt = down.uptimeMillis
-                // where each finger came down
-                val from = mutableMapOf(down.id to down.position)
-                while (true) {
-                    val e = awaitPointerEvent()
-                    most = maxOf(most, e.changes.count { it.pressed })
-                    for (c in e.changes) {
-                        val at = from.getOrPut(c.id) { c.position }
-                        moved = moved || (c.position - at).getDistance() > viewConfiguration.touchSlop
-                        lastAt = maxOf(lastAt, c.uptimeMillis)
-                    }
-                    if (e.changes.none { it.pressed }) break
-                }
-                val tapped = !moved && lastAt - down.uptimeMillis <= EditTapMs
-                when {
-                    most == 1 -> vm.endText(true)
-                    most == 2 && tapped -> vm.undoByPerson()
-                    most >= 3 && tapped -> vm.redoByPerson()
-                }
-                return@awaitEachGesture
-            }
-            touchedText()
-            // dragged past the slop, the text follows; let go before that, a tap chooses letters
-            var last = down.position
-            var moving = false
-            while (true) {
-                val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                if (!c.pressed) {
-                    if (!moving) tapped(c.uptimeMillis)
-                    break
-                }
-                moving = moving || (c.position - down.position).getDistance() > viewConfiguration.touchSlop
-                if (moving) {
-                    vm.moveText(last, c.position)
-                    last = c.position
-                }
-                c.consume()
-            }
+    val showKeyboard by rememberUpdatedState(::touchedText)
+    val touches = remember(vm) {
+        object : TouchedText {
+            // (the handles' dots stand on their lines' ends)
+            override fun handleAt(at: Offset, reach: Float, sideReach: Float) = vm.textHandleAt(at, reach, sideReach)
+            override fun beginHandle(handle: TextHandle, from: Offset) = vm.beginTextHandle(handle, from)
+            override fun dragHandle(to: Offset) = vm.dragTextHandle(to)
+            override fun sideAt(at: Offset, reach: Float) = vm.textSideAt(at, reach)
+            override fun beginSide(side: TextSide, from: Offset) = vm.beginTextSide(side, from)
+            override fun dragSide(to: Offset) = vm.dragTextSide(to)
+            override fun endSide() = vm.endTextSide()
+            override fun holds(at: Offset) = box.contains(at)
+            override fun move(from: Offset, to: Offset) = vm.moveText(from, to)
+            override fun touched() = showKeyboard()
+            override fun tap(at: Offset, taps: Int) = vm.tapText(at, taps)
+            override fun end() = vm.endText(true)
+            override fun undo() = vm.undoByPerson()
+            override fun redo() = vm.redoByPerson()
         }
-    })
+    }
+    // how tall the window is, and how much of its foot the keyboard with the bar on it (or the
+    // style sheet) covers: text under them is brought up into sight, also as lines are typed
+    var tall by remember { mutableIntStateOf(0) }
+    var covered by remember { mutableIntStateOf(0) }
+    val underBar = with(androidx.compose.ui.platform.LocalDensity.current) { Pc.BarHeight.toPx() }
+    LaunchedEffect(tall, covered, info.text) {
+        if (covered > 0 && tall > 0) vm.keepTextInSight(underBar, (tall - covered).toFloat())
+    }
+    Box(Modifier.fillMaxSize().onSizeChanged { tall = it.height }.textTouches(touches, fingerDensity(), SIDE_REACH_DP))
     TextBox(vm, info)
     // undo and redo are the app's, not the field's (a width change goes back a step at a time);
     // Ctrl+Y redoes too, as on the canvas
@@ -238,7 +179,7 @@ fun BoxScope.TextEditor(vm: CanvasViewModel) {
     // the bar rides on the keyboard: put away, it goes with it
     val reach = rememberKeyboardReach()
     val reachDp = with(androidx.compose.ui.platform.LocalDensity.current) { reach.toDp() }
-    Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(bottom = reachDp)) {
+    Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { covered = it.height }.padding(bottom = reachDp)) {
         if (vm.textStyleOpen) TextStyleSheet(vm, info) else if (reach > 0) TextBar(vm)
     }
 }
@@ -248,21 +189,6 @@ fun BoxScope.TextEditor(vm: CanvasViewModel) {
  * sheet is open, as the sheet has the keyboard's place (its keyboard button swaps them back).
  */
 internal fun textTouchBringsKeyboard(styleOpen: Boolean): Boolean = !styleOpen
-
-/** The taps on the text so far: how many in a row, and when (ms) and where the last was let go. */
-private class TextTaps {
-    var count = 0
-    var lastUp = 0L
-    var lastAt = Offset.Zero
-}
-
-/**
- * How many taps in a row a tap pressed at [downAt] (ms) at [at] makes, after [before] of them
- * the last of which was let go at [lastUp] at [lastAt]: one more when it comes within [timeout]
- * ms and [reach] pixels of that, else the first again; after three, the next is the first.
- */
-internal fun tapsCounted(before: Int, lastUp: Long, lastAt: Offset, downAt: Long, at: Offset, timeout: Long, reach: Float): Int =
-    if (before in 1..2 && downAt - lastUp in 0..timeout && (at - lastAt).getDistance() <= reach) before + 1 else 1
 
 /** Less of the window than this share between its bottom and what shows above is a system bar, not a keyboard. */
 private const val KEYBOARD_LEAST = 0.15f
@@ -342,7 +268,7 @@ fun RasterizePrompt(vm: CanvasViewModel) {
 /** The text's box in the window, as the smallest upright rectangle around it. */
 private fun windowBox(vm: CanvasViewModel, info: TextInfo): androidx.compose.ui.geometry.Rect {
     val b = TextRenderer.bounds(info)
-    val corners = listOf(Offset(b.left, b.top), Offset(b.right, b.top), Offset(b.right, b.bottom), Offset(b.left, b.bottom)).map(vm::canvasToWindow)
+    val corners = listOf(Offset(b.left, b.top), Offset(b.right, b.top), Offset(b.right, b.bottom), Offset(b.left, b.bottom)).map(vm::textToWindow)
     return androidx.compose.ui.geometry.Rect(corners.minOf { it.x }, corners.minOf { it.y }, corners.maxOf { it.x }, corners.maxOf { it.y })
 }
 
@@ -350,7 +276,7 @@ private fun windowBox(vm: CanvasViewModel, info: TextInfo): androidx.compose.ui.
 @Composable
 private fun TextBox(vm: CanvasViewModel, info: TextInfo) {
     val box = remember(info) { TextRenderer.bounds(info) }
-    val corners = listOf(Offset(box.left, box.top), Offset(box.right, box.top), Offset(box.right, box.bottom), Offset(box.left, box.bottom)).map(vm::canvasToWindow)
+    val corners = listOf(Offset(box.left, box.top), Offset(box.right, box.top), Offset(box.right, box.bottom), Offset(box.left, box.bottom)).map(vm::textToWindow)
     val selection = vm.textField.selection
     val length = info.text.length
     val (start, end) = selection.min.coerceIn(0, length) to selection.max.coerceIn(0, length)
@@ -375,8 +301,13 @@ private fun TextBox(vm: CanvasViewModel, info: TextInfo) {
         // the core lays it out; vertical text spreads its letters apart, so it shows none)
         if (info.vertical) return@Canvas
         val m = vm.viewMatrix
-        val toWindow = android.graphics.Matrix().apply { setValues(floatArrayOf(m[0], m[2], m[4], m[1], m[3], m[5], 0f, 0f, 1f)) }
-        fun at(caret: FloatArray?, bottom: Boolean): Offset? = caret?.let { vm.canvasToWindow(Offset(it[0], if (bottom) it[2] else it[1])) }
+        val t = vm.textMatrix
+        // the text's own space onto the canvas (turned and scaled as a transform left it), then the view
+        val toWindow = android.graphics.Matrix().apply {
+            setValues(floatArrayOf(m[0], m[2], m[4], m[1], m[3], m[5], 0f, 0f, 1f))
+            preConcat(android.graphics.Matrix().apply { setValues(floatArrayOf(t[0], t[2], t[4], t[1], t[3], t[5], 0f, 0f, 1f)) })
+        }
+        fun at(caret: FloatArray?, bottom: Boolean): Offset? = caret?.let { vm.textToWindow(Offset(it[0], if (bottom) it[2] else it[1])) }
         if (start == end) {
             val (top, bottom) = (at(caretStart, false) ?: return@Canvas) to (at(caretStart, true) ?: return@Canvas)
             drawLine(BoxLine, top, bottom, 2.dp.toPx())
@@ -560,7 +491,8 @@ private fun DesignCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifier) 
     // the letters chosen's, but the leading the whole text's
     val look = shownLook(vm, info)
     Card(tr("Design"), modifier) {
-        Column(Modifier.padding(horizontal = 4.dp)) {
+        // its rows scroll in a sheet shorter than they are (a phone on its side: Baseline and Opacity out of reach)
+        Column(Modifier.weight(1f, fill = false).kineticVerticalScroll(rememberScrollState()).padding(horizontal = 4.dp)) {
             DesignRow(tr("Size"), sizeToSlider(look.size), "%.1fpt".format(pt(look.size)), fromMiddle = false) { v -> vm.restyleText(TextStyleChange.Size(sliderToSize(v))) }
             DesignRow(tr("Kerning"), look.kerning / 2f + 0.5f, "%.1f%%".format(look.kerning * 100f)) { v -> vm.restyleText(TextStyleChange.Kerning(v * 2f - 1f)) }
             DesignRow(tr("Tracking"), look.tracking / 2f + 0.5f, "%.1f%%".format(look.tracking * 100f)) { v -> vm.restyleText(TextStyleChange.Tracking(v * 2f - 1f)) }
@@ -586,8 +518,10 @@ private fun AttributesCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifi
     // underline and outline the letters chosen's (on for all of them unless all have it already)
     val look = shownLook(vm, info)
     Card(tr("Attributes"), modifier) {
+        // scrolling as Design's rows do
         Column(
-            Modifier.padding(start = if (wide) 10.dp else 6.5.dp, end = if (wide) 10.dp else 6.5.dp, top = if (wide) 6.dp else 7.dp),
+            Modifier.weight(1f, fill = false).kineticVerticalScroll(rememberScrollState())
+                .padding(start = if (wide) 10.dp else 6.5.dp, end = if (wide) 10.dp else 6.5.dp, top = if (wide) 6.dp else 7.dp),
             verticalArrangement = Arrangement.spacedBy(if (wide) 20.dp else 4.dp),
         ) {
             for (row in aligns.chunked(if (wide) 4 else 2)) {

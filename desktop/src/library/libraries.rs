@@ -199,7 +199,8 @@ impl Library {
         let name_at = Rect::from_min_size(card.min + vec2(10.0, 10.0), vec2(card.width() - 20.0, 18.0));
         if !self.rename_field(ui, session, i, name_at, 14.0) {
             let translated_name = crate::translation::translate(&library.name);
-            let name = one_line(ui, translated_name.as_ref(), 14.0, Weight::SemiBold, argb(PANEL_TITLE), name_at.width());
+            let name =
+                one_line(ui, translated_name.as_ref(), 14.0, Weight::SemiBold, argb(PANEL_TITLE), name_at.width());
             crate::look::draw_layout(&painter, name_at.min, name, argb(PANEL_TITLE));
         }
         // the one in use's shown set; another's first with a brush chosen in it

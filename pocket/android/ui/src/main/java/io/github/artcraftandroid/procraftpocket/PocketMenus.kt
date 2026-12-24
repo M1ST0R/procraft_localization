@@ -7,21 +7,29 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,7 +55,7 @@ import io.github.artcraftandroid.procraft.ui.badgeDrawing
  * A menu's row: its name, its glyph (none in the plain menus) or a plugin's [badge] in the glyph's place (a kind of
  * layer's in Layers' +), red when it deletes.
  */
-data class MenuItem(val label: String, val icon: ImageVector? = null, val danger: Boolean = false, val badge: PluginBadge? = null, val act: () -> Unit)
+data class MenuItem(val label: String, val icon: ImageVector? = null, val danger: Boolean = false, val badge: PluginBadge? = null, val chosen: Boolean = false, val act: () -> Unit)
 
 /**
  * A menu open over the screen: its rows in sections (a gap with a line between them), where it
@@ -229,16 +237,37 @@ internal fun menuColors(): MenuColors {
     )
 }
 
-/** The menu over everything: a tap on a row does it and closes the menu; a tap outside closes it. */
+/** How tall a menu opened [y] down a screen [screenHeight] tall may stand: to the screen's foot, its rows scrolling inside (a long one on a turned phone). */
+fun menuRoom(screenHeight: Dp, y: Dp): Dp = (screenHeight - y - MenuSize.BottomMargin).coerceAtLeast(MenuSize.PlainRow)
+
+/** A menu's height as its rows and sections make it, unscrolled. */
+fun menuHeight(menu: MenuShown): Dp = if (menu.plain) plainMenuHeight(menu.sections.sumOf { it.size }) else glassMenuHeight(menu.sections.map { it.size })
+
+/**
+ * Where a menu [height] tall placed at [y] stands on a screen whose room ends at [bottom] (above a phone's buttons): as
+ * placed if it ends above that, else raised to end there, though never above [least] (the status bar's foot) nor
+ * above where it was placed. The menus are placed by the whole screen, which runs under the buttons (Android 15 on,
+ * the app drawn to the edges): a layer's options from a low row ended under them, their last rows out of reach.
+ */
+fun menuTop(y: Dp, height: Dp, bottom: Dp, least: Dp): Dp =
+    if (y + height <= bottom - MenuSize.BottomMargin) y else (bottom - MenuSize.BottomMargin - height).coerceAtLeast(minOf(y, least))
+
+/**
+ * The menu over everything: a tap on a row does it and closes the menu; a tap outside closes it. It stands above the
+ * phone's buttons ([foot]), its rows scrolling when it has less room than they need.
+ */
 @Composable
-fun MenuLayer(menu: MenuShown, close: () -> Unit) {
+fun MenuLayer(menu: MenuShown, foot: Dp = footButtons(), close: () -> Unit) {
     val k = menuColors()
-    Box(Modifier.fillMaxSize().pointerInput(menu) { detectTapGestures { close() } }) {
+    val safeTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    BoxWithConstraints(Modifier.fillMaxSize().pointerInput(menu) { detectTapGestures { close() } }) {
         val shape = SmoothCornerShape(MenuSize.Corner)
         val inset = if (!menu.plain && menu.sections.sumOf { it.size } == 1) MenuSize.GlassLoneInset else MenuSize.GlassInset
+        val room = maxHeight - foot
+        val y = menuTop(menu.y, menuHeight(menu), room, safeTop)
         Column(
-            Modifier.offset(menu.x, menu.y).width(if (menu.plain) MenuSize.PlainWidth else MenuSize.GlassWidth).shadow(14.dp, shape).clip(shape)
-                .background(k.fill).pointerInput(Unit) { detectTapGestures { } }.padding(horizontal = MenuSize.GlassInset, vertical = inset),
+            Modifier.offset(menu.x, y).width(if (menu.plain) MenuSize.PlainWidth else MenuSize.GlassWidth).heightIn(max = menuRoom(room, y)).shadow(14.dp, shape).clip(shape)
+                .background(k.fill).pointerInput(Unit) { detectTapGestures { } }.verticalScroll(remember(menu) { ScrollState(0) }).padding(horizontal = MenuSize.GlassInset, vertical = inset),
         ) {
             menu.sections.filter { it.isNotEmpty() }.forEachIndexed { i, section ->
                 if (i > 0) Box(Modifier.fillMaxWidth().height(MenuSize.SectionGap), contentAlignment = Alignment.Center) {
@@ -251,7 +280,8 @@ fun MenuLayer(menu: MenuShown, close: () -> Unit) {
                             .clickable { close(); item.act() },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        val ink = if (item.danger) k.danger else k.ink
+                        // the choice that stands now (a plugin's menu) in the accent
+                        val ink = if (item.danger) k.danger else if (item.chosen) LocalPocketColors.current.accent else k.ink
                         if (menu.plain) {
                             Spacer(Modifier.width(12.dp))
                         } else {

@@ -65,7 +65,11 @@ mkdir -p "$STAGE/usr/share/applications" "$STAGE/usr/share/icons"
 sed -e "s|@@APP_NAME@@|$APP_NAME|g" -e "s|@@BIN_NAME@@|$BIN_NAME|g" -e "s|@@APP_ID@@|$APP_ID|g" \
   "$HERE/procraft.desktop" > "$STAGE/usr/share/applications/$APP_ID.desktop"
 cp -R "$ROOT/assets/app-icon/hicolor" "$STAGE/usr/share/icons/"
-while IFS= read -r icon; do mv "$icon" "${icon%/procraft.png}/$APP_ID.png"; done < <(find "$STAGE/usr/share/icons/hicolor" -type f -name procraft.png)
+while IFS= read -r icon; do
+  target="${icon%/procraft.png}/$APP_ID.png"
+  # The official edition already uses procraft.png; never ask mv to move a file onto itself.
+  if [ "$icon" != "$target" ]; then mv "$icon" "$target"; fi
+done < <(find "$STAGE/usr/share/icons/hicolor" -type f -name procraft.png)
 for f in LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md; do
   install -Dm644 "$ROOT/$f" "$STAGE/usr/share/doc/$PKG_NAME/$f"
 done

@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraftpocket
 
+import androidx.compose.ui.graphics.nativePaint
+
 import android.graphics.BlurMaskFilter
 import android.os.Build
 import androidx.compose.foundation.border
@@ -66,7 +68,7 @@ fun Modifier.thumbCard(box: Dp, light: Boolean, lifted: Boolean = false): Modifi
             val h = (size.height - inset * 2).coerceAtLeast(1f)
             val outline = SmoothCornerShape(((t.Corner - t.ShadowInset) * k).coerceAtLeast(0.dp)).createOutline(Size(w, h), layoutDirection, this)
             val paint = Paint().apply { color = Color.Black.copy(alpha = if (light) t.SHADOW_ALPHA else t.SHADOW_ALPHA_DARK) }
-            paint.asFrameworkPaint().maskFilter = BlurMaskFilter(blurRadiusFor(t.ShadowSigma.toPx() * k), BlurMaskFilter.Blur.NORMAL)
+            paint.nativePaint.maskFilter = BlurMaskFilter(blurRadiusFor(t.ShadowSigma.toPx() * k), BlurMaskFilter.Blur.NORMAL)
             onDrawBehind {
                 drawIntoCanvas { c ->
                     c.save()

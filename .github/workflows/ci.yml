@@ -1,8 +1,7 @@
 name: CI
 
-# Run for pull requests and by hand (Actions > CI > Run workflow), not on every push to main. A
-# private copy pays for each minute, so there even a pull request's run skips every job.
-# contributors' pull requests, and by hand (Actions > CI > Run workflow); not every push to main
+# Run on pushes to main, pull requests targeting main, and manual dispatches. The larger build
+# jobs are skipped on private forks to avoid runner costs; translation and i18n checks still run.
 on:
   push:
     branches:
@@ -17,7 +16,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Let the current platform matrix finish; a new push is queued rather than cancelling macOS work.
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -143,7 +143,8 @@ jobs:
   apple:
     name: Clippy for macOS and iPadOS
     if: ${{ !github.event.repository.private }}
-    runs-on: macos-15
+    # Apple targets are cross-compiled; use the Intel pool instead of the constrained ARM64 pool.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned commit 2026-11-15
@@ -175,7 +176,7 @@ jobs:
         run: cargo install cargo-ndk --version "^4" --locked
       - name: NDK
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" "platforms;android-37.1" > /dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
       # the code only Android builds (the surface and the render thread)
       - name: Clippy for Android
@@ -186,7 +187,26 @@ jobs:
         run: ./gradlew --no-daemon :app:assembleFullRelease :app:lintFullRelease
       - name: Unit tests
         working-directory: android
-        run: ./gradlew --no-daemon :app:testFullDebugUnitTest -Pprocraft.abis=x86_64
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/android-unit-tests.log"
+          for attempt in 1 2 3 4 5; do
+            if ./gradlew --no-daemon :app:testFullDebugUnitTest -Pprocraft.abis=x86_64 2>&1 | tee "$log"; then
+              exit 0
+            fi
+            # Retry only rate limiting from Maven repositories. Compilation and assertion
+            # failures must remain immediate failures, not be hidden by another attempt.
+            if ! grep -Eq 'HTTP 429|status code 429|Too Many Requests' "$log"; then
+              exit 1
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "::error::Maven repositories kept returning HTTP 429 after five attempts."
+              exit 1
+            fi
+            delay=$((attempt * 30))
+            echo "::notice::Maven HTTP 429; retrying in ${delay}s (attempt $((attempt + 1)) of 5)."
+            sleep "$delay"
+          done
       - name: 16 KB pages
         run: |
           apk=android/app/build/outputs/apk/full/release/app-full-release.apk

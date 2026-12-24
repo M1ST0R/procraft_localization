@@ -15,11 +15,13 @@ enum SliderPanel {
 }
 
 /// A passing message under the top bar (what undo and redo did, and the like); `id` tells repeats
-/// apart; a `warning` stays longer.
+/// apart; a `warning` stays longer, and one with a way to a `page` of Gesture controls beside it
+/// longer still.
 struct Notice: Equatable {
     let text: String
     let id: Int
     let warning: Bool
+    var page: GesturePurpose?
 }
 
 /// The current layer turned a change away, and why: a dialog offers to unlock or show it, or open
@@ -70,6 +72,9 @@ final class CanvasModel {
     @ObservationIgnored var leaveWithoutSaving: () -> Void = {}
 
     private(set) var tool: ToolKind = .paint
+    /// The tool the stroke going on uses in place of `tool` (the Pencil set to erase), as the touches
+    /// say: the top bar lights it meanwhile.
+    var strokeTool: ToolKind?
     private(set) var size: Float = 0
     private(set) var opacity: Float = 1
     /// The colour panel's mode, kept from one session to the next.
@@ -144,9 +149,10 @@ final class CanvasModel {
     private(set) var picking: PickState?
     /// Liquify's ring where its brush is on the canvas or the Pencil hovers, while it shows.
     private(set) var liquifyRing: LiquifyRing?
-    @ObservationIgnored private var pendingPick: (x: Float, y: Float)?
-    @ObservationIgnored private var pickRunning = false
-    @ObservationIgnored private var pickEnding = false
+    /// The eyedropper a finger holds, and the one shown: that, or one let go whose colour is still
+    /// being read.
+    @ObservationIgnored private var heldPick: CanvasPick?
+    @ObservationIgnored private var shownPick: CanvasPick?
     /// A stroke held still and snapped to a shape; `quickShapeEditing` shows its handles.
     private(set) var quickShape: QuickShapeInfo?
     /// The core's touches take the handles only while they show: a touch on one drags it.
@@ -468,6 +474,14 @@ final class CanvasModel {
         // time on it counts from now (the core counts it, and each save keeps what has counted)
         session.setTracking(on: true)
         watchSaves()
+        // its canvas is made after this, on threads of its own, with the undo history it was saved
+        // with: Undo and Redo show what there is to step once it is there
+        Task { @MainActor [weak self] in
+            while let model = self, !model.session.canvasMade() {
+                try? await Task.sleep(for: .milliseconds(32))
+            }
+            self?.refreshFlags()
+        }
     }
 
     deinit {
@@ -1502,7 +1516,10 @@ final class CanvasModel {
     /// Ends transform: `commit` keeps the change as one undo step, otherwise the layer goes back.
     func endTransform(commit: Bool) {
         guard transforming else { return }
-        session.transformEnd(commit: commit)
+        // text it distorted or warped is rasterized, and said so
+        if let said = session.transformEnd(commit: commit) {
+            showNotice(said, warning: true)
+        }
         transforming = false
         transform.ended()
         refresh()
@@ -1842,8 +1859,25 @@ final class CanvasModel {
 
     // MARK: undo and redo
 
+    /// Undo (`undo`) or redo in the guide editor or Crop and Resize: the core steps the editor's own
+    /// changes, the artwork under it staying as it is. False with neither open.
+    private func stepEditor(undo: Bool) -> Bool {
+        guard guide.editing || crop.shown != nil else { return false }
+        let name = undo ? session.undo() : session.redo()
+        if let name, let said = session.stepNotice(undo: undo, name: name) {
+            showNotice(said)
+        }
+        guide.nodeMenu = nil
+        refreshView()
+        refreshFlags()
+        return true
+    }
+
     func undo() {
         feedback()
+        if stepEditor(undo: true) {
+            return
+        }
         // a finished text's step goes back to editing that text first, as a step of its own
         if text.info == nil, !transforming, let id = session.textUndoLayer(), text.resume(id) {
             return
@@ -1889,6 +1923,9 @@ final class CanvasModel {
 
     func redo() {
         feedback()
+        if stepEditor(undo: false) {
+            return
+        }
         if transforming {
             return
         }
@@ -1931,6 +1968,15 @@ final class CanvasModel {
     }
 
     func refresh() {
+        // a transform ended by something else done to the artwork, which kept it: its box and bar go
+        if transforming && !session.transformOpen() {
+            endTransform(commit: true)
+            return
+        }
+        // and so text being edited
+        if text.info != nil && session.editingText() == nil {
+            text.end(keep: true)
+        }
         reference.refresh()
         timeLapse.record()
         animationAssist.refresh()
@@ -1945,6 +1991,7 @@ final class CanvasModel {
         }
         layers = session.layers()
         followMaskColour()
+        guide.followStep()
         background = session.background()
         // the strokes a selection takes on a plugin's layer may have moved, or be others now
         if selecting {
@@ -2738,29 +2785,36 @@ final class CanvasModel {
         UInt32(54 * pixels) | 1
     }
 
-    /// Moves the eyedropper to window point (`x`, `y`) and reads what is shown there, off the main
-    /// thread; points that arrive meanwhile replace each other.
+    /// Moves the eyedropper to window point (`x`, `y`), shown there at once, and reads what is shown
+    /// there off the main thread; points that arrive meanwhile replace each other.
     func pick(x: Float, y: Float) {
-        pendingPick = (x, y)
-        // its loupe on the Pencil's tip, or clear above a finger, as the touches say it was opened
-        if picking == nil {
-            picking = PickState(x: x, y: y, image: nil, rgb: nil, lift: session.pickLoupeLift())
+        let pick: CanvasPick
+        if let held = heldPick {
+            pick = held
+            pick.seen = pick.seen.at(x: x, y: y)
+        } else {
+            // its loupe on the Pencil's tip, or clear above a finger, as the touches say it was opened
+            pick = CanvasPick(PickState(x: x, y: y, image: nil, rgb: nil, lift: session.pickLoupeLift()))
+            heldPick = pick
         }
-        if !pickRunning {
-            pickRunning = true
-            readPick()
+        shownPick = pick
+        picking = pick.seen
+        pick.wanted = (x, y)
+        if !pick.reading {
+            pick.reading = true
+            readPick(pick)
         }
     }
 
-    private func readPick() {
-        guard let (x, y) = pendingPick else {
-            pickRunning = false
-            if pickEnding {
-                endPick()
+    private func readPick(_ pick: CanvasPick) {
+        guard !pick.cancelled, let (x, y) = pick.wanted else {
+            pick.reading = false
+            if pick.lettingGo {
+                endPick(pick)
             }
             return
         }
-        pendingPick = nil
+        pick.wanted = nil
         let session = session
         let side = pickSide
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
@@ -2768,10 +2822,18 @@ final class CanvasModel {
             let image = seen.flatMap { Self.opaqueImage(ThumbnailImage(width: $0.side, height: $0.side, rgba: $0.pixels)) }
             DispatchQueue.main.async {
                 guard let self else { return }
-                if let now = self.picking {
-                    self.picking = PickState(x: x, y: y, image: image ?? now.image, rgb: seen?.rgb ?? now.rgb, lift: now.lift)
+                if let seen, !pick.cancelled {
+                    // (only what it says: the finger has gone on)
+                    let before = pick.seen
+                    pick.seen = before.read(image: image, rgb: seen.rgb, fromLayer: seen.fromLayer)
+                    if self.shownPick === pick {
+                        self.picking = pick.seen
+                    }
+                    if self.colorNames, pick.seen.names(after: before) {
+                        self.nameColourSoon(pick.seen.rgb)
+                    }
                 }
-                self.readPick()
+                self.readPick(pick)
             }
         }
     }
@@ -2780,6 +2842,7 @@ final class CanvasModel {
     /// it sees there, already read.
     func pickFromReference(_ image: UIImage?, rgb: UInt32?, at: CGPoint, pen: Bool) {
         // on the Pencil's tip, as on the canvas; clear above a finger
+        shownPick = nil
         picking = PickState(
             x: Float(at.x * pixels), y: Float(at.y * pixels), image: image, rgb: rgb, fromReference: true,
             lift: pen ? 0 : fingerLoupeLift
@@ -2790,25 +2853,45 @@ final class CanvasModel {
     /// colour under it has been read: it is taken once it has).
     func finishPick() {
         pickNext = false
-        if pickRunning {
-            pickEnding = true
-        } else {
-            endPick()
+        if let pick = heldPick {
+            heldPick = nil
+            pick.lettingGo = true
+            if !pick.reading {
+                endPick(pick)
+            }
+        } else if let shown = picking, shown.fromReference {
+            takePick(shown)
+            picking = nil
         }
     }
 
-    private func endPick() {
-        pickEnding = false
-        pendingPick = nil
-        if let rgb = picking?.rgb {
-            setRgb(rgb)
+    private func endPick(_ pick: CanvasPick) {
+        guard !pick.cancelled else { return }
+        takePick(pick.seen)
+        // (unless the next has opened meanwhile)
+        if shownPick === pick {
+            shownPick = nil
+            picking = nil
         }
-        picking = nil
+    }
+
+    private func takePick(_ pick: PickState) {
+        guard let rgb = pick.rgb else { return }
+        setRgb(rgb)
+        // a colour taken, the paint tool is the tool (from the eraser or smudge too), the
+        // panels closing as it changes
+        let next = toolAfterPick(tool: tool, taken: true)
+        if next != tool {
+            closePanels()
+            select(next)
+        }
     }
 
     func cancelPick() {
-        pickEnding = false
-        pendingPick = nil
+        heldPick?.cancelled = true
+        shownPick?.cancelled = true
+        heldPick = nil
+        shownPick = nil
         picking = nil
     }
 
@@ -2984,6 +3067,21 @@ final class CanvasModel {
         if notice == n {
             notice = nil
         }
+    }
+
+    /// A stroke erased or smudged (`purpose`) with the brush chosen, as the `pen` or a finger is set
+    /// to: said, with the way to the page that sets it (the core says when: once or twice a run).
+    func strokeTurned(_ purpose: GesturePurpose, pen: Bool) {
+        notices += 1
+        notice = Notice(text: strokeTurnedNotice(purpose: purpose, pen: pen), id: notices, warning: true, page: purpose)
+    }
+
+    /// Gesture controls opens on `page`, from a message's way there.
+    func openGesturePage(_ page: GesturePurpose) {
+        notice = nil
+        panel = .none
+        gesturePage = page
+        withAnimation(Motion.studioIn) { gestureControlsOpen = true }
     }
 }
 

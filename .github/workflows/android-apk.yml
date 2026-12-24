@@ -63,7 +63,7 @@ jobs:
           # sdkmanager closes stdin once it has accepted the licence; avoid treating yes' SIGPIPE
           # as a failed installation while preserving sdkmanager's own exit status.
           set +o pipefail
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" >/dev/null
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" "platforms;android-37.1" >/dev/null
           set -o pipefail
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 

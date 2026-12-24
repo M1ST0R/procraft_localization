@@ -35,6 +35,7 @@ android {
  */
 val sharedFromApp = listOf(
     "io/github/artcraftandroid/procraft/I18n.kt",
+    "io/github/artcraftandroid/procraft/canvas/JoinedTouch.kt",
     "io/github/artcraftandroid/procraft/canvas/PenKeys.kt",
     "io/github/artcraftandroid/procraft/canvas/PenLean.kt",
     "io/github/artcraftandroid/procraft/canvas/ReferencePicture.kt",
@@ -44,6 +45,7 @@ val sharedFromApp = listOf(
     "io/github/artcraftandroid/procraft/ui/Icons.kt",
     "io/github/artcraftandroid/procraft/ui/Hsv.kt",
     "io/github/artcraftandroid/procraft/canvas/KeptSecond.kt",
+    "io/github/artcraftandroid/procraft/canvas/PickReads.kt",
     "io/github/artcraftandroid/procraft/canvas/PendingBrushes.kt",
     "io/github/artcraftandroid/procraft/gallery/Palette.kt",
     // the one plugin store both interfaces use, and how plugins reach the system (files, folders, the network)
@@ -51,7 +53,27 @@ val sharedFromApp = listOf(
     "io/github/artcraftandroid/procraft/canvas/SystemFolders.kt",
     "io/github/artcraftandroid/procraft/canvas/AndroidPluginPlatform.kt",
     "io/github/artcraftandroid/procraft/canvas/PluginFilePicks.kt",
+    "io/github/artcraftandroid/procraft/canvas/PluginFileHands.kt",
+    // the row of small buttons of a plugin's panel
+    "io/github/artcraftandroid/procraft/ui/PanelButtons.kt",
     "io/github/artcraftandroid/procraft/ui/PluginBadges.kt",
+    // the picture of a panel a plugin draws itself, and where a ring panel's colours and brushes sit
+    "io/github/artcraftandroid/procraft/ui/DrawnPanel.kt",
+    "io/github/artcraftandroid/procraft/ui/PluginRingPlaces.kt",
+    // the WebView of a panel of a plugin's own page
+    "io/github/artcraftandroid/procraft/ui/WebPanel.kt",
+    // the plugin store's state (Browse, a plugin's page, its downloads) and its README's blocks drawn
+    "io/github/artcraftandroid/procraft/canvas/PluginBrowse.kt",
+    "io/github/artcraftandroid/procraft/canvas/StorePictures.kt",
+    "io/github/artcraftandroid/procraft/ui/ReadmeView.kt",
+    // the strokes' sound a plugin makes, played on a thread of its own
+    "io/github/artcraftandroid/procraft/canvas/StrokeSound.kt",
+    // a sound picked for a plugin's file control, read into the one kind the plugins take
+    "io/github/artcraftandroid/procraft/canvas/SoundDecode.kt",
+    // the touches on a text being edited
+    "io/github/artcraftandroid/procraft/ui/TextTouches.kt",
+    // what a selection being made and a transform's nodes show over the canvas
+    "io/github/artcraftandroid/procraft/ui/SelectionMarks.kt",
 )
 
 androidComponents {
@@ -76,5 +98,7 @@ dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.material3)
+    // a web panel's page put before its own scripts (WebPanel.kt)
+    implementation(libs.androidx.webkit)
     testImplementation(libs.junit)
 }

@@ -168,7 +168,9 @@
 //!   text is in its `memory` (low half) and how long (high half): one press, or presses with a
 //!   space between. `procraft_key_shortcuts(len: i32)`, if it has one, is told the app's shortcuts
 //!   as it starts (lines of the group, what it does, its presses and 1 if the app keeps its keys,
-//!   tab between: [`crate::keys::shortcuts_told`]).
+//!   tab between: [`crate::keys::shortcuts_told`]). `procraft_key_drags()`, if it has one, is never
+//!   called: having it, the plugin is asked about drags with modifier keys held too (`shift+drag`),
+//!   told those the app has, and its panel asking for a key press may be told one.
 //! - `procraft_panel_key(len: i32) -> i32`: while its panel asks for a key press, the next one,
 //!   written as above into `procraft_key_buffer`; it acts as a touch on the panel does.
 //! - What a plugin keeps (interface 2, at most [`MOST_KEPT`] bytes, with its other files): after an
@@ -424,6 +426,7 @@ pub(crate) const KEY_BUFFER: &str = "procraft_key_buffer";
 const KEY_SHORTCUT: &str = "procraft_key_shortcut";
 const KEY_SHORTCUT_KEYS: &str = "procraft_key_shortcut_keys";
 const KEY_SHORTCUTS: &str = "procraft_key_shortcuts";
+const KEY_DRAGS: &str = "procraft_key_drags";
 pub(crate) const PANEL_KEY: &str = "procraft_panel_key";
 const KEPT_BUFFER: &str = "procraft_kept_buffer";
 const KEPT: &str = "procraft_kept";
@@ -935,7 +938,7 @@ fn memory_available() -> Option<u64> {
     if told > 0 {
         return Some(told);
     }
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let info = crate::device::proc_file("meminfo")?;
     let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     kib.checked_mul(1024)
@@ -1297,12 +1300,16 @@ pub(crate) struct Running {
     key_shortcut: Option<TypedFunc<i32, i64>>,
     key_shortcut_keys: Option<TypedFunc<i32, i64>>,
     key_shortcuts: Option<TypedFunc<i32, ()>>,
+    /// It hears of drags with modifier keys held too: it exports `procraft_key_drags`.
+    key_drags: bool,
     panel_key: Option<TypedFunc<i32, i32>>,
     kept_buffer: Option<TypedFunc<i32, i32>>,
     kept: Option<TypedFunc<i32, ()>>,
     keep: Option<TypedFunc<(), i64>>,
     /// The steps its last call making or reading brushes took (a file's, a load's).
     spent: u64,
+    /// The most steps any call of a stroke has taken, of the [`DAB_FUEL`] each may.
+    most_stroke: u64,
     /// Where in its memory the last brush call's input went.
     brush_at: Option<usize>,
 }
@@ -1389,7 +1396,7 @@ impl Running {
     pub(crate) fn start_door(bytes: &[u8], controls: &[f32], hooks: &[Hook]) -> Result<Running, Stop> {
         let mut running = Running::start_linked(bytes, controls, memory_on(hooks), Linkage::Door)?;
         if hooks.contains(&Hook::KeyShortcut) {
-            running.tell_shortcuts(&crate::keys::shortcuts_told(crate::keys::DESKTOP, crate::keys::MAC))?;
+            running.tell_the_shortcuts()?;
         }
         Ok(running)
     }
@@ -1559,6 +1566,7 @@ impl Running {
             let key_shortcut = instance.get_typed_func(&mut store, &named(family, KEY_SHORTCUT)).ok();
             let key_shortcut_keys = instance.get_typed_func(&mut store, &named(family, KEY_SHORTCUT_KEYS)).ok();
             let key_shortcuts = instance.get_typed_func(&mut store, &named(family, KEY_SHORTCUTS)).ok();
+            let key_drags = instance.get_typed_func::<(), ()>(&mut store, &named(family, KEY_DRAGS)).is_ok();
             let panel_key = instance.get_typed_func(&mut store, &named(family, PANEL_KEY)).ok();
             let kept_buffer = instance.get_typed_func(&mut store, &named(family, KEPT_BUFFER)).ok();
             let kept = instance.get_typed_func(&mut store, &named(family, KEPT)).ok();
@@ -1629,11 +1637,13 @@ impl Running {
                 key_shortcut,
                 key_shortcut_keys,
                 key_shortcuts,
+                key_drags,
                 panel_key,
                 kept_buffer,
                 kept,
                 keep,
                 spent: 0,
+                most_stroke: 0,
                 brush_at: None,
             })
         })?;
@@ -1691,7 +1701,7 @@ impl Running {
             self.give_kept(kept)?;
         }
         if hooks.contains(&Hook::KeyShortcut) {
-            self.tell_shortcuts(&crate::keys::shortcuts_told(crate::keys::DESKTOP, crate::keys::MAC))?;
+            self.tell_the_shortcuts()?;
         }
         Ok(())
     }
@@ -1707,6 +1717,11 @@ impl Running {
         host.owner = id.to_owned();
         host.marks = id.to_owned();
         host.messages = messages;
+    }
+
+    /// Its translations of its own words.
+    pub(crate) fn messages(&self) -> crate::i18n::PluginMessages {
+        self.store.data().messages.clone()
     }
 
     /// The marks it keeps with layers go by `id`: a plugin's it took the place of (interface 16).
@@ -1745,6 +1760,9 @@ impl Running {
     /// What it says `press` is taken as: as it is (none), another press, or no press at all (an
     /// empty list). More than one press makes no sense.
     pub(crate) fn key_shortcut(&mut self, press: &crate::KeyCombo) -> Result<Option<Vec<crate::KeyCombo>>, Stop> {
+        if crate::keys::is_drag(press) && !self.key_drags {
+            return Ok(None);
+        }
         let taken = self.key_call(false, press)?;
         if taken.as_ref().is_some_and(|presses| presses.len() > 1) {
             return Err(Stop::Nonsense);
@@ -1756,6 +1774,17 @@ impl Running {
     /// none).
     pub(crate) fn key_shortcut_keys(&mut self, press: &crate::KeyCombo) -> Result<Option<Vec<crate::KeyCombo>>, Stop> {
         self.key_call(true, press)
+    }
+
+    /// Whether it hears of drags with modifier keys held, as it does of key presses.
+    pub(crate) fn takes_drags(&self) -> bool {
+        self.key_drags
+    }
+
+    /// Tells it the shortcuts of the platform this is built for, if it listens.
+    fn tell_the_shortcuts(&mut self) -> Result<(), Stop> {
+        let told = crate::keys::shortcuts_told(crate::keys::DESKTOP, crate::keys::MAC, self.key_drags);
+        self.tell_shortcuts(&told)
     }
 
     /// Tells it the app's shortcuts (`told`, as [`crate::keys::shortcuts_told`] writes them), if it
@@ -2016,6 +2045,17 @@ impl Running {
         self.spent
     }
 
+    /// The most steps one call of a stroke has taken so far, of the [`DAB_FUEL`] each may.
+    #[cfg(test)]
+    pub(crate) fn most_stroke_spent(&self) -> u64 {
+        self.most_stroke
+    }
+
+    /// A stroke's call took `left` of [`DAB_FUEL`]: kept if it is the most yet.
+    fn stroke_spent(&mut self, left: u64) {
+        self.most_stroke = self.most_stroke.max(DAB_FUEL.saturating_sub(left));
+    }
+
     /// How a brush its engine `engine` made (`data`) looks, as the record it answers: none if it
     /// refuses the data.
     pub(crate) fn brush_load(&mut self, engine: usize, data: &[u8]) -> Result<Option<Vec<u8>>, Stop> {
@@ -2052,7 +2092,9 @@ impl Running {
         let len = self.brush_in(stroke, &mut left, until)?;
         let Running { store, brushes, .. } = self;
         let Some(calls) = brushes.as_ref() else { return Err(Stop::Damaged) };
-        match guarded(|| long_call(store, &calls.begin, len, &mut left, until))? {
+        let began = guarded(|| long_call(store, &calls.begin, len, &mut left, until));
+        self.stroke_spent(left);
+        match began? {
             -1 => Ok(None),
             number if number >= 0 => Ok(Some(number)),
             _ => Err(Stop::Nonsense),
@@ -2068,7 +2110,9 @@ impl Running {
             let Some(calls) = brushes.as_ref() else { return Err(Stop::Damaged) };
             guarded(|| long_call(store, &calls.add, (stroke, len), &mut left, until))?
         };
-        self.dabs(count, &mut left, until)
+        let dabs = self.dabs(count, &mut left, until);
+        self.stroke_spent(left);
+        dabs
     }
 
     /// Stroke `stroke` is handed the colours under the dabs it asked about (`colours`, four f32
@@ -2092,7 +2136,9 @@ impl Running {
             let Some(calls) = brushes.as_ref() else { return Err(Stop::Damaged) };
             guarded(|| long_call(store, &calls.end, stroke, &mut left, until))?
         };
-        self.dabs(count, &mut left, until)
+        let dabs = self.dabs(count, &mut left, until);
+        self.stroke_spent(left);
+        dabs
     }
 
     /// `count` dabs at `procraft_brush_out()`.
@@ -3948,7 +3994,7 @@ pub(crate) mod tests {
         // the desktop's shortcuts, the first `n` that can be bound each bound to a key of its own
         // (as the plugin keeps them): every press answered, on far less than a press's budget
         let (code, hooks, permissions) = keyboard_plugin();
-        let told = crate::keys::shortcuts_told(true, false);
+        let told = crate::keys::shortcuts_told(true, false, true);
         let firsts: Vec<&str> = told
             .lines()
             .filter_map(|line| {
@@ -3999,7 +4045,7 @@ pub(crate) mod tests {
         let mut running = Running::start_on(&code, &[], &hooks, &permissions).unwrap();
         let kept = "view:zoom-in\tcommand+=\nview:pan-left\tleft\nview:turn:-15\tshift+r\nTurn step\t10";
         running.give_kept(kept.as_bytes()).unwrap();
-        running.tell_shortcuts(&crate::keys::shortcuts_told(false, false)).unwrap();
+        running.tell_shortcuts(&crate::keys::shortcuts_told(false, false, true)).unwrap();
         let combo = |text: &str| crate::KeyCombo::read(text).unwrap();
         let mut does = |press: &str| {
             let taken = running.key_shortcut(&combo(press)).unwrap();

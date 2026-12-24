@@ -18,7 +18,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
@@ -43,9 +45,7 @@ import androidx.compose.ui.unit.sp
 import io.github.artcraftandroid.procraft.core.Adjustment
 import io.github.artcraftandroid.procraft.core.CanvasSession
 import io.github.artcraftandroid.procraft.core.SelectKind
-import io.github.artcraftandroid.procraft.core.SelectTouch
 import io.github.artcraftandroid.procraft.core.SelectionDisplay
-import io.github.artcraftandroid.procraft.core.SelectionJoin
 import io.github.artcraftandroid.procraft.core.TextAlignment
 import io.github.artcraftandroid.procraft.core.TextInfo
 import io.github.artcraftandroid.procraft.core.TransformAction
@@ -90,6 +90,14 @@ fun startPluginFilter(vm: PocketViewModel, session: CanvasSession, id: String, o
             runCatching { session.pluginFilterStart(vm.plugins.plugins, id, dir) }.getOrElse { tr("The filter couldn't start.") }
         }
         why?.let(vm::tell)
+        // (the canvas left meanwhile: the session is closed)
+        if (vm.session !== session) return@launch
+        // the panel closed while it started: nothing would show its card, so it ends, changing nothing
+        if (vm.panel != Panel.Adjustments && session.adjustmentShown().adjustment == Adjustment.PLUGIN) {
+            session.adjustmentEnd(false)
+            vm.changed()
+            return@launch
+        }
         if (session.adjustmentShown().adjustment == Adjustment.PLUGIN) opened() else session.takeFailure()?.let(vm::tell)
         vm.changed()
     }
@@ -132,6 +140,21 @@ fun AdjustmentsSheet(vm: PocketViewModel, session: CanvasSession) {
                 }
             }
         }
+    }
+    // a filter layer's settings asked for (just added, or Filter Settings): the card the core opens for them, at once
+    LaunchedEffect(vm.filterLayerAsked) {
+        if (!vm.filterLayerAsked) return@LaunchedEffect
+        vm.filterLayerAsked = false
+        if (open != null || !session.filterLayerSettings()) return@LaunchedEffect
+        val shown = session.adjustmentShown()
+        val opened = filterLayerOpened(shown.adjustment, shown.plugin?.name)
+        if (opened == null) {
+            session.adjustmentEnd(false)
+            return@LaunchedEffect
+        }
+        ended = false
+        open = opened
+        vm.changed()
     }
     // a plugin's filter that stopped was closed by the core: its card goes, and why is told
     LaunchedEffect(open) {
@@ -208,16 +231,13 @@ val SELECT_KINDS by localized { listOf(SelectKind.AUTOMATIC to tr("Automatic"), 
 @Composable
 fun SelectionSheet(vm: PocketViewModel, session: CanvasSession) {
     var tall by remember { mutableStateOf(false) }
-    var kind by remember { mutableIntStateOf(1) }
-    var removing by remember { mutableStateOf(false) }
+    val selecting = vm.selecting
     val rev = vm.revision
     val selected = remember(rev) { session.hasSelection() }
-    val join = if (removing && selected) SelectionJoin.REMOVE else SelectionJoin.ADD
-    DisposableEffect(kind, join) {
-        session.setTouchSelecting(SelectTouch(SELECT_KINDS[kind].first, join, 0.5f))
-        onDispose { session.setTouchSelecting(null) }
+    DisposableEffect(session) {
+        selecting.begin(session)
+        onDispose { selecting.end() }
     }
-    DisposableEffect(Unit) { onDispose { session.closeSelectionTool(false) } }
     var page by remember { mutableStateOf(SelectionPage.Tools) }
     // Back on Feather or Save & Load gives the tools back, as the page's own back does
     InnerBack(page != SelectionPage.Tools, vm) { page = SelectionPage.Tools }
@@ -235,16 +255,19 @@ fun SelectionSheet(vm: PocketViewModel, session: CanvasSession) {
         return
     }
     ToolSheet(vm, tall, { tall = it }) {
-        Segmented(SELECT_KINDS.map { it.second }, kind, stretched(if (tall) PocketSize.SegmentedTallWidth else PocketSize.SegmentedSmallWidth, LocalWidthExtra.current), if (tall) PocketSize.SegmentedTallHeight else PocketSize.SegmentedSmallHeight) { kind = it }
+        Segmented(SELECT_KINDS.map { it.second }, SELECT_KINDS.indexOfFirst { it.first == selecting.kind }, stretched(if (tall) PocketSize.SegmentedTallWidth else PocketSize.SegmentedSmallWidth, LocalWidthExtra.current), if (tall) PocketSize.SegmentedTallHeight else PocketSize.SegmentedSmallHeight) {
+            selecting.choose(SELECT_KINDS[it].first)
+            vm.changed(lapse = false)
+        }
         if (tall) {
             ToolIcons(listOf(
-                tool(PcIcons.SelectAdd, true) { removing = false },
-                tool(PcIcons.SelectRemove, true) { removing = true },
+                tool(PcIcons.SelectAdd, true) { selecting.chooseJoin(remove = false); vm.changed(lapse = false) },
+                tool(PcIcons.SelectRemove, true) { selecting.chooseJoin(remove = true); vm.changed(lapse = false) },
                 tool(PcIcons.Invert, selected) { session.selectInvert(); vm.changed() },
                 tool(PcIcons.SelectCopyPaste, selected) { session.copySelectionToLayer(); vm.changed() },
                 tool(PcIcons.ColorFill, true) { session.setSelectionDisplay(SelectionDisplay.COLOUR_FILL) },
-                tool(PcIcons.ClearSelection, selected) { session.selectNone(); vm.changed() },
-            ), lit = if (removing) 1 else 0)
+                tool(PcIcons.ClearSelection, selected || selecting.drawing) { selecting.clear(); vm.changed() },
+            ), lit = if (selecting.removes) 1 else 0)
             RowGroup {
                 GroupRow(tr("Feather"), enabled = selected, onClick = { vm.featherBegin(); page = SelectionPage.Feather }) { Chevron() }
             }
@@ -279,7 +302,8 @@ fun TransformSheet(vm: PocketViewModel, session: CanvasSession) {
         session.setTouchTransforming(TransformTouch(vm.advancedMesh))
         onDispose {
             session.setTouchTransforming(null)
-            session.transformEnd(true)
+            // text it distorted or warped is rasterized, and said so
+            session.transformEnd(true)?.let { vm.say(it, "") }
             vm.clearTransform()
             vm.changed()
         }
@@ -402,9 +426,10 @@ private fun askTimeLapseLength(vm: PocketViewModel, session: CanvasSession?) {
 /** A cut time-lapse's length, seconds. */
 const val TIME_LAPSE_CUT_SECONDS = 30
 
-/** Actions' tabs, in order. */
+/** Actions' tabs, in order: Plugins last, after Help (its list in place of rows). */
 enum class ActionsTab(private val source: String) {
-    Add(message("Add")), Canvas(message("Canvas")), Share(message("Share")), Video(message("Video")), Prefs(message("Prefs")), Help(message("Help"));
+    Add(message("Add")), Canvas(message("Canvas")), Share(message("Share")), Video(message("Video")), Prefs(message("Prefs")), Help(message("Help")),
+    Plugins(message("Plugins"));
 
     val label get() = tr(source)
 }
@@ -455,12 +480,18 @@ fun newTextInfo(rgb: List<Float>, style: String): TextInfo = TextInfo(
     x = 0f, y = 0f, width = 0f, runs = emptyList(),
 )
 
-/** Actions' rows for [tab], in their grouped cards; Add's first card asks for what [add] is given. */
+/**
+ * Actions' rows for [tab], in their grouped cards; Add's first card asks for what [add] is given,
+ * Help's Advanced settings opens [settings] (the app's settings page, its language among them) and
+ * its Share log hands on the app's log ([shareLog]; an app that keeps none has no such row).
+ */
 fun actionGroups(
     tab: ActionsTab,
     vm: PocketViewModel,
     session: CanvasSession?,
     switchInterface: ((String?) -> Unit)? = null,
+    settings: () -> Unit = {},
+    shareLog: (() -> Unit)? = null,
     add: (AddAsk) -> Unit = {},
 ): List<List<ActionRow>> = when (tab) {
     ActionsTab.Add -> listOf(
@@ -493,7 +524,8 @@ fun actionGroups(
             pluginRows(vm, io.github.artcraftandroid.procraft.core.PluginPlace.CANVAS),
         ).filter { it.isNotEmpty() }
     }
-    ActionsTab.Share -> SHARE_SECTIONS.map { (header, rows) ->
+    // the files plugins make of the artwork end Share Image
+    ActionsTab.Share -> shareSections(pluginExportsOf(session), exportsSvgOf(session)).map { (header, rows) ->
         listOf<ActionRow>(ActionRow.Header(header)) + rows.map { row -> ActionRow.Plain(row.label) { shareRow(vm, session, row) } }
     }
     ActionsTab.Video -> listOf(
@@ -517,21 +549,82 @@ fun actionGroups(
         ),
         listOf(ActionRow.Switch(tr("Tip Attachment"), vm.tipAttached) { vm.changeInput(tip = it) }),
         listOf(ActionRow.Switch(tr("3D painting with a finger"), vm.modelFingerPaint) { vm.changeModelFingerPaint(it) }),
-        listOf(ActionRow.Plain(tr("Delays & Timers")) { vm.delaysOpen = true }, ActionRow.Plain(tr("Plugins")) { vm.pluginsOpen = true }),
+        listOf(ActionRow.Plain(tr("Delays & Timers")) { vm.delaysOpen = true }),
         // an app carrying the full interface too: the switch to it, the artwork open taken along
         switchInterface?.let { to ->
             listOf(ActionRow.Choice(tr("Interface"), INTERFACE_CHOICES, INTERFACE_SHOWN) { if (interfaceSwitchPicked(it)) vm.leaveForSwitch(to) })
         },
     )
-    ActionsTab.Help -> listOf(
-        listOf(ActionRow.Plain(tr("Restore brush libraries")) { session?.restoreShippedBrushes(); vm.changed() }),
-        listOf(ActionRow.Plain(tr("Community")), ActionRow.Plain(tr("Handbook")), ActionRow.Plain(tr("Advanced settings"))),
+    ActionsTab.Help -> helpRows({ session?.restoreShippedBrushes(); vm.changed() }, settings, shareLog)
+    // the plugins' list ([PluginsList]), not rows
+    ActionsTab.Plugins -> emptyList()
+}
+
+/** Help's rows, in their grouped cards: Share log ends them, where the app keeps a log to hand on ([shareLog]). */
+fun helpRows(restoreBrushes: () -> Unit, settings: () -> Unit, shareLog: (() -> Unit)?): List<List<ActionRow>> = listOf(
+    listOf(ActionRow.Plain(tr("Restore brush libraries"), act = restoreBrushes)),
+    listOfNotNull(
+        ActionRow.Plain(tr("Community")),
+        ActionRow.Plain(tr("Handbook")),
+        ActionRow.Plain(tr("Advanced settings"), act = settings),
+        shareLog?.let { ActionRow.Plain(tr("Share log"), act = it) },
+    ),
+)
+
+private val ACTIONS_ICONS = listOf(PcIcons.TabAdd, PcIcons.TabCanvas, PcIcons.TabShare, PcIcons.TabVideo, PcIcons.TabPrefs, PcIcons.TabHelp, PcIcons.TabPlugins)
+
+/** Actions' tab row in a sheet [room] wide: each tab's width and the pitch they stand at. */
+data class ActionsTabs(val width: Dp, val pitch: Dp)
+
+/**
+ * Actions' [count] tabs across a sheet [room] wide, 16 in from each side: as measured (64 wide, 68
+ * apart, spread where there is more room) where they all fit; where they don't, they share the row
+ * evenly, narrower, as far apart as measured. Their icons keep their size.
+ */
+fun actionsTabs(room: Dp, count: Int = ActionsTab.entries.size): ActionsTabs {
+    val gap = PocketSize.ActionsTabPitch - PocketSize.ActionsTabWidth
+    val shared = (room - 16.dp * 2 - gap * (count - 1)) / count
+    if (shared < PocketSize.ActionsTabWidth) return ActionsTabs(shared, shared + gap)
+    return ActionsTabs(PocketSize.ActionsTabWidth, spreadPitch(room, 16.dp, PocketSize.ActionsTabWidth, count, PocketSize.ActionsTabPitch))
+}
+
+/** The room a tab's name has: its tab, less a little each side so names never touch. */
+fun actionsTabLabelRoom(tab: Dp): Dp = tab - ACTIONS_TAB_LABEL_INSET * 2
+val ACTIONS_TAB_LABEL_INSET = 2.dp
+
+/** A tab's name: 11 at most, or smaller in quarter steps, just enough, to fit its tab whole; never under 4. */
+val ACTIONS_TAB_LABEL_MOST = 11.sp
+val ACTIONS_TAB_LABEL_LEAST = 4.sp
+
+/** A tab's name under its icon, in [room]: as big as fits, up to [ACTIONS_TAB_LABEL_MOST]; never cut or wrapped. */
+@Composable
+fun ActionsTabName(
+    label: String,
+    color: Color,
+    room: Dp,
+    modifier: Modifier = Modifier,
+    onTextLayout: (androidx.compose.ui.text.TextLayoutResult) -> Unit = {},
+) {
+    androidx.compose.foundation.text.BasicText(
+        label,
+        modifier.widthIn(max = room),
+        style = androidx.compose.material3.LocalTextStyle.current.copy(color = color),
+        maxLines = 1,
+        onTextLayout = onTextLayout,
+        autoSize = androidx.compose.foundation.text.TextAutoSize.StepBased(minFontSize = ACTIONS_TAB_LABEL_LEAST, maxFontSize = ACTIONS_TAB_LABEL_MOST, stepSize = 0.25.sp),
     )
 }
 
-private val ACTIONS_ICONS = listOf(PcIcons.TabAdd, PcIcons.TabCanvas, PcIcons.TabShare, PcIcons.TabVideo, PcIcons.TabPrefs, PcIcons.TabHelp)
+/**
+ * The app's settings page, as Android's page for the app links to it (the app that hosts this
+ * interface gives it, its language among its settings); none there, nothing opens.
+ */
+fun openAppSettings(context: android.content.Context) {
+    val settings = android.content.Intent(android.content.Intent.ACTION_APPLICATION_PREFERENCES).setPackage(context.packageName)
+    runCatching { context.startActivity(settings) }
+}
 
-/** Actions: its title, the six tabs across, and the chosen tab's rows in grouped cards. */
+/** Actions: its title, the seven tabs across, and the chosen tab's rows in grouped cards (Plugins': the plugins' list). */
 @Composable
 fun ActionsSheet(vm: PocketViewModel, session: CanvasSession) {
     val c = LocalPocketColors.current
@@ -554,23 +647,24 @@ fun ActionsSheet(vm: PocketViewModel, session: CanvasSession) {
     PocketSheet(detent, { detent = it }, { vm.open(null) }) {
         SheetHeader(tr("Actions"), titleX = PocketSize.SheetTitleInset) { RoundButton(PcIcons.MenuPhoto, tr("Insert a photo")) { addAsk(tr("Insert a photo"))?.let { add(it) } } }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val pitch = spreadPitch(maxWidth, 16.dp, PocketSize.ActionsTabWidth, ActionsTab.entries.size, PocketSize.ActionsTabPitch)
-        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(pitch - PocketSize.ActionsTabWidth)) {
+        val across = actionsTabs(maxWidth)
+        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(across.pitch - across.width)) {
             ActionsTab.entries.forEachIndexed { i, t ->
                 Column(
-                    Modifier.size(PocketSize.ActionsTabWidth, PocketSize.ActionsTabHeight).clip(SmoothCornerShape(12.dp))
+                    Modifier.size(across.width, PocketSize.ActionsTabHeight).clip(SmoothCornerShape(12.dp))
                         .background(if (t == tab) c.tabSelected else Color.Transparent).clickable { tab = t },
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
                 ) {
-                    Icon(ACTIONS_ICONS[i], t.label, Modifier.size(28.dp), tint = if (t == tab) c.accent else c.glyph)
-                    Text(t.label, color = if (t == tab) c.accent else c.rowText, fontSize = 11.sp)
+                    Icon(ACTIONS_ICONS[i], t.label, Modifier.requiredSize(28.dp), tint = if (t == tab) c.accent else c.glyph)
+                    ActionsTabName(t.label, if (t == tab) c.accent else c.rowText, actionsTabLabelRoom(across.width))
                 }
             }
         }
         }
         Spacer(Modifier.height(8.dp))
         Column(Modifier.verticalScroll(rememberScrollState())) {
-            for (group in actionGroups(tab, vm, session, LocalInterfaceSwitch.current) { add(it) }) {
+            if (tab == ActionsTab.Plugins) PluginsList(vm)
+            for (group in actionGroups(tab, vm, session, LocalInterfaceSwitch.current, { openAppSettings(context) }, LocalShareLog.current) { add(it) }) {
                 (group.firstOrNull() as? ActionRow.Header)?.let { SectionHeader(it.name) }
                 RowGroup {
                     for (row in group) {

@@ -378,6 +378,21 @@ fn items<'a>(
 }
 
 impl Layers {
+    /// Tests: the options of layer `id` open at once.
+    #[cfg(test)]
+    pub(crate) fn open_options(&mut self, id: u64) {
+        self.options = Some(id);
+        self.options_menu.open_whole();
+    }
+
+    /// Tests: the blend editor of layer `id` open at once.
+    #[cfg(test)]
+    pub(crate) fn open_blend(&mut self, id: u64) {
+        self.blend = Some(Blend { id, scroll: 0.0, motion: BlendMotion::Resting });
+    }
+}
+
+impl Layers {
     /// Another artwork is shown: its thumbnails are read anew.
     pub fn forget(&mut self) {
         self.thumbnails.clear();
@@ -1185,7 +1200,17 @@ impl Layers {
             let rect = Rect::from_min_max(pos2(right - SWIPE_BUTTON, row.top()), pos2(right, row.bottom()));
             right -= SWIPE_BUTTON + SWIPE_GAP;
             painter.rect_filled(rect, 8, argb(fill));
-            text(&painter, rect.center(), Align2::CENTER_CENTER, tr(label), 15.0, Weight::Medium, argb(ink));
+            let room = SWIPE_BUTTON - 8.0;
+            crate::look::text_in(
+                &painter,
+                rect.center(),
+                Align2::CENTER_CENTER,
+                tr(label),
+                15.0,
+                Weight::Medium,
+                argb(ink),
+                room,
+            );
             let seen = rect.intersect(shown);
             if seen.is_positive()
                 && ui.interact(seen, ui.scope_id().with(("swipe", l.id, label)), Sense::click()).clicked()
@@ -1707,8 +1732,11 @@ impl Layers {
             argb(pc::ACCENT),
         );
         let knob = vec2(26.0, 15.0);
-        let x = (slider.left() + slider.width() * l.opacity)
-            .clamp(slider.left() + knob.x / 2.0, slider.right() - knob.x / 2.0);
+        let x = crate::panel::within(
+            slider.left() + slider.width() * l.opacity,
+            slider.left() + knob.x / 2.0,
+            slider.right() - knob.x / 2.0,
+        );
         ui.painter().rect_filled(Rect::from_center_size(pos2(x, cy), knob), knob.y / 2.0, Color32::WHITE);
 
         // the modes: a picker scrolled to put one in the middle

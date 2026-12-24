@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
@@ -25,7 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Text as MaterialText
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -723,7 +724,10 @@ private fun GradientEditor(vm: CanvasViewModel, index: Int) {
                     onDismissRequest = { colouring = null },
                     properties = androidx.compose.ui.window.PopupProperties(focusable = true, clippingEnabled = false),
                 ) {
-                    CompactColors(vm, held, arrowX = with(density) { (centre - left).toDp() }, modifier = Modifier.padding(PopupShadowRoom), side = ArrowSide.BOTTOM)
+                    // never taller than the room over the stop (8 kept above it): on a phone on its side the
+                    // picker scrolls, its tabs staying, where its top and tabs ran off the screen
+                    val most = with(density) { (tip.toDp() - 8.dp).coerceAtLeast(120.dp) }
+                    CompactColors(vm, held, arrowX = with(density) { (centre - left).toDp() }, modifier = Modifier.padding(PopupShadowRoom).heightIn(max = most), side = ArrowSide.BOTTOM)
                 }
             }
             holding?.let { i ->
@@ -853,7 +857,7 @@ private fun LiquifyPanelAndMenus(vm: CanvasViewModel, screenWidth: Dp, screenHei
         1 -> if (!wide) {
             val centre = panelLeft + 16.dp + (654.dp - 32.dp - 16.dp) / 6
             val left = (centre - 130.dp).coerceIn(0.dp, screenWidth - 260.dp)
-            MenuPopover(centre - left, left, buttonsTop) {
+            MenuPopover(centre - left, left, buttonsTop, scrolls = true) {
                 MenuTitle(tr("Liquify Mode"))
                 Spacer(Modifier.height(10.dp))
                 Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).background(MenuGroup)) {
@@ -1198,24 +1202,38 @@ internal class Kind(val icon: androidx.compose.ui.graphics.vector.ImageVector, v
 /** A toolbar's row of kinds, [width] wide, the [chosen] one blue. */
 @Composable
 internal fun KindsSwitch(width: Dp, kinds: List<Kind>, chosen: Int, onChoose: (Int) -> Unit) {
-    Row(
-        Modifier.size(width, 34.dp).clip(RoundedCornerShape(17.dp)).background(KindsFill).border(1.dp, KindsEdge, RoundedCornerShape(17.dp)).padding(2.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        kinds.forEachIndexed { i, kind ->
-            val on = i == chosen
-            Row(
-                Modifier.size(kind.width, 30.dp).clip(RoundedCornerShape(15.dp)).background(if (on) Pc.Accent else Color.Transparent).tap { onChoose(i) },
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                // drawn in a 50 frame, shown 30 across, the name 2 after
-                Icon(kind.icon, contentDescription = null, tint = if (on) Color.White else ModesText, modifier = Modifier.requiredSize(30.dp))
-                Spacer(Modifier.width(2.dp))
-                Text(kind.label, color = if (on) Color.White else ModesText, fontSize = 14.sp, maxLines = 1)
+    // narrower than its kinds (a phone held upright, or a panel the window narrows): each narrower
+    // by as much, its name drawn smaller to fit rather than cut off
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.size(width, 34.dp)) {
+        val share = kindsShare(minOf(width, maxWidth), kinds.map { it.width })
+        Row(
+            Modifier.fillMaxSize().clip(RoundedCornerShape(17.dp)).background(KindsFill).border(1.dp, KindsEdge, RoundedCornerShape(17.dp)).padding(2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            kinds.forEachIndexed { i, kind ->
+                val on = i == chosen
+                Row(
+                    Modifier.size(kind.width * share, 30.dp).clip(RoundedCornerShape(15.dp)).background(if (on) Pc.Accent else Color.Transparent).tap { onChoose(i) },
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    // drawn in a 50 frame, shown 30 across, the name 2 after
+                    Icon(kind.icon, contentDescription = null, tint = if (on) Color.White else ModesText, modifier = Modifier.requiredSize(30.dp))
+                    Spacer(Modifier.width(2.dp))
+                    Text(
+                        kind.label, color = if (on) Color.White else ModesText, maxLines = 1,
+                        autoSize = androidx.compose.foundation.text.TextAutoSize.StepBased(minFontSize = 8.sp, maxFontSize = 14.sp, stepSize = 0.5.sp),
+                    )
+                }
             }
         }
     }
+}
+
+/** How much of its width each kind gets in a switch [width] wide (2 in from each side): all of it where they fit. */
+internal fun kindsShare(width: Dp, kinds: List<Dp>): Float {
+    val natural = kinds.fold(0.dp) { sum, k -> sum + k }
+    return if (natural <= 0.dp) 1f else ((width - 4.dp) / natural).coerceIn(0f, 1f)
 }
 
 /** A toolbar's floating panel, [width] × [height], 25 above the bottom. */

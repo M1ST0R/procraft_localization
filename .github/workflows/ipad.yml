@@ -1,9 +1,20 @@
 # The iPad app: relevant source changes and manual runs build an unsigned .ipa artifact.
-# This fork does not publish GitHub Releases. The monitoring/build checks never merge upstream.
+# This workflow uploads an artifact only; it does not publish a release or merge upstream.
 name: iPad
 
 on:
   push:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - "crates/**"
+      - "plugins/**"
+      - "assets/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tools/pack_plugin.py"
+      - ".github/workflows/ipad.yml"
+  pull_request:
     branches: [main]
     paths:
       - "ios/**"
@@ -21,8 +32,8 @@ permissions:
 
 concurrency:
   group: ipad-${{ github.ref }}
-  # Do not silently cancel macOS work after a push has entered the queue.
-  cancel-in-progress: false
+  # Keep the latest PR validation instead of queueing obsolete simulator/Metal runs.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -33,7 +44,8 @@ jobs:
   ipa:
     name: iPadOS (unsigned IPA)
     if: ${{ !github.event.repository.private }}
-    runs-on: macos-15
+    # Device IPA builds cross-compile for arm64 and do not need an Apple Silicon host.
+    runs-on: macos-15-intel
     timeout-minutes: 60
     env:
       DIST: ${{ github.workspace }}/dist
@@ -69,7 +81,8 @@ jobs:
   metal:
     name: Plugin filters on Metal
     if: ${{ !github.event.repository.private }}
-    runs-on: macos-15
+    # The Metal backend also runs on Intel Macs; reserve Apple Silicon for the arm64 simulator.
+    runs-on: macos-15-intel
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -149,6 +162,7 @@ jobs:
   screens:
     name: iPad screens (simulator)
     if: ${{ !github.event.repository.private }}
+    # This job builds and runs the arm64 iOS Simulator app, so it needs Apple Silicon.
     runs-on: macos-15
     timeout-minutes: 90
     steps:

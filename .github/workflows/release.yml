@@ -1,12 +1,15 @@
 # Release pipeline: pushing a version tag (v0.0.1-beta, v0.2.0, v1.0.0-rc.1, …) builds, and makes a
 # draft GitHub release named after the tag (with an empty "What's Changed" section: fill it in on
-# GitHub and publish the draft) of:
+# GitHub and publish the draft). SemVer pre-release suffixes (-beta, -alpha, -rc.1, …) are marked
+# as prereleases and never latest; nightly tags are separately marked and get generated notes. It builds:
 #
 #   procraft-<version>-android-arm64.apk          64-bit ARM tablets, signed with the release key
 #   procraft-<version>-android-legacy-armeabi-v7a.apk   older 32-bit ARM tablets, signed likewise (named to list after arm64)
+#   procraft-<version>-android-x86_64.apk         Chromebooks and PCs with an Intel or AMD chip, signed likewise
 #   procraft-pocket-<pocket version>-android-arm64.apk                ProCraft Pocket, the phone download
 #   procraft-pocket-<pocket version>-android-legacy-armeabi-v7a.apk   (the app's pocket flavor), the same
-#                                                 two, signed likewise; at Pocket's own version
+#   procraft-pocket-<pocket version>-android-x86_64.apk
+#                                                 three, signed likewise; at Pocket's own version
 #                                                 (pocket/android/version.properties), a nightly's
 #                                                 date and number added (0.0.1-alpha-nightly.20261211.1)
 #   procraft-<version>-windows-x64.msi            the desktop app's installer (packaging/windows)
@@ -51,9 +54,12 @@
 # signs the iPad app with the team's certificate and profile when the IOS_* secrets exist
 # (procraft-<version>-ipados.ipa), for testers whose devices the profile lists; that one is never
 # released.
-name: Release
+name: Build and Release
 
 on:
+  # Pull requests build the release packages as validation artifacts; the publish job remains tag-only.
+  pull_request:
+    branches: [main]
   push:
     tags: ['v*']
   workflow_dispatch:
@@ -63,8 +69,8 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  # never cancel a release halfway; a newer push waits its turn
-  cancel-in-progress: false
+  # Keep PR validation on the latest head, but never cancel a tag or manual release.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -78,11 +84,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
         with:
           toolchain: ${{ env.RUST_VERSION }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-stock-quick-looks
       - name: Install software Vulkan
@@ -91,7 +97,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
       - name: Pack stock Quick Look PNGs
         run: cargo run --locked -p procraft-core --example stock_quick_looks -- "$RUNNER_TEMP/quick-look.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stock-quick-looks
           path: ${{ runner.temp }}/quick-look.zip
@@ -104,9 +110,10 @@ jobs:
     outputs:
       title: ${{ steps.v.outputs.title }}
       prerelease: ${{ steps.v.outputs.prerelease }}
+      nightly: ${{ steps.v.outputs.nightly }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stock-quick-looks
           path: assets/brushes
@@ -119,17 +126,17 @@ jobs:
           v="$(sed -n 's/^version=//p' "$GITHUB_OUTPUT")"
           echo "### v$v (\`${GITHUB_SHA::9}\`)" >>"$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "17"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
         with:
           toolchain: ${{ env.RUST_VERSION }}
-          targets: aarch64-linux-android, armv7-linux-androideabi
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-android
 
@@ -137,24 +144,26 @@ jobs:
         run: |
           # the version F-Droid's build of the same tag installs, so its APKs come out the same as ours
           cargo install cargo-ndk --version 4.1.2 --locked
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" >/dev/null
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" "platforms;android-37.1" >/dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >>"$GITHUB_ENV"
 
       - name: Release key
         env:
           KEYSTORE_BASE64: ${{ secrets.PROCRAFT_KEYSTORE_BASE64 }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ -z "$KEYSTORE_BASE64" ]; then
+              echo "::error::No release key: a release is never signed with the debug key"
+              exit 1
+            fi
             printf '%s' "$KEYSTORE_BASE64" | base64 -d >"$RUNNER_TEMP/release.p12"
             echo "PROCRAFT_KEYSTORE=$RUNNER_TEMP/release.p12" >>"$GITHUB_ENV"
-          elif [ "$GITHUB_REF_TYPE" = tag ]; then
-            echo "::error::No release key: a release is never signed with the debug key"
-            exit 1
           else
-            echo "::warning::No release key: this dry run is signed with the debug key"
+            # PR and branch artifacts are validation builds, never signed with the release key.
+            echo "::warning::Validation build: signed with the debug key."
           fi
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
       - name: Build
         working-directory: android
@@ -165,7 +174,7 @@ jobs:
           PROCRAFT_KEY_PASSWORD: ${{ secrets.PROCRAFT_KEY_PASSWORD }}
         run: |
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a; do
+          for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a x86_64:x86_64; do
             ./gradlew --no-daemon :app:assembleFullRelease "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION"
             cp app/build/outputs/apk/full/release/app-full-release.apk "$GITHUB_WORKSPACE/dist/procraft-$VERSION-android-${build#*:}.apk"
           done
@@ -174,8 +183,8 @@ jobs:
           # and the same key
           pocket="$(sed -n 's/^pocket\.version=//p' ../pocket/android/version.properties | tr -d '\r' | head -n 1)"
           case "$VERSION" in *-nightly.*) pocket="$pocket-nightly.${VERSION##*-nightly.}" ;; esac
-          for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a; do
-            ./gradlew --no-daemon :app:assemblePocketRelease "-Pprocraft.abis=${build%:*}" "-Ppocket.version=$pocket"
+          for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a x86_64:x86_64; do
+            ./gradlew --no-daemon :app:assemblePocketRelease "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION" "-Ppocket.version=$pocket"
             cp app/build/outputs/apk/pocket/release/app-pocket-release.apk "$GITHUB_WORKSPACE/dist/procraft-pocket-$pocket-android-${build#*:}.apk"
           done
 
@@ -195,7 +204,7 @@ jobs:
             } >>"$GITHUB_STEP_SUMMARY"
           done
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-apk
           path: dist/*
@@ -209,6 +218,7 @@ jobs:
     needs: stock-quick-looks
     name: Desktop (${{ matrix.name }})
     strategy:
+      fail-fast: false
       matrix:
         include:
           - name: windows-x64
@@ -223,8 +233,8 @@ jobs:
     env:
       DIST: ${{ github.workspace }}/dist
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stock-quick-looks
           path: assets/brushes
@@ -236,11 +246,11 @@ jobs:
           if [ "$GITHUB_REF_TYPE" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v="$listed"; fi
           echo "version=$v" >>"$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
         with:
           toolchain: ${{ env.RUST_VERSION }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-desktop-${{ matrix.name }}
 
@@ -280,7 +290,7 @@ jobs:
       - name: Files
         run: ls -l dist >>"$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-desktop-${{ matrix.name }}
           path: dist/*
@@ -289,15 +299,16 @@ jobs:
   macos:
     needs: stock-quick-looks
     name: Desktop (macos-universal)
-    # only once the Mac app is to ship: the repository's variable RELEASE_MAC set to true
-    if: ${{ !github.event.repository.private && vars.RELEASE_MAC == 'true' }}
-    continue-on-error: true
-    runs-on: macos-15
+    # Both binary slices are cross-compiled; use the Intel runner pool for reliable provisioning.
+    # Always validate macOS packaging on PRs; releases remain opt-in through RELEASE_MAC.
+    if: ${{ !github.event.repository.private && (github.event_name == 'pull_request' || vars.RELEASE_MAC == 'true') }}
+    continue-on-error: ${{ github.event_name != 'pull_request' }}
+    runs-on: macos-15-intel
     env:
       DIST: ${{ github.workspace }}/dist
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stock-quick-looks
           path: assets/brushes
@@ -309,12 +320,12 @@ jobs:
           if [ "$GITHUB_REF_TYPE" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v="$listed"; fi
           echo "version=$v" >>"$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: aarch64-apple-darwin, x86_64-apple-darwin
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-desktop-macos-universal
 
@@ -342,7 +353,7 @@ jobs:
       - name: Files
         run: ls -l dist >>"$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-desktop-macos-universal
           path: dist/*
@@ -352,15 +363,16 @@ jobs:
   ipados:
     needs: stock-quick-looks
     name: iPadOS (IPA)
+    # The device IPA is cross-compiled for arm64; use the Intel runner pool for reliable provisioning.
     # released once the repository's variable RELEASE_IPAD is true; built on manual runs always
     if: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' || vars.RELEASE_IPAD == 'true') }}
     continue-on-error: true
-    runs-on: macos-15
+    runs-on: macos-15-intel
     env:
       DIST: ${{ github.workspace }}/dist
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stock-quick-looks
           path: assets/brushes
@@ -372,12 +384,12 @@ jobs:
           if [ "$GITHUB_REF_TYPE" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v="$listed"; fi
           echo "version=$v" >>"$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: aarch64-apple-ios
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-ipados
 
@@ -412,7 +424,7 @@ jobs:
       - name: Files
         run: ls -l dist signed 2>/dev/null >>"$GITHUB_STEP_SUMMARY" || true
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-ipados
           path: dist/*
@@ -420,7 +432,7 @@ jobs:
 
       # kept apart from the release files, and briefly: it carries the team's certificate and the
       # profile's device list
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ github.event_name == 'workflow_dispatch' }}
         with:
           name: ipados-signed-for-testers
@@ -433,15 +445,15 @@ jobs:
     needs: stock-quick-looks
     name: Desktop (windows-arm64)
     runs-on: windows-2025
-    continue-on-error: true
+    continue-on-error: ${{ github.event_name != 'pull_request' }}
     defaults:
       run:
         shell: bash
     env:
       DIST: ${{ github.workspace }}/dist
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stock-quick-looks
           path: assets/brushes
@@ -453,12 +465,12 @@ jobs:
           if [ "$GITHUB_REF_TYPE" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v="$listed"; fi
           echo "version=$v" >>"$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: aarch64-pc-windows-msvc
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-desktop-windows-arm64
 
@@ -480,7 +492,7 @@ jobs:
       - name: Files
         run: ls -l dist >>"$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-desktop-windows-arm64
           path: dist/*
@@ -493,12 +505,12 @@ jobs:
     name: Desktop (linux-aarch64)
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-22.04-arm
-    continue-on-error: true
+    continue-on-error: ${{ github.event_name != 'pull_request' }}
     env:
       DIST: ${{ github.workspace }}/dist
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stock-quick-looks
           path: assets/brushes
@@ -510,11 +522,11 @@ jobs:
           if [ "$GITHUB_REF_TYPE" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v="$listed"; fi
           echo "version=$v" >>"$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
         with:
           toolchain: ${{ env.RUST_VERSION }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-desktop-linux-aarch64
 
@@ -537,7 +549,7 @@ jobs:
       - name: Files
         run: ls -l dist >>"$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-desktop-linux-aarch64
           path: dist/*
@@ -557,15 +569,16 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TITLE: ${{ needs.apk.outputs.title }}
       PRERELEASE: ${{ needs.apk.outputs.prerelease }}
+      NIGHTLY: ${{ needs.apk.outputs.nightly }}
     steps:
       # a nightly's notes name the tag before it: the history and the tags, no files' history
-      - uses: actions/checkout@v4
-        if: ${{ needs.apk.outputs.prerelease == 'true' }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ needs.apk.outputs.nightly == 'true' }}
         with:
           fetch-depth: 0
           filter: tree:0
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           merge-multiple: true
@@ -576,12 +589,15 @@ jobs:
 
       - name: Draft the release
         run: |
-          if [ "$PRERELEASE" = true ]; then
-            # a nightly: a pre-release, never the latest, its notes the one line linking to the
-            # commits since the tag before it
+          if [ "$NIGHTLY" = true ]; then
+            # Nightlies get generated notes linking to the commits since the previous tag.
             bash packaging/nightly-notes.sh "$GITHUB_REF_NAME" "$GITHUB_SHA" >"$RUNNER_TEMP/notes.md"
             gh release create "$GITHUB_REF_NAME" --draft --prerelease --latest=false --verify-tag --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" -- dist/*
-            echo "Draft pre-release **$GITHUB_REF_NAME** is ready, its notes written: publish it." >>"$GITHUB_STEP_SUMMARY"
+            echo "Draft nightly pre-release **$GITHUB_REF_NAME** is ready: publish it." >>"$GITHUB_STEP_SUMMARY"
+          elif [ "$PRERELEASE" = true ]; then
+            # Beta, alpha and release-candidate tags are prereleases, not nightly builds.
+            gh release create "$GITHUB_REF_NAME" --draft --prerelease --latest=false --verify-tag --title "$TITLE" --notes "## What's Changed" -- dist/*
+            echo "Draft beta pre-release **$GITHUB_REF_NAME** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
           else
             gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "## What's Changed" -- dist/*
             echo "Draft **$GITHUB_REF_NAME** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"

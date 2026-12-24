@@ -190,9 +190,7 @@ impl Alert {
         let measure = ctx.layer_painter(LayerId::background());
         let need = BUTTON_WIDTH * buttons + BUTTON_GAP * (buttons - 1.0) + SIDE * 2.0;
         let widest = |s: &str, size: f32, weight: Weight| {
-            s.lines()
-                .map(|l| crate::look::text_width(&measure, l, size, weight))
-                .fold(0.0, f32::max)
+            s.lines().map(|l| crate::look::text_width(&measure, l, size, weight)).fold(0.0, f32::max)
         };
         let title = widest(&asking.title, 26.0, Weight::Bold) + if asking.icon.is_some() { 24.0 + 8.0 } else { 0.0 };
         let words = widest(&asking.message, 16.0, Weight::Regular).max(title);

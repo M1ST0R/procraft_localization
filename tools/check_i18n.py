@@ -53,7 +53,7 @@ CODE = {
     "plugins/": {".rs"},
 }
 MARKED = re.compile(
-    r'(?:\b(?:tr|trf|tr_key|message|format_message|LocalizedStringKey)\s*!?\s*\(\s*|\bString\(\s*localized:\s*)$'
+    r'(?:\b(?:tr|trf|tr_key|translate|message|format_message|LocalizedStringKey)\s*!?\s*\(\s*|\bString\(\s*localized:\s*)$'
 )
 DIRECT_TEXT = re.compile(
     r'\b(?:Text|Label|Button|Heading|CapsuleText|MenuItem|SwitchRow|OptionSlider|'
@@ -104,6 +104,8 @@ PLIST_TEXT = re.compile(
 
 def source_file(path):
     name = Path(path).name
+    if path in {"desktop/src/translation.rs", "android/app/src/main/java/io/github/artcraftandroid/procraft/ui/Translation.kt"}:
+        return False
     if path.startswith("crates/core/src/i18n/") or name in {"I18n.swift", "I18n.kt", "i18n.rs"} or name.endswith(("_tests.rs", "_test.rs")):
         return False
     # tests, in files of their own: tests.rs, tests_*.rs, or a tests/ folder's
