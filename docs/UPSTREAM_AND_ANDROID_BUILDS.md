@@ -63,7 +63,7 @@ The scheduled workflow runs every Monday at 09:00 UTC. It checks:
 
 The report appears in the Actions run summary and as the `ProCraft-upstream-update-report` artifact. Potential fixes/security items are identified from commit-message keywords only; they are review candidates, not verified fixes or confirmed vulnerabilities. The GitHub Compare API returns at most 300 changed paths; when that cap is reached, the report marks its path/category breakdown as partial and links to the full upstream comparison. It is also possible to run the monitor manually from the Actions tab.
 
-The baseline is stored in `.github/upstream.json`. It currently records `v0.0.9-beta` and commit `00cab1f7d02f193ec36780febdf0f990c05737cb`.
+The baseline is stored in `.github/upstream.json`. As of 2026-12-24, it records `v0.0.8-beta`, reviewed on `2026-12-04`, at commit `b5486737a9fe26b6e50b361505b0e838bb05b307`. The newer upstream `v0.0.9-beta` release is intentionally still reported until the imported changes have passed review and CI; do not advance the baseline early.
 
 **The monitor is report-only.** It does not merge upstream code, create branches, change the baseline, commit or push. A new upstream release or a series of unreleased commits is a review signal, not permission to import it automatically.
 
