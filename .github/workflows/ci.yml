@@ -16,8 +16,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  # Let the current platform matrix finish; a new push is queued rather than cancelling macOS work.
-  cancel-in-progress: false
+  # New PR commits supersede outdated validation runs; main pushes and manual runs are never cancelled.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
