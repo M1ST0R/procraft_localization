@@ -78,7 +78,8 @@ The Windows packaging script pins DXC `v1.9.2609`, verifies the downloaded ZIP u
 
 - All six workflows on `main` request `contents: read` at the top level. The Release workflow grants `contents: write` only to the `create-tag` job for a validated manual publish and to the GitHub Release job for creating the draft.
 - Every checkout step in the six workflows on `main` sets `persist-credentials: false`.
-- Android signing secrets are validated only for actual tag/publish runs and are not passed to PR or test-build preparation. APK and macOS packaging steps receive signing secrets only when `publish` is true.
+- Android release-keystore secrets are validated only for actual tag/publish runs and are not passed to PR or test-build APKs. APK release signing and macOS notarization secrets are enabled only when `publish` is true.
+- The separate manual test-mode iPadOS signing step may receive `IOS_*` secrets only to sign the short-retention tester IPA; this artifact is never attached to a GitHub Release.
 - Android APK and Desktop build workflows cancel superseded branch runs. iPad and Release cancel only superseded pull-request validations; tag and manual Release runs are not cancelled. CI and the upstream monitor do not cancel in-progress runs. Optional Apple-target Clippy and macOS package jobs are not PR-gating checks; they run only on applicable push/manual or opt-in release events.
 - Android APK, Desktop, iPad and upstream-monitor test artifacts use 30-day retention where configured. The Release workflow creates `SHA256SUMS.txt` and a Draft GitHub Release for tag pushes or manual `publish` runs; manual `test` runs leave workflow artifacts and create no tag or release.
 ## Gradle Wrapper validation
