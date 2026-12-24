@@ -50,10 +50,10 @@
 #
 # A manual run (Actions › Release › Run workflow) offers two modes:
 #   - test: build test artifacts at procraft.version; create no tag or release.
-#   - publish: from main, enter the same version as procraft.version; the workflow validates it,
-#     creates v<version> on this commit, builds signed release packages and drafts a GitHub pre-release
-#     (for beta/alpha/RC versions). The tag and build run are one workflow run; GITHUB_TOKEN does not
-#     need to trigger a second workflow.
+#   - publish: from main, optionally enter a local revision (1..98); otherwise the next unused
+#     v<upstream-version>-<revision> tag is selected automatically, created on this commit, and built
+#     in the same run as a Draft GitHub pre-release. Example: v0.0.9-1, then v0.0.9-2.
+# GITHUB_TOKEN-created tags do not need to trigger a second workflow.
 # A tag pushed directly still follows the same release path. Manual runs also sign a separate iPad
 # test artifact when the IOS_* secrets exist; that signed artifact is never attached to a release.
 name: Build and Release
@@ -72,8 +72,8 @@ on:
         options: [test, publish]
         default: test
         required: true
-      version:
-        description: "Version from android/gradle.properties (for example 0.0.9-beta); required for publish"
+      revision:
+        description: "Local release number 1..98; leave blank to select the next unused number automatically"
         type: string
         required: false
 
@@ -107,6 +107,7 @@ jobs:
       nightly: ${{ steps.prepare.outputs.nightly }}
       publish: ${{ steps.prepare.outputs.publish }}
       create_tag: ${{ steps.prepare.outputs.create_tag }}
+      version_code: ${{ steps.prepare.outputs.version_code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -116,7 +117,7 @@ jobs:
         name: Validate version and release signing
         env:
           MODE: ${{ inputs.mode || 'test' }}
-          REQUESTED_VERSION: ${{ inputs.version }}
+          REQUESTED_REVISION: ${{ inputs.revision }}
         run: |
           set -euo pipefail
           out="$GITHUB_OUTPUT"
@@ -131,12 +132,30 @@ jobs:
             }
 
             listed="$(sed -n 's/^procraft\.version=//p' android/gradle.properties | tr -d '\r' | head -n 1)"
-            requested="${REQUESTED_VERSION#v}"
-            [[ -n "$requested" && "$requested" == "$listed" ]] || {
-              echo "::error::Enter the exact procraft.version from android/gradle.properties (currently $listed)."
+            base="${listed%%-*}"
+            revision="$REQUESTED_REVISION"
+
+            if [ -z "$revision" ]; then
+              # Pick the next free numeric SemVer prerelease slot for this upstream version.
+              remote_tags="$(git ls-remote --tags origin "refs/tags/v${base}-*" || true)"
+              highest=0
+              while IFS=$'\t' read -r _ ref; do
+                [ -n "$ref" ] || continue
+                candidate="${ref#refs/tags/v${base}-}"
+                candidate="${candidate%\\^\\{\\}}"
+                if [[ "$candidate" =~ ^([1-9]|[1-8][0-9]|9[0-8])$ ]]; then
+                  number="${BASH_REMATCH[1]}"
+                  if (( number > highest )); then highest="$number"; fi
+                fi
+              done <<<"$remote_tags"
+              revision=$((highest + 1))
+            fi
+
+            [[ "$revision" =~ ^([1-9]|[1-8][0-9]|9[0-8])$ ]] || {
+              echo "::error::Local release number must be from 1 to 98; stable release uses slot 99."
               exit 1
             }
-            tag="v$requested"
+            tag="v$base-$revision"
 
             GITHUB_REF_TYPE=tag GITHUB_REF_NAME="$tag" bash packaging/release-name.sh "$out"
             if git ls-remote --exit-code origin "refs/tags/$tag" >/dev/null 2>&1; then
@@ -159,7 +178,9 @@ jobs:
           echo "publish=$publish" >>"$out"
           echo "create_tag=$create_tag" >>"$out"
           version="$(sed -n 's/^version=//p' "$out" | tail -n 1)"
-          echo "Prepared build for $version (publish=$publish, tag=${tag:-none})." >>"$GITHUB_STEP_SUMMARY"
+          version_code="$(sed -n 's/^version_code=//p' "$out" | tail -n 1)"
+          echo "version_code=$version_code" >>"$out"
+          echo "Prepared build for $version (Android versionCode=$version_code, publish=$publish, tag=${tag:-none})." >>"$GITHUB_STEP_SUMMARY"
 
       - name: Validate Android release-signing secrets
         if: ${{ (github.event_name == 'workflow_dispatch' && inputs.mode == 'publish') || (github.event_name == 'push' && github.ref_type == 'tag') }}
@@ -290,13 +311,14 @@ jobs:
         working-directory: android
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
+          VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
           PROCRAFT_KEYSTORE_PASSWORD: ${{ needs.prepare.outputs.publish == 'true' && secrets.PROCRAFT_KEYSTORE_PASSWORD || '' }}
           PROCRAFT_KEY_ALIAS: ${{ needs.prepare.outputs.publish == 'true' && secrets.PROCRAFT_KEY_ALIAS || '' }}
           PROCRAFT_KEY_PASSWORD: ${{ needs.prepare.outputs.publish == 'true' && secrets.PROCRAFT_KEY_PASSWORD || '' }}
         run: |
           mkdir -p "$GITHUB_WORKSPACE/dist"
           for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a x86_64:x86_64; do
-            ./gradlew --no-daemon :app:assembleFullRelease "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION"
+            ./gradlew --no-daemon :app:assembleFullRelease "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION" "-Pprocraft.versionCode=$VERSION_CODE"
             cp app/build/outputs/apk/full/release/app-full-release.apk "$GITHUB_WORKSPACE/dist/procraft-$VERSION-android-${build#*:}.apk"
           done
           # ProCraft Pocket, the app's pocket flavor (both interfaces, a first start on the phone's):
@@ -305,7 +327,7 @@ jobs:
           pocket="$(sed -n 's/^pocket\.version=//p' ../pocket/android/version.properties | tr -d '\r' | head -n 1)"
           case "$VERSION" in *-nightly.*) pocket="$pocket-nightly.${VERSION##*-nightly.}" ;; esac
           for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a x86_64:x86_64; do
-            ./gradlew --no-daemon :app:assemblePocketRelease "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION" "-Ppocket.version=$pocket"
+            ./gradlew --no-daemon :app:assemblePocketRelease "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION" "-Ppocket.version=$pocket" "-Pprocraft.versionCode=$VERSION_CODE"
             cp app/build/outputs/apk/pocket/release/app-pocket-release.apk "$GITHUB_WORKSPACE/dist/procraft-pocket-$pocket-android-${build#*:}.apk"
           done
 
