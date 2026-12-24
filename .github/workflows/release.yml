@@ -1,7 +1,7 @@
-# Release pipeline: pushing a version tag (v0.0.1-beta, v0.2.0, v1.0.0-rc.1, …) builds, and makes a
-# draft GitHub release named after the tag (with an empty "What's Changed" section: fill it in on
-# GitHub and publish the draft). SemVer pre-release suffixes (-beta, -alpha, -rc.1, …) are marked
-# as prereleases and never latest; nightly tags are separately marked and get generated notes. It builds:
+# Release pipeline: pushing a version tag (v0.0.1-beta, v0.2.0, v1.0.0-rc.1, …) builds and publishes
+# a GitHub release with its packages and generated release notes automatically. SemVer pre-release
+# suffixes (-beta, -alpha, -rc.1, …) are marked as prereleases and never latest; nightly tags get
+# their own generated notes. Manual publish runs create the tag only after required builds succeed. It builds:
 #
 #   procraft-<version>-android-arm64.apk          64-bit ARM tablets, signed with the release key
 #   procraft-<version>-android-legacy-armeabi-v7a.apk   older 32-bit ARM tablets, signed likewise (named to list after arm64)
@@ -51,8 +51,8 @@
 # A manual run (Actions › Release › Run workflow) offers two modes:
 #   - test: build test artifacts at procraft.version; create no tag or release.
 #   - publish: from main, optionally enter a local revision (1..98); otherwise the next unused
-#     v<upstream-version>-<revision> tag is selected automatically, created on this commit, and built
-#     in the same run as a Draft GitHub pre-release. Example: v0.0.9-1, then v0.0.9-2.
+#     v<upstream-version>-<revision> tag is selected automatically; after required builds pass, the
+#     tag and a published GitHub pre-release are created in the same run. Example: v0.0.9-1, then v0.0.9-2.
 # GITHUB_TOKEN-created tags do not need to trigger a second workflow.
 # A tag pushed directly still follows the same release path. Manual runs also sign a separate iPad
 # test artifact when the IOS_* secrets exist; that signed artifact is never attached to a release.
@@ -67,7 +67,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Test build or create a version tag and draft a release"
+        description: "Test build or publish a versioned GitHub release automatically"
         type: choice
         options: [test, publish]
         default: test
@@ -92,8 +92,8 @@ env:
   NDK_VERSION: "29.0.14206865"
 
 jobs:
-  # Resolve the version once for every build. The separate create-tag job gets write access only
-  # for a trusted manual publish, then every build continues in this same workflow run.
+  # Resolve the version once for every build. The final release job creates the tag and publishes
+  # the release only after all required build jobs have succeeded.
   prepare:
     name: Validate release version
     runs-on: ubuntu-24.04
@@ -106,7 +106,6 @@ jobs:
       prerelease: ${{ steps.prepare.outputs.prerelease }}
       nightly: ${{ steps.prepare.outputs.nightly }}
       publish: ${{ steps.prepare.outputs.publish }}
-      create_tag: ${{ steps.prepare.outputs.create_tag }}
       version_code: ${{ steps.prepare.outputs.version_code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -122,7 +121,6 @@ jobs:
           set -euo pipefail
           out="$GITHUB_OUTPUT"
           publish=false
-          create_tag=false
           tag=""
 
           if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$MODE" == "publish" ]]; then
@@ -188,7 +186,6 @@ jobs:
               exit 1
             fi
             publish=true
-            create_tag=true
 
           elif [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "tag" ]]; then
             tag="$GITHUB_REF_NAME"
@@ -204,7 +201,6 @@ jobs:
           {
             echo "tag=$tag"
             echo "publish=$publish"
-            echo "create_tag=$create_tag"
             echo "version_code=$version_code"
           } >>"$out"
           echo "Prepared build for $version (Android versionCode=$version_code, publish=$publish, tag=${tag:-none})." >>"$GITHUB_STEP_SUMMARY"
@@ -229,24 +225,6 @@ jobs:
             exit 1
           fi
           rm -f "$RUNNER_TEMP/release.p12"
-
-  # This is the only tag-creation job. It is skipped for PRs, test builds and existing tag pushes.
-  create-tag:
-    name: Create release tag
-    needs: prepare
-    if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.create_tag == 'true' }}
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      TAG: ${{ needs.prepare.outputs.tag }}
-    steps:
-      - name: Create tag at the workflow commit
-        run: |
-          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-            -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
-          echo "Created tag $TAG at commit $GITHUB_SHA." >>"$GITHUB_STEP_SUMMARY"
 
   stock-quick-looks:
     needs: prepare
@@ -276,8 +254,8 @@ jobs:
           if-no-files-found: error
 
   apk:
-    needs: [stock-quick-looks, prepare, create-tag]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') }}
+    needs: [stock-quick-looks, prepare]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' }}
     name: APK
     runs-on: ubuntu-24.04
     outputs:
@@ -418,8 +396,8 @@ jobs:
         run: rm -f "$RUNNER_TEMP/release.p12"
 
   desktop:
-    needs: [stock-quick-looks, prepare, create-tag]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') }}
+    needs: [stock-quick-looks, prepare]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' }}
     name: Desktop (${{ matrix.name }})
     strategy:
       fail-fast: false
@@ -503,8 +481,8 @@ jobs:
           if-no-files-found: error
 
   macos:
-    needs: [stock-quick-looks, prepare, create-tag]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') && !github.event.repository.private && github.event_name != 'pull_request' && vars.RELEASE_MAC == 'true' }}
+    needs: [stock-quick-looks, prepare]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && !github.event.repository.private && github.event_name != 'pull_request' && vars.RELEASE_MAC == 'true' }}
     name: Desktop (macos-universal)
     # Both binary slices are cross-compiled; use the Intel runner pool for reliable provisioning.
     # macOS release packaging is opt-in and does not block PR validation.
@@ -562,8 +540,8 @@ jobs:
 
   # the iPad app: unsigned for sideloading tools; on manual runs also signed for testers
   ipados:
-    needs: [stock-quick-looks, prepare, create-tag]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') && !github.event.repository.private && ((github.event_name == 'workflow_dispatch' && inputs.mode != 'publish') || vars.RELEASE_IPAD == 'true') }}
+    needs: [stock-quick-looks, prepare]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && !github.event.repository.private && ((github.event_name == 'workflow_dispatch' && inputs.mode != 'publish') || vars.RELEASE_IPAD == 'true') }}
     name: iPadOS (IPA)
     # The device IPA is cross-compiled for arm64; use the Intel runner pool for reliable provisioning.
     # released once the repository's variable RELEASE_IPAD is true; built on manual runs always
@@ -638,8 +616,8 @@ jobs:
 
   # Windows on ARM: cross-built on the x64 runner, which has Visual Studio's ARM64 build tools
   windows-arm64:
-    needs: [stock-quick-looks, prepare, create-tag]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') }}
+    needs: [stock-quick-looks, prepare]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' }}
     name: Desktop (windows-arm64)
     runs-on: windows-2025
     continue-on-error: ${{ github.event_name != 'pull_request' }}
@@ -693,8 +671,8 @@ jobs:
   # Linux on 64-bit ARM: built on GitHub's ARM runner, on the public repository alone (a private
   # one has no ARM runners on its plan); an older Ubuntu, as for x86_64, for glibc 2.35 or newer
   linux-aarch64:
-    needs: [stock-quick-looks, prepare, create-tag]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') && !github.event.repository.private }}
+    needs: [stock-quick-looks, prepare]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && !github.event.repository.private }}
     name: Desktop (linux-aarch64)
     runs-on: ubuntu-22.04-arm
     continue-on-error: ${{ github.event_name != 'pull_request' }}
@@ -782,18 +760,18 @@ jobs:
       - name: Checksums
         run: (cd dist && sha256sum -- * >SHA256SUMS.txt && cat SHA256SUMS.txt >>"$GITHUB_STEP_SUMMARY")
 
-      - name: Draft the release
+      - name: Publish the release automatically
         run: |
           if [ "$NIGHTLY" = true ]; then
             # Nightlies get generated notes linking to the commits since the previous tag.
             bash packaging/nightly-notes.sh "$TAG" "$GITHUB_SHA" >"$RUNNER_TEMP/notes.md"
-            gh release create "$TAG" --draft --prerelease --latest=false --verify-tag --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" -- dist/*
-            echo "Draft nightly pre-release **$TAG** is ready: publish it." >>"$GITHUB_STEP_SUMMARY"
+            gh release create "$TAG" --prerelease --latest=false --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" -- dist/*
+            echo "Published nightly pre-release **$TAG** with all available packages." >>"$GITHUB_STEP_SUMMARY"
           elif [ "$PRERELEASE" = true ]; then
             # Beta, alpha and release-candidate tags are prereleases, not nightly builds.
-            gh release create "$TAG" --draft --prerelease --latest=false --verify-tag --title "$TITLE" --notes "## What's Changed" -- dist/*
-            echo "Draft beta pre-release **$TAG** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
+            gh release create "$TAG" --prerelease --latest=false --target "$GITHUB_SHA" --generate-notes --title "$TITLE" -- dist/*
+            echo "Published beta pre-release **$TAG** with generated release notes and all available packages." >>"$GITHUB_STEP_SUMMARY"
           else
-            gh release create "$TAG" --draft --verify-tag --title "$TITLE" --notes "## What's Changed" -- dist/*
-            echo "Draft **$TAG** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
+            gh release create "$TAG" --target "$GITHUB_SHA" --generate-notes --title "$TITLE" -- dist/*
+            echo "Published stable release **$TAG** with generated release notes and all available packages." >>"$GITHUB_STEP_SUMMARY"
           fi
