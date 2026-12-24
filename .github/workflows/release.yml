@@ -151,7 +151,7 @@ jobs:
                 highest=0
                 while read -r _ ref; do
                   [ -n "$ref" ] || continue
-                  candidate="${ref#refs/tags/v${base}-}"
+                  candidate="${ref#refs/tags/v"$base"-}"
                   if [[ "$candidate" =~ ^([1-9]|[1-8][0-9]|9[0-8])$ ]]; then
                     number="${BASH_REMATCH[1]}"
                     if (( number > highest )); then highest="$number"; fi
@@ -188,12 +188,14 @@ jobs:
             bash packaging/release-name.sh "$out"
           fi
 
-          echo "tag=$tag" >>"$out"
-          echo "publish=$publish" >>"$out"
-          echo "create_tag=$create_tag" >>"$out"
           version="$(sed -n 's/^version=//p' "$out" | tail -n 1)"
           version_code="$(sed -n 's/^version_code=//p' "$out" | tail -n 1)"
-          echo "version_code=$version_code" >>"$out"
+          {
+            echo "tag=$tag"
+            echo "publish=$publish"
+            echo "create_tag=$create_tag"
+            echo "version_code=$version_code"
+          } >>"$out"
           echo "Prepared build for $version (Android versionCode=$version_code, publish=$publish, tag=${tag:-none})." >>"$GITHUB_STEP_SUMMARY"
 
       - name: Validate Android release-signing secrets
@@ -233,7 +235,7 @@ jobs:
         run: |
           gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
             -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
-          echo "Created **$TAG** at `$GITHUB_SHA`." >>"$GITHUB_STEP_SUMMARY"
+          echo "Created tag $TAG at commit $GITHUB_SHA." >>"$GITHUB_STEP_SUMMARY"
 
   stock-quick-looks:
     needs: prepare
@@ -352,9 +354,9 @@ jobs:
           VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
           EXPECTED_PACKAGE_ID: ${{ needs.prepare.outputs.publish == 'true' && 'io.github.artcraftandroid.procraft.ru' || 'io.github.artcraftandroid.procraft.ru.demo' }}
         run: |
-          build_tools="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)"
-          apksigner="${build_tools}apksigner"
-          aapt="${build_tools}aapt"
+          build_tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d -print | sort -V | tail -n 1)"
+          apksigner="$build_tools/apksigner"
+          aapt="$build_tools/aapt"
           echo >>"$GITHUB_STEP_SUMMARY"
           for apk in dist/*.apk; do
             certs="$("$apksigner" verify --print-certs "$apk")"
