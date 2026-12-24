@@ -69,8 +69,8 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  # never cancel a release halfway; a newer push waits its turn
-  cancel-in-progress: false
+  # Keep PR validation on the latest head, but never cancel a tag or manual release.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
