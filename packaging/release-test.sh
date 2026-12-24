@@ -57,6 +57,8 @@ core="${v%%-*}"
 tag_prerelease=false
 [[ "$v" == *-* ]] && tag_prerelease=true
 good "upstream version tag v$v" tag "v$v" "version=$v" "title=v$v" "prerelease=$tag_prerelease" "nightly=false" "version_code=$(version_code_for "$v")"
+# Stable release follows the local prerelease series and occupies slot 99.
+good "stable tag v$core" tag "v$core" "version=$core" "title=v$core" "prerelease=false" "nightly=false" "version_code=$(version_code_for "$core")"
 # Local revisions occupy prerelease slots 1..98; stable release is slot 99.
 for revision in 1 2 98; do
   local_version="$core-$revision"
@@ -76,7 +78,7 @@ for t in "v$v-nightly.20261205.1" "v$v-nightly.20261205.2" "v$v-nightly.20261205
   good "legacy nightly $t" tag "$t" "version=$nightly_version" "title=ProCraft $t (nightly)" "prerelease=true" "nightly=true" "version_code=$(version_code_for "$nightly_version")"
 done
 # Tags outside the revision scheme, invalid revisions and malformed nightlies must be rejected.
-for t in "$v" "v$core" "v$core-0" "v$core-01" "v$core-99" "v$core-100" "v$core-1-test" "v$core-2-Nightly.20261205.1" \
+for t in "$v" "v$core-99" "v$core-0" "v$core-01" "v$core-99" "v$core-100" "v$core-1-test" "v$core-2-Nightly.20261205.1" \
   "v$v.1" "v${v}x" "v$v-test.20261205.1" "v$v-Nightly.20261205.1" "v$v-nightly" \
   "v$v-nightly." "v$v-nightly.20261205" "v$v-nightly.20261205." "v$v-nightly.2026125.1" \
   "v$v-nightly.202612051.1" "v$v-nightly.20261305.1" "v$v-nightly.20261200.1" "v$v-nightly.20261232.1" \
