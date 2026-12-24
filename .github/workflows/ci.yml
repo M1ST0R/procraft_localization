@@ -213,7 +213,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          source_version="$(sed -n 's/^procraft\\.version=//p' gradle.properties | tr -d '\\r' | head -n 1)"
+          source_version="$(sed -n 's/^procraft\.version=//p' gradle.properties | tr -d '\r' | head -n 1)"
           core="${source_version%%-*}"
           out="$(mktemp)"
           trap 'rm -f "$out"' EXIT
