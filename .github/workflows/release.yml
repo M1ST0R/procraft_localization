@@ -481,7 +481,7 @@ jobs:
   # the iPad app: unsigned for sideloading tools; on manual runs also signed for testers
   ipados:
     needs: [stock-quick-looks, prepare, create-tag]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') && !github.event.repository.private && (github.event_name == 'workflow_dispatch' || vars.RELEASE_IPAD == 'true') }}
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') && !github.event.repository.private && ((github.event_name == 'workflow_dispatch' && inputs.mode != 'publish') || vars.RELEASE_IPAD == 'true') }}
     name: iPadOS (IPA)
     # The device IPA is cross-compiled for arm64; use the Intel runner pool for reliable provisioning.
     # released once the repository's variable RELEASE_IPAD is true; built on manual runs always
@@ -524,7 +524,7 @@ jobs:
         # manual runs only, never released: it installs on the profile's devices alone. Without
         # the secrets (forks, before they are set) nothing is signed; a failed signing leaves the
         # unsigned .ipa as it is
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'publish' }}
         continue-on-error: true
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -547,7 +547,7 @@ jobs:
       # kept apart from the release files, and briefly: it carries the team's certificate and the
       # profile's device list
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'publish' }}
         with:
           name: ipados-signed-for-testers
           path: signed/*
