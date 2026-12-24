@@ -743,9 +743,9 @@ jobs:
       PRERELEASE: ${{ needs.apk.outputs.prerelease }}
       NIGHTLY: ${{ needs.apk.outputs.nightly }}
     steps:
-      # a nightly's notes name the tag before it: the history and the tags, no files' history
+      # The release template and renderer are source-controlled alongside the packaging scripts.
+      # Nightly notes also need the full tag history.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: ${{ needs.apk.outputs.nightly == 'true' }}
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -760,18 +760,38 @@ jobs:
       - name: Checksums
         run: (cd dist && sha256sum -- * >SHA256SUMS.txt && cat SHA256SUMS.txt >>"$GITHUB_STEP_SUMMARY")
 
+      - name: Generate GitHub changelog
+        if: ${{ needs.apk.outputs.nightly != 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f "tag_name=$TAG" \
+            -f "target_commitish=$GITHUB_SHA" \
+            --jq .body >"$RUNNER_TEMP/changelog.md"
+          test -s "$RUNNER_TEMP/changelog.md"
+
+      - name: Render release notes from the ProCraft template
+        if: ${{ needs.apk.outputs.nightly != 'true' }}
+        run: |
+          python3 packaging/create-release-notes.py \
+            --version "$TAG" \
+            --repo-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --dist dist \
+            --changelog "$RUNNER_TEMP/changelog.md" \
+            --output "$RUNNER_TEMP/notes.md"
+
       - name: Publish the release automatically
         run: |
           if [ "$NIGHTLY" = true ]; then
-            # Nightlies get generated notes linking to the commits since the previous tag.
+            # Nightlies keep their concise commit-range notes.
             bash packaging/nightly-notes.sh "$TAG" "$GITHUB_SHA" >"$RUNNER_TEMP/notes.md"
             gh release create "$TAG" --prerelease --latest=false --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" -- dist/*
             echo "Published nightly pre-release **$TAG** with all available packages." >>"$GITHUB_STEP_SUMMARY"
           elif [ "$PRERELEASE" = true ]; then
-            # Beta, alpha and release-candidate tags are prereleases, not nightly builds.
-            gh release create "$TAG" --prerelease --latest=false --target "$GITHUB_SHA" --generate-notes --title "$TITLE" -- dist/*
-            echo "Published beta pre-release **$TAG** with generated release notes and all available packages." >>"$GITHUB_STEP_SUMMARY"
+            gh release create "$TAG" --prerelease --latest=false --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" -- dist/*
+            echo "Published beta pre-release **$TAG** using the ProCraft release template." >>"$GITHUB_STEP_SUMMARY"
           else
-            gh release create "$TAG" --target "$GITHUB_SHA" --generate-notes --title "$TITLE" -- dist/*
-            echo "Published stable release **$TAG** with generated release notes and all available packages." >>"$GITHUB_STEP_SUMMARY"
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" -- dist/*
+            echo "Published stable release **$TAG** using the ProCraft release template." >>"$GITHUB_STEP_SUMMARY"
           fi
