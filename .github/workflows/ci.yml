@@ -259,7 +259,7 @@ jobs:
       - name: 16 KB pages
         run: |
           apk=android/app/build/outputs/apk/full/release/app-full-release.apk
-          tools="$ANDROID_HOME/build-tools/$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d -printf '%f\\n' | sort -V | tail -1)"
+          tools="$ANDROID_HOME/build-tools/$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -V | tail -1)"
           "$tools/zipalign" -c -P 16 -v 4 "$apk" > /dev/null
           readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           dir=$(mktemp -d)
