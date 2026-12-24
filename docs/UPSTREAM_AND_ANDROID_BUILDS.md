@@ -40,7 +40,7 @@ The upstream version remains in `android/gradle.properties`. With the current so
 | Later test releases | `v0.0.9-3` … `v0.0.9-98` | Pre-release |
 | Final stable release | `v0.0.9` | Stable; GitHub Latest |
 
-The revision number is part of the SemVer version, not GitHub's run number. Each new local release gets a higher Android `versionCode`, so installing `0.0.9-2` updates `0.0.9-1`. The current Android base codes are:
+The revision number is part of the SemVer version, not GitHub's run number. Each new local release gets a higher Android `versionCode`, so installing `0.0.9-2` updates `0.0.9-1`. PR and `test` builds use the separate Android package ID `io.github.artcraftandroid.procraft.ru.demo` and are debug-signed; published releases use `io.github.artcraftandroid.procraft.ru` and the configured release key. They can be installed side by side. The current Android base codes are:
 
 | App version | Android base `versionCode` | ARM64 APK code |
 |---|---:|---:|
