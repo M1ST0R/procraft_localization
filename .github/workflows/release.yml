@@ -200,15 +200,6 @@ jobs:
             -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
           echo "Created **$TAG** at `$GITHUB_SHA`." >>"$GITHUB_STEP_SUMMARY"
 
-  # A skipped create-tag job is expected for tests, PRs and ordinary tag pushes.
-  release-ready:
-    name: Release preparation complete
-    needs: [prepare, create-tag]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') }}
-    runs-on: ubuntu-24.04
-    steps:
-      - run: echo "Release preparation completed."
-
   stock-quick-looks:
     needs: prepare
     name: Render bundled brush previews
@@ -237,7 +228,8 @@ jobs:
           if-no-files-found: error
 
   apk:
-    needs: [stock-quick-looks, prepare, release-ready]
+    needs: [stock-quick-looks, prepare, create-tag]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') }}
     name: APK
     runs-on: ubuntu-24.04
     outputs:
@@ -344,7 +336,8 @@ jobs:
         run: rm -f "$RUNNER_TEMP/release.p12"
 
   desktop:
-    needs: [stock-quick-looks, prepare, release-ready]
+    needs: [stock-quick-looks, prepare, create-tag]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') }}
     name: Desktop (${{ matrix.name }})
     strategy:
       fail-fast: false
@@ -428,7 +421,8 @@ jobs:
           if-no-files-found: error
 
   macos:
-    needs: [stock-quick-looks, prepare, release-ready]
+    needs: [stock-quick-looks, prepare, create-tag]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') }}
     name: Desktop (macos-universal)
     # Both binary slices are cross-compiled; use the Intel runner pool for reliable provisioning.
     # Always validate macOS packaging on PRs; releases remain opt-in through RELEASE_MAC.
@@ -487,7 +481,8 @@ jobs:
 
   # the iPad app: unsigned for sideloading tools; on manual runs also signed for testers
   ipados:
-    needs: [stock-quick-looks, prepare, release-ready]
+    needs: [stock-quick-looks, prepare, create-tag]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') }}
     name: iPadOS (IPA)
     # The device IPA is cross-compiled for arm64; use the Intel runner pool for reliable provisioning.
     # released once the repository's variable RELEASE_IPAD is true; built on manual runs always
@@ -563,7 +558,8 @@ jobs:
 
   # Windows on ARM: cross-built on the x64 runner, which has Visual Studio's ARM64 build tools
   windows-arm64:
-    needs: [stock-quick-looks, prepare, release-ready]
+    needs: [stock-quick-looks, prepare, create-tag]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') }}
     name: Desktop (windows-arm64)
     runs-on: windows-2025
     continue-on-error: ${{ github.event_name != 'pull_request' }}
@@ -617,7 +613,8 @@ jobs:
   # Linux on 64-bit ARM: built on GitHub's ARM runner, on the public repository alone (a private
   # one has no ARM runners on its plan); an older Ubuntu, as for x86_64, for glibc 2.35 or newer
   linux-aarch64:
-    needs: [stock-quick-looks, prepare, release-ready]
+    needs: [stock-quick-looks, prepare, create-tag]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') }}
     name: Desktop (linux-aarch64)
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-22.04-arm
