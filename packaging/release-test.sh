@@ -8,7 +8,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 v="$(sed -n 's/^procraft\.version=//p' "$HERE/../android/gradle.properties" | tr -d '\r' | head -n 1)"
 out="$(mktemp)"
 repo="$(mktemp -d)"
-trap 'rm -rf "$out" "$repo"' EXIT
+notes_tmp="$(mktemp -d)"
+trap 'rm -rf "$out" "$repo" "$notes_tmp"' EXIT
 failed=0
 
 # names <ref type> <ref name>: runs the script, its names in $out
@@ -153,6 +154,33 @@ diff <(about v1.0.0) "$out" >/dev/null || { echo "FAIL notes with no release bef
 GITHUB_SERVER_URL=https://example.com notes v1.0.0-nightly.20261205.1
 grep -qF "(https://example.com/owner/repo/compare/v1.0.0...v1.0.0-nightly.20261205.1)." "$out" ||
   { echo "FAIL notes on another server: $(cat "$out")"; failed=1; }
+
+# Render the structured release template and verify every generated download/checksum link.
+mkdir -p "$notes_tmp/dist"
+: >"$notes_tmp/dist/procraft-0.0.9-1-windows-x64.msi"
+: >"$notes_tmp/dist/procraft-0.0.9-1-windows-x64-portable.zip"
+: >"$notes_tmp/dist/procraft-0.0.9-1-linux-x86_64.AppImage"
+: >"$notes_tmp/dist/procraft-0.0.9-1-android-arm64.apk"
+: >"$notes_tmp/dist/SHA256SUMS.txt"
+printf '%s\n' "## What's Changed" "- Test change (#1)" >"$notes_tmp/changelog.md"
+python3 "$HERE/create-release-notes.py" \
+  --version v0.0.9-1 \
+  --repo-url https://github.com/owner/repo \
+  --dist "$notes_tmp/dist" \
+  --changelog "$notes_tmp/changelog.md" \
+  --output "$notes_tmp/notes.md" || failed=1
+for expected in \
+  "## 🎨 ProCraft RU — v0.0.9-1" \
+  "Test change (#1)" \
+  "procraft-0.0.9-1-windows-x64.msi" \
+  "procraft-0.0.9-1-linux-x86_64.AppImage" \
+  "procraft-0.0.9-1-android-arm64.apk" \
+  "releases/download/v0.0.9-1/SHA256SUMS.txt"; do
+  grep -Fq "$expected" "$notes_tmp/notes.md" || {
+    echo "FAIL release notes template: missing '$expected'"
+    failed=1
+  }
+done
 
 if [ "$failed" = 0 ]; then echo "release-name.sh: all names right, every bad tag refused; nightly-notes.sh: notes right"; fi
 exit "$failed"
