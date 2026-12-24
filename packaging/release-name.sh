@@ -72,8 +72,8 @@ if [ "${GITHUB_REF_TYPE:-}" = tag ]; then
   fi
 fi
 
-# Android versionCode: base SemVer prerelease identifiers use their last numeric component.
-# A plain beta/alpha gets slot 1; numeric local revisions get their actual slot; stable is 99.
+# Android versionCode: the upstream source prerelease retains its existing slot (0.0.9-beta = 901).
+# Local numeric revisions start one slot higher, so -1 cannot reuse the source beta's code; stable is 100.
 # This mirrors versionCodeOf() in android/app/build.gradle.kts.
 code_version="$version"
 if [[ "$code_version" == *-nightly.* ]]; then
@@ -86,7 +86,12 @@ minor="${BASH_REMATCH[2]}"
 patch="${BASH_REMATCH[3]}"
 pre_id="${BASH_REMATCH[4]#-}"
 if [ -z "$pre_id" ]; then
-  pre_number=99
+  pre_number=100
+elif [[ "$pre_id" =~ ^[0-9]+$ ]]; then
+  # The upstream source beta keeps slot 1; v<core>-1 starts at slot 2.
+  pre_number=$((10#$pre_id + 1))
+  (( pre_number >= 2 && pre_number <= 99 )) ||
+    fail "local release revision in $version must be from 1 to 98"
 else
   last_id="${pre_id##*.}"
   if [[ "$last_id" =~ ^[0-9]+$ ]]; then
@@ -94,8 +99,8 @@ else
   else
     pre_number=1
   fi
-  (( pre_number >= 1 && pre_number <= 98 )) ||
-    fail "pre-release revision in $version must be from 1 to 98"
+  (( pre_number >= 1 && pre_number <= 99 )) ||
+    fail "pre-release number in $version must be from 1 to 99"
 fi
 (( minor < 100 && patch < 100 && major <= 21474 )) ||
   fail "version $version cannot be represented by the Android versionCode scheme"
