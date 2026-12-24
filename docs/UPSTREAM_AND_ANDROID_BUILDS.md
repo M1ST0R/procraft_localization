@@ -27,7 +27,7 @@ The iPad workflow runs automatically only when iOS/shared Rust/plugin/assets cod
 The [Build and Release workflow](https://github.com/M1ST0R/procraft_localization/actions/workflows/release.yml) has two manual modes:
 
 - `test` builds installable test artifacts using the source version from `android/gradle.properties`. It creates no tag and no GitHub Release.
-- `publish` runs from `main` and creates a numbered local release tag automatically. Enter a revision from `1` to `98` to choose it explicitly, leave the field blank to select the next unused revision, or enter `stable` for the final stable tag.
+- `publish` runs from `main` and creates a numbered local release tag automatically. Enter a revision from `1` to `98` to choose it explicitly (it must be higher than all numbered tags already published), leave the field blank to select the next unused revision, or enter `stable` for the final stable tag. Reused or lower revisions are rejected before a tag is created.
 
 ### Version and tag format
 
@@ -52,7 +52,7 @@ The revision number is part of the SemVer version, not GitHub's run number. Each
 
 The ABI suffix is added to the base code by Gradle; x86_64 and legacy ARM APKs have their own ABI digit. The Release workflow calculates the version code from the tag and passes it into Gradle. The source `procraft.versionCode=901` remains the base code for the upstream `0.0.9-beta` test build. Local revisions start at 902, so none reuses the source beta's code; the stable release uses slot 100.
 
-When the upstream version changes in `gradle.properties` (for example to `0.0.10-beta`), a new local series begins at `v0.0.10-1`. Do not reuse a number or move backward within one series. Revisions `1..98` are reserved for pre-releases; `stable` selects `v<major>.<minor>.<patch>` and uses Android slot 99. A stable tag closes that series: publish the next release only after bumping the upstream source version.
+When the upstream version changes in `gradle.properties` (for example to `0.0.10-beta`), a new local series begins at `v0.0.10-1`. Do not reuse a number or move backward within one series. Revisions `1..98` are reserved for pre-releases; Android uses slots `2..99` for them (slot 1 remains the source beta), while `stable` selects `v<major>.<minor>.<patch>` and uses slot 100. A stable tag closes that series: publish the next release only after bumping the upstream source version.
 
 A successful `publish` run validates the Android signing secrets, checks that the tag is unused, creates the tag on the selected commit and builds the packages in the same workflow run. Numeric releases produce a **Draft Pre-release**; `stable` produces a normal **Draft Release**. Review its assets and release notes, then publish the draft manually. Tags pushed directly are also supported.
 
