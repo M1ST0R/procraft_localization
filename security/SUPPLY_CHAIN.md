@@ -19,6 +19,16 @@ Every external GitHub Action referenced by the six workflows on `main` is pinned
 
 Keep these immutable pins in every workflow on `main`. Do not replace them with mutable `@vN`, `@main` or `@master` references.
 
+## GitHub Actions workflow validation
+
+The CI workflow runs `actionlint 1.7.12` against all workflow files in `.github/workflows/`. It downloads the versioned Linux x86_64 release over HTTPS and verifies the archive before execution.
+
+- Release: https://github.com/rhysd/actionlint/releases/tag/v1.7.12
+- Asset: `actionlint_1.7.12_linux_amd64.tar.gz`
+- SHA-256: `8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8`
+
+This catches invalid workflow syntax and expression errors before they are merged. Keep the version and checksum together when updating the validator.
+
 ## Build tool versions and lockfiles
 
 - Rust toolchain: `1.99.0`.
@@ -69,7 +79,7 @@ The Windows packaging script pins DXC `v1.9.2609`, verifies the downloaded ZIP u
 - All six workflows on `main` request `contents: read` at the top level. The Release workflow grants `contents: write` only to the `create-tag` job for a validated manual publish and to the GitHub Release job for creating the draft.
 - Every checkout step in the six workflows on `main` sets `persist-credentials: false`.
 - Android signing secrets are validated only for actual tag/publish runs and are not passed to PR or test-build preparation. APK and macOS packaging steps receive signing secrets only when `publish` is true.
-- Android APK and Desktop build workflows cancel superseded branch runs. iPad and Release cancel only superseded pull-request validations; tag and manual Release runs are not cancelled. CI and the upstream monitor do not cancel in-progress runs.
+- Android APK and Desktop build workflows cancel superseded branch runs. iPad and Release cancel only superseded pull-request validations; tag and manual Release runs are not cancelled. CI and the upstream monitor do not cancel in-progress runs. Optional Apple-target Clippy and macOS package jobs are not PR-gating checks; they run only on applicable push/manual or opt-in release events.
 - Android APK, Desktop, iPad and upstream-monitor test artifacts use 30-day retention where configured. The Release workflow creates `SHA256SUMS.txt` and a Draft GitHub Release for tag pushes or manual `publish` runs; manual `test` runs leave workflow artifacts and create no tag or release.
 ## Gradle Wrapper validation
 
