@@ -7,7 +7,7 @@
 >
 > **Сборки:** [релизы этого форка](https://github.com/M1ST0R/procraft_localization/releases) · [GitHub Actions и тестовые артефакты](https://github.com/M1ST0R/procraft_localization/actions)
 >
-> **Документация:** [руководство по языковым пакетам](docs/COMMUNITY_LANGUAGE_PACKS_GUIDE.md) · [формат и ограничения](docs/COMMUNITY_LANGUAGE_PACKS.md) · [сборки и синхронизация с upstream](docs/UPSTREAM_AND_ANDROID_BUILDS.md)
+> **Документация:** [руководство по языковым пакетам](docs/COMMUNITY_LANGUAGE_PACKS_GUIDE.md) · [сборки и синхронизация с upstream](docs/UPSTREAM_AND_ANDROID_BUILDS.md)
 >
 > **Upstream:** [bearcraft-studios/procraft](https://github.com/bearcraft-studios/procraft) · [официальные релизы](https://github.com/bearcraft-studios/procraft/releases)
 

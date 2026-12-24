@@ -38,19 +38,57 @@ bad() {
   fi
 }
 
-# A release tag names gradle.properties' version; SemVer pre-releases stay prereleases.
+# Calculate the Android code from the same SemVer rule used by the Gradle build.
+version_code_for() {
+  local name="${1%-nightly.*}" core major minor patch pre last prerelease
+  core="${name%%-*}"
+  IFS=. read -r major minor patch <<<"$core"
+  if [[ "$name" == *-* ]]; then
+    prerelease="${name#*-}"
+    last="${name##*.}"
+    if [[ "$prerelease" =~ ^[0-9]+$ ]]; then
+      pre=$((10#$prerelease + 1))
+    elif [[ "$last" =~ ^[0-9]+$ ]]; then
+      pre="$last"
+    else
+      pre=1
+    fi
+  else
+    pre=100
+  fi
+  echo "$(( ((major * 100 + minor) * 100 + patch) * 100 + pre ))"
+}
+[[ "$(version_code_for "0.0.9-beta")" == 901 ]]
+[[ "$(version_code_for "0.0.9-1")" == 902 ]]
+[[ "$(version_code_for "0.0.9-2")" == 903 ]]
+[[ "$(version_code_for "0.0.9-98")" == 999 ]]
+[[ "$(version_code_for "0.0.9")" == 1000 ]]
+core="${v%%-*}"
+
+# Preserve the exact upstream version tag for compatibility; local releases use numeric revisions.
 tag_prerelease=false
 [[ "$v" == *-* ]] && tag_prerelease=true
-good "release v$v" tag "v$v" "version=$v" "title=v$v" "prerelease=$tag_prerelease" "nightly=false"
-# a run by hand: a test build at gradle.properties' version
-good "test build" branch main "version=$v" "title=v$v" "prerelease=false" "nightly=false"
-good "test build of a branch" branch some-branch "version=$v" "title=v$v" "prerelease=false" "nightly=false"
+good "upstream version tag v$v" tag "v$v" "version=$v" "title=v$v" "prerelease=$tag_prerelease" "nightly=false" "version_code=$(version_code_for "$v")"
+# Stable release follows the local prerelease series and occupies slot 99.
+good "stable tag v$core" tag "v$core" "version=$core" "title=v$core" "prerelease=false" "nightly=false" "version_code=$(version_code_for "$core")"
+# Local revisions occupy prerelease slots 1..98; stable release is slot 99.
+for revision in 1 2 98; do
+  local_version="$core-$revision"
+  tag="v$local_version"
+  good "local revision $tag" tag "$tag" "version=$local_version" "title=$tag" "prerelease=true" "nightly=false" "version_code=$(version_code_for "$local_version")"
+done
+# A run by hand: a test build at gradle.properties' version.
+good "test build" branch main "version=$v" "title=v$v" "prerelease=false" "nightly=false" "version_code=$(version_code_for "$v")"
+good "test build of a branch" branch some-branch "version=$v" "title=v$v" "prerelease=false" "nightly=false" "version_code=$(version_code_for "$v")"
+# Existing upstream-style nightlies remain supported.
 for t in "v$v-nightly.20261205.1" "v$v-nightly.20261205.2" "v$v-nightly.20261205.12" "v$v-nightly.20261231.3" \
   "v$v-nightly.20270101.1" "v$v-nightly.20261130.1"; do
-  good "nightly $t" tag "$t" "version=${t#v}" "title=ProCraft $t (nightly)" "prerelease=true" "nightly=true"
+  nightly_version="${t#v}"
+  good "legacy nightly $t" tag "$t" "version=$nightly_version" "title=ProCraft $t (nightly)" "prerelease=true" "nightly=true" "version_code=$(version_code_for "$nightly_version")"
 done
-# tags that are neither the version nor a nightly of it
-for t in "$v" "v$v.1" "v${v}x" "v$v-test.20261205.1" "v$v-Nightly.20261205.1" "v$v-nightly" \
+# Tags outside the revision scheme, invalid revisions and malformed nightlies must be rejected.
+for t in "$v" "v$core-99" "v$core-0" "v$core-01" "v$core-99" "v$core-100" "v$core-1-test" "v$core-2-Nightly.20261205.1" "v$core-2-nightly.20261205.1" \
+  "v$v.1" "v${v}x" "v$v-test.20261205.1" "v$v-Nightly.20261205.1" "v$v-nightly" \
   "v$v-nightly." "v$v-nightly.20261205" "v$v-nightly.20261205." "v$v-nightly.2026125.1" \
   "v$v-nightly.202612051.1" "v$v-nightly.20261305.1" "v$v-nightly.20261200.1" "v$v-nightly.20261232.1" \
   "v$v-nightly.20261205.0" "v$v-nightly.20261205.01" "v$v-nightly.20261205.1.2" "v$v-nightly.20261205.1-x" \

@@ -1,22 +1,33 @@
 # Supply-chain hardening — GitHub Actions and build tools
 
-**Last updated:** 2026-11-23  
-**Applies to:** `main` (Lang Pack Demo) and `russian` (Russian Edition)
+**Last updated:** 2026-12-24  
+**Applies to:** `main` (Community Language Packs; six workflows).
 
-This document records the controls applied to the repository's CI and packaging workflows. Both existing edition branches were updated directly. No additional branch is required.
+This document records the current supply-chain controls for the maintained Community Language Packs edition.
 
 ## GitHub Actions pinned to immutable commit SHAs
 
-Every external GitHub Action referenced by the three retained workflows is pinned to a full 40-character commit SHA. The comment after the SHA is a human-readable release label; GitHub resolves the SHA, not the label.
+Every external GitHub Action referenced by the six workflows on `main` is pinned to a full 40-character commit SHA. The comment after the SHA is a human-readable release label; GitHub resolves the SHA, not the label.
 
 - `actions/checkout` — `3d3c42e5aac5ba805825da76410c181273ba90b1` (v7.0.1)
 - `actions/setup-java` — `d1374f8ac74474200d16ef8ecee22c7ae7a51880` (v6.3.0)
 - `actions/upload-artifact` — `cf430e030ddbb5b0abf93d22962f4752f3646cd9` (v7.0.2)
+- `actions/download-artifact` — `9000827ccba6bdab643e8b6fd33ac0654aef8333` (v8.0.2)
 - `gradle/actions/setup-gradle` — `8da46b539cd8fe6ab27ca75128919a18d757604c` (v6.4.1)
 - `Swatinem/rust-cache` — `d1527c8f67ef9af357290475d4af4b0fab8f12e0` (v2.9.3)
 - `dtolnay/rust-toolchain` — `df2a88e9fe4098bad09cb42c3dec7187f15861fc` (pinned upstream commit, 2026-11-15)
 
-The first three pins were checked against the corresponding upstream release tags; the Gradle and rust-cache annotated tags were dereferenced to confirm their target commit SHAs. Do not replace these pins with mutable `@vN`, `@main` or `@master` references.
+Keep these immutable pins in every workflow on `main`. Do not replace them with mutable `@vN`, `@main` or `@master` references.
+
+## GitHub Actions workflow validation
+
+The CI workflow runs `actionlint 1.7.12` against all workflow files in `.github/workflows/`. It downloads the versioned Linux x86_64 release over HTTPS and verifies the archive before execution.
+
+- Release: https://github.com/rhysd/actionlint/releases/tag/v1.7.12
+- Asset: `actionlint_1.7.12_linux_amd64.tar.gz`
+- SHA-256: `8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8`
+
+This catches invalid workflow syntax and expression errors before they are merged. Keep the version and checksum together when updating the validator.
 
 ## Build tool versions and lockfiles
 
@@ -26,7 +37,7 @@ The first three pins were checked against the corresponding upstream release tag
 - `cargo-ndk`: exact version `4.1.2`, installed with `--locked`.
 - Gradle distribution: `9.5.1`, with `distributionSha256Sum` recorded in `android/gradle/wrapper/gradle-wrapper.properties`.
 - WiX Toolset and UI/Util extensions: exact version `5.0.2`.
-- nfpm: exact version `2.49.0`, downloaded from its versioned release and checked against its published SHA-256 digest.
+- nfpm: exact version `2.49.0` for Linux x86_64 and aarch64, downloaded from versioned releases and checked against the published SHA-256 digests.
 - AppImage packer: `appimagetool 1.9.1`, downloaded from a versioned release and SHA-256 verified.
 - AppImage runtime: `20251108`, downloaded separately and SHA-256 verified before use.
 - Windows DirectX Shader Compiler: `v1.9.2609`; the archive SHA-256 is pinned in `packaging/windows/package.ps1`.
@@ -35,13 +46,15 @@ Cargo build/test operations use `--locked`; `cargo-ndk` is installed with `--loc
 
 ## Verified downloaded artifacts
 
-**nfpm 2.49.0 — Linux x86_64**
+**nfpm 2.49.0 — Linux x86_64 and aarch64**
 
-- Asset: `nfpm_2.49.0_Linux_x86_64.tar.gz`
-- SHA-256: `2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7`
+- x86_64 asset: `nfpm_2.49.0_Linux_x86_64.tar.gz`
+- x86_64 SHA-256: `2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7`
+- aarch64 asset: `nfpm_2.49.0_Linux_arm64.tar.gz`
+- aarch64 SHA-256: `d4eee71839e92c68cbd3b101640bad32d2856fc551acae0635be9118e48c9d9c`
 - Upstream release: https://github.com/goreleaser/nfpm/releases/tag/v2.49.0
 
-The GitHub release metadata marks nfpm v2.49.0 immutable and publishes the digest for this exact asset. The workflow downloads the versioned asset and checks the digest before extracting or executing it.
+The GitHub release metadata marks nfpm v2.49.0 immutable and publishes the digests for these exact assets. The release and desktop workflows download the architecture-specific asset and verify its SHA-256 before extracting or executing it.
 
 **AppImage tool and runtime**
 
@@ -63,12 +76,12 @@ The Windows packaging script pins DXC `v1.9.2609`, verifies the downloaded ZIP u
 
 ## Workflow permissions and credentials
 
-- The CI, Android APK and Desktop workflows request only `contents: read`.
-- Every checkout step sets `persist-credentials: false`; build jobs do not need a write-capable Git credential after checkout.
-- The Russian Android release keystore is available only to owner-triggered push/manual runs on the `russian` branch. Pull requests and other triggers use a debug-signed test APK and do not receive signing secrets.
-- All workflows cancel obsolete runs for the same branch when a newer commit arrives.
-- Artifacts include SHA-256 manifests and expire after 30 days. They are temporary test artifacts, not permanent releases.
-
+- All six workflows on `main` request `contents: read` at the top level. The Release workflow grants `contents: write` only to the `create-tag` job for a validated manual publish and to the GitHub Release job for creating the draft.
+- Every checkout step in the six workflows on `main` sets `persist-credentials: false`.
+- Android release-keystore secrets are validated only for actual tag/publish runs and are not passed to PR or test-build APKs. APK release signing and macOS notarization secrets are enabled only when `publish` is true.
+- The separate manual test-mode iPadOS signing step may receive `IOS_*` secrets only to sign the short-retention tester IPA; this artifact is never attached to a GitHub Release.
+- Android APK and Desktop build workflows cancel superseded branch runs. iPad and Release cancel only superseded pull-request validations; tag and manual Release runs are not cancelled. CI and the upstream monitor do not cancel in-progress runs. Optional Apple-target Clippy and macOS package jobs are not PR-gating checks; they run only on applicable push/manual or opt-in release events.
+- Android APK, Desktop, iPad and upstream-monitor test artifacts use 30-day retention where configured. The Release workflow creates `SHA256SUMS.txt` and a Draft GitHub Release for tag pushes or manual `publish` runs; manual `test` runs leave workflow artifacts and create no tag or release.
 ## Gradle Wrapper validation
 
 The Android workflows use `gradle/actions/setup-gradle`. Since Gradle Actions v4, `setup-gradle` performs Gradle Wrapper validation automatically, so the separate standalone wrapper-validation job was removed. The Android build still executes the checked-in wrapper from `android/gradlew`; the distribution URL and SHA-256 are pinned in its wrapper properties.
@@ -90,9 +103,9 @@ These are recorded limitations, not claims of a fully hermetic or reproducible b
 ## Maintenance checklist
 
 1. Resolve each intended GitHub Action release tag to its full commit SHA and review the upstream source before updating it.
-2. Update the same action pin in both `main` and `russian`.
+2. Update the action pin consistently in every workflow on `main` that uses it.
 3. For downloaded tools, update the version, exact URL and SHA-256 together.
 4. Verify hashes against the upstream release metadata before committing.
 5. Keep mutable `master`, `main`, `latest` and `continuous` references out of executable build inputs.
-6. Run CI, Android APK and Desktop workflows on both edition branches after changing build tooling.
+6. Run CI, Android APK, Desktop, iPad and Release workflows on `main` after changing build tooling.
 7. Never expose Android signing secrets to pull-request builds or untrusted actors.

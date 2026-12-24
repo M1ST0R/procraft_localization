@@ -17,7 +17,7 @@ val minApi = 26
 
 // The app's version: gradle.properties' procraft.version, or the version tag's when the release
 // workflow builds a release or a nightly. The version code follows from it (0.0.1-beta → 101,
-// 0.0.1-beta.2 → 102, 0.0.1 → 199, 0.1.0-beta → 10001), so a pre-release comes before its release
+// 0.0.1-beta.2 or 0.0.1-2 → 102, 0.0.1 → 199, 0.1.0-beta → 10001), so a pre-release comes before its release
 // and every release before the next version's pre-releases; times ten plus the ABI of a one-ABI
 // build (armeabi-v7a 1, arm64-v8a 2, x86_64 3; 0 for several), so each APK of a release has its
 // own code. A nightly (<version>-nightly.<YYYYMMDD>.<n>) is named in full, so About and the log say
@@ -43,14 +43,19 @@ fun versionCodeOf(
 ): Int = run {
     val released = appVersion.replace(Regex("""-nightly\.\d{8}\.[1-9]\d*$"""), "")
     val m = requireNotNull(Regex("""(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z-]+?(\.(\d+))?)?""").matchEntire(released)) {
-        "$versionName $appVersion is not a version like 1.2.3, 1.2.3-beta or 1.2.3-beta.4"
+        "$versionName $appVersion is not a version like 1.2.3, 1.2.3-beta or 1.2.3-beta.4 or 1.2.3-2"
     }
     val (major, minor, patch) = m.groupValues.subList(1, 4).map { it.toInt() }
-    val pre = if (m.groupValues[4].isEmpty()) null else m.groupValues[6].toIntOrNull() ?: 1
-    require(minor < 100 && patch < 100 && (pre ?: 1) in 1..98) {
-        "$versionName $appVersion: minor and patch must be under 100, and a pre-release's number 1 to 98"
+    val prerelease = m.groupValues[4].removePrefix("-")
+    val pre = when {
+        prerelease.isEmpty() -> null
+        prerelease.matches(Regex("""\d+""")) -> prerelease.toIntOrNull()?.plus(1)
+        else -> prerelease.substringAfterLast('.').toIntOrNull() ?: 1
     }
-    val base = ((major * 100 + minor) * 100 + patch) * 100 + (pre ?: 99)
+    require(minor < 100 && patch < 100 && (pre ?: 100) in 1..100) {
+        "$versionName $appVersion: minor and patch must be under 100, and a numbered local revision must be 1..98"
+    }
+    val base = ((major * 100 + minor) * 100 + patch) * 100 + (pre ?: 100)
     listedCode?.let { listed ->
         require(listed.trim().toIntOrNull() == base) {
             "$codeName=$listed, but version $appVersion's is $base (set both before tagging)"

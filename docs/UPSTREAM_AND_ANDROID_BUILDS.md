@@ -1,11 +1,6 @@
-# Building and updating the ProCraft community editions
+# Building and updating ProCraft Community Language Packs
 
-This repository has two branches with different purposes:
-
-- `main` — Community Language Packs edition: built-in English/Russian, the Language Manager, editor, custom `.procraft-lang` packs and Community Hub catalogue.
-- `russian` — Russian Edition: a Russian-only UI build without the Language Manager, Community Hub or pack editor.
-
-Keep the branches separate. Never copy one branch over the other. The supported branch set is exactly `main` and `russian`.
+This repository maintains one edition on `main`: the Community Language Packs edition, with built-in English/Russian, the Language Manager, editor, custom `.procraft-lang` packs and Community Hub catalogue.
 
 ## Main branch — Community Language Packs
 
@@ -13,6 +8,7 @@ Keep the branches separate. Never copy one branch over the other. The supported 
 - [Android ARM64 APK](https://github.com/M1ST0R/procraft_localization/actions/workflows/android-apk.yml?query=branch%3Amain)
 - [Windows and Linux Desktop packages](https://github.com/M1ST0R/procraft_localization/actions/workflows/desktop-build.yml?query=branch%3Amain)
 - [iPadOS build and simulator checks](https://github.com/M1ST0R/procraft_localization/actions/workflows/ipad.yml?query=branch%3Amain)
+- [Build and Release](https://github.com/M1ST0R/procraft_localization/actions/workflows/release.yml?query=branch%3Amain)
 - [Weekly upstream update monitor](https://github.com/M1ST0R/procraft_localization/actions/workflows/upstream-monitor.yml)
 
 The Android and Desktop workflows publish test artifacts, not GitHub Releases. Artifacts are retained for 30 days.
@@ -26,28 +22,48 @@ The Android workflow reads `procraft.version` and `procraft.versionCode` from `a
 
 The iPad workflow runs automatically only when iOS/shared Rust/plugin/assets code changes, or when started manually. It does not publish releases.
 
-## Russian branch — Russian Edition
+## Release workflow
 
-- [CI](https://github.com/M1ST0R/procraft_localization/actions/workflows/ci.yml?query=branch%3Arussian)
-- [Android ARM64 APK](https://github.com/M1ST0R/procraft_localization/actions/workflows/android-apk.yml?query=branch%3Arussian)
-- [Windows and Linux Desktop packages](https://github.com/M1ST0R/procraft_localization/actions/workflows/desktop-build.yml?query=branch%3Arussian)
+The [Build and Release workflow](https://github.com/M1ST0R/procraft_localization/actions/workflows/release.yml) has two manual modes:
 
-Artifacts are retained for 30 days.
+- `test` builds installable test artifacts using the source version from `android/gradle.properties`. It creates no tag and no GitHub Release.
+- `publish` runs from `main` and creates a numbered local release tag automatically. Enter a revision from `1` to `98` to choose it explicitly (it must be higher than all numbered tags already published), leave the field blank to select the next unused revision, or enter `stable` for the final stable tag. Reused or lower revisions are rejected before a tag is created.
 
-- Android package ID: `io.github.artcraftandroid.procraft.ru`.
-- Windows artifact: `ProCraft-RU-Windows-x64`.
-- Linux artifact: `ProCraft-RU-Linux-x86_64`.
+### Version and tag format
 
-The Russian branch uses release signing secrets only for trusted owner-triggered pushes/manual runs. Pull requests and other builds use a temporary debug key. A debug-signed APK may not update an installation signed with a different certificate.
+The upstream version remains in `android/gradle.properties`. With the current source value `procraft.version=0.0.9-beta`, the local release series is:
 
-Secrets, if release signing is configured:
+| Release | Tag | SemVer status |
+|---|---|---|
+| First test release | `v0.0.9-1` | Pre-release |
+| Second test release | `v0.0.9-2` | Pre-release |
+| Later test releases | `v0.0.9-3` … `v0.0.9-98` | Pre-release |
+| Final stable release | `v0.0.9` | Stable; GitHub Latest |
+
+The revision number is part of the SemVer version, not GitHub's run number. Each new local release gets a higher Android `versionCode`, so installing `0.0.9-2` updates `0.0.9-1`. PR and `test` builds use the separate Android package ID `io.github.artcraftandroid.procraft.ru.demo` and are debug-signed; published releases use `io.github.artcraftandroid.procraft.ru` and the configured release key. They can be installed side by side. The current Android base codes are:
+
+| App version | Android base `versionCode` | ARM64 APK code |
+|---|---:|---:|
+| `0.0.9-beta` (source/test) | 901 | 9012 |
+| `0.0.9-1` | 902 | 9022 |
+| `0.0.9-2` | 903 | 9032 |
+| `0.0.9-98` | 999 | 9992 |
+| `0.0.9` (stable) | 1000 | 10002 |
+
+The ABI suffix is added to the base code by Gradle; x86_64 and legacy ARM APKs have their own ABI digit. The Release workflow calculates the version code from the tag and passes it into Gradle. The source `procraft.versionCode=901` remains the base code for the upstream `0.0.9-beta` test build. Local revisions start at 902, so none reuses the source beta's code; the stable release uses slot 100.
+
+When the upstream version changes in `gradle.properties` (for example to `0.0.10-beta`), a new local series begins at `v0.0.10-1`. Do not reuse a number or move backward within one series. Revisions `1..98` are reserved for pre-releases; Android uses slots `2..99` for them (slot 1 remains the source beta), while `stable` selects `v<major>.<minor>.<patch>` and uses slot 100. A stable tag closes that series: publish the next release only after bumping the upstream source version.
+
+A successful `publish` run validates the Android signing secrets, checks that the tag is unused, creates the tag on the selected commit and builds the packages in the same workflow run. Numeric releases produce a **Draft Pre-release**; `stable` produces a normal **Draft Release**. Review its assets and release notes, then publish the draft manually. Tags pushed directly are also supported.
+
+The Android release requires these repository secrets:
 
 - `PROCRAFT_KEYSTORE_BASE64`
 - `PROCRAFT_KEYSTORE_PASSWORD`
 - `PROCRAFT_KEY_ALIAS`
 - `PROCRAFT_KEY_PASSWORD`
 
-Keep the keystore and passwords in secure offline backups. Losing the key prevents updating installs signed with that key.
+For tag-triggered releases and manual `publish` runs, macOS and iPadOS builds are optional and controlled by `RELEASE_MAC` and `RELEASE_IPAD`. Manual `test` runs build a separate iPad IPA for testers regardless of `RELEASE_IPAD`; its signed test artifact is never attached to a release. A missing optional platform build does not block the rest of the draft release.
 
 ## Upstream update monitoring
 
@@ -63,13 +79,13 @@ The scheduled workflow runs every Monday at 09:00 UTC. It checks:
 
 The report appears in the Actions run summary and as the `ProCraft-upstream-update-report` artifact. Potential fixes/security items are identified from commit-message keywords only; they are review candidates, not verified fixes or confirmed vulnerabilities. The GitHub Compare API returns at most 300 changed paths; when that cap is reached, the report marks its path/category breakdown as partial and links to the full upstream comparison. It is also possible to run the monitor manually from the Actions tab.
 
-The baseline is stored in `.github/upstream.json`. It currently records `v0.0.9-beta` and commit `00cab1f7d02f193ec36780febdf0f990c05737cb`.
+The baseline is stored in `.github/upstream.json`. As of 2026-12-24, it records `v0.0.8-beta`, reviewed on `2026-12-04`, at commit `b5486737a9fe26b6e50b361505b0e838bb05b307`. The newer upstream `v0.0.9-beta` release is intentionally still reported until the imported changes have passed review and CI; do not advance the baseline early.
 
 **The monitor is report-only.** It does not merge upstream code, create branches, change the baseline, commit or push. A new upstream release or a series of unreleased commits is a review signal, not permission to import it automatically.
 
 ## Safe upstream integration
 
-Do not replace either community branch with a fresh upstream checkout. Preserve community changes and merge an exact upstream release tag into each maintained branch separately. Never merge `main` into `russian` or vice versa.
+Do not replace the Community Language Packs edition with a fresh upstream checkout. Preserve community changes and merge an exact upstream release tag into `main` only.
 
 The helper `tools/merge_upstream_release.sh` requires a clean working tree, checks the selected branch, validates the requested version tag, and fetches it from the official upstream. It stages a no-commit merge and leaves conflicts for manual resolution. It does not push, create branches, publish releases or update the monitoring baseline.
 
@@ -109,17 +125,5 @@ git push origin main
 ```
 
 After the integration passes all checks and is accepted, update `.github/upstream.json` to the actual upstream release tag and commit now included in `main`. Do not advance it merely because a merge was started.
-
-**Russian Edition — russian**
-
-Repeat the procedure from a clean `russian` checkout, using the same reviewed upstream tag:
-
-```bash
-git switch russian
-git pull --ff-only origin russian
-bash tools/merge_upstream_release.sh russian vX.Y.Z
-```
-
-Preserve the Russian-only build and its dictionary; do not copy the Community Language Packs demo, manager, Hub or editor into this edition. Run Russian CI, Android APK and Desktop packaging before committing and pushing.
 
 After each upstream integration, smoke-test brush imports (including Krita), default brush loading, pressure/smoothing, dual/mixing brushes, brush sounds, export/import and plugin loading on Android and Desktop. The iPad workflow is a test artifact, not a published/signed app.
