@@ -73,7 +73,7 @@ on:
         default: test
         required: true
       revision:
-        description: "Local release number 1..98; leave blank to select the next unused number automatically"
+        description: "Local release number 1..98; leave blank for the next unused number, or enter stable for v<version>"
         type: string
         required: false
 
@@ -135,27 +135,617 @@ jobs:
             base="${listed%%-*}"
             revision="$REQUESTED_REVISION"
 
-            if [ -z "$revision" ]; then
-              # Pick the next free numeric SemVer prerelease slot for this upstream version.
-              remote_tags="$(git ls-remote --tags origin "refs/tags/v${base}-*" || true)"
-              highest=0
-              while IFS=$'\t' read -r _ ref; do
-                [ -n "$ref" ] || continue
-                candidate="${ref#refs/tags/v${base}-}"
-                candidate="${candidate%\\^\\{\\}}"
-                if [[ "$candidate" =~ ^([1-9]|[1-8][0-9]|9[0-8])$ ]]; then
-                  number="${BASH_REMATCH[1]}"
-                  if (( number > highest )); then highest="$number"; fi
-                fi
-              done <<<"$remote_tags"
-              revision=$((highest + 1))
-            fi
+            if [ "$revision" = stable ]; then
+              # The final stable release occupies Android prerelease slot 99 and GitHub's Latest slot.
+              tag="v$base"
+            else
+              # Do not publish more prereleases after the stable release has been tagged.
+              if git ls-remote --exit-code origin "refs/tags/v$base" >/dev/null 2>&1; then
+                echo "::error::Stable tag v$base already exists; bump procraft.version before publishing another release."
+                exit 1
+              fi
 
-            [[ "$revision" =~ ^([1-9]|[1-8][0-9]|9[0-8])$ ]] || {
-              echo "::error::Local release number must be from 1 to 98; stable release uses slot 99."
+              if [ -z "$revision" ]; then
+                # Pick the next free numeric SemVer prerelease slot for this upstream version.
+                remote_tags="$(git ls-remote --tags origin "refs/tags/v${base}-*" || true)"
+                highest=0
+                while IFS=            publish=true
+            create_tag=true
+
+          elif [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "tag" ]]; then
+            tag="$GITHUB_REF_NAME"
+            GITHUB_REF_TYPE=tag GITHUB_REF_NAME="$tag" bash packaging/release-name.sh "$out"
+            publish=true
+
+          else
+            bash packaging/release-name.sh "$out"
+          fi
+
+          echo "tag=$tag" >>"$out"
+          echo "publish=$publish" >>"$out"
+          echo "create_tag=$create_tag" >>"$out"
+          version="$(sed -n 's/^version=//p' "$out" | tail -n 1)"
+          version_code="$(sed -n 's/^version_code=//p' "$out" | tail -n 1)"
+          echo "version_code=$version_code" >>"$out"
+          echo "Prepared build for $version (Android versionCode=$version_code, publish=$publish, tag=${tag:-none})." >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Validate Android release-signing secrets
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.mode == 'publish') || (github.event_name == 'push' && github.ref_type == 'tag') }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.PROCRAFT_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.PROCRAFT_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.PROCRAFT_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.PROCRAFT_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            [[ -n "${!name}" ]] || {
+              echo "::error::Required Android release-signing secret is missing: $name."
               exit 1
             }
-            tag="v$base-$revision"
+          done
+          if ! printf '%s' "$KEYSTORE_BASE64" | base64 --decode >"$RUNNER_TEMP/release.p12" || ! test -s "$RUNNER_TEMP/release.p12"; then
+            echo "::error::The Android release keystore secret is empty or invalid."
+            exit 1
+          fi
+          rm -f "$RUNNER_TEMP/release.p12"
+
+  # This is the only tag-creation job. It is skipped for PRs, test builds and existing tag pushes.
+  create-tag:
+    name: Create release tag
+    needs: prepare
+    if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.create_tag == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Create tag at the workflow commit
+        run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
+          echo "Created **$TAG** at `$GITHUB_SHA`." >>"$GITHUB_STEP_SUMMARY"
+
+  stock-quick-looks:
+    needs: prepare
+    name: Render bundled brush previews
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-stock-quick-looks
+      - name: Install software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - name: Pack stock Quick Look PNGs
+        run: cargo run --locked -p procraft-core --example stock_quick_looks -- "$RUNNER_TEMP/quick-look.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stock-quick-looks
+          path: ${{ runner.temp }}/quick-look.zip
+          if-no-files-found: error
+
+  apk:
+    needs: [stock-quick-looks, prepare, create-tag]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') }}
+    name: APK
+    runs-on: ubuntu-24.04
+    outputs:
+      title: ${{ needs.prepare.outputs.title }}
+      prerelease: ${{ needs.prepare.outputs.prerelease }}
+      nightly: ${{ needs.prepare.outputs.nightly }}
+    env:
+      RELEASE_BUILD: ${{ needs.prepare.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stock-quick-looks
+          path: assets/brushes
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-android
+
+      - name: Install cargo-ndk and the Android NDK
+        run: |
+          # the version F-Droid's build of the same tag installs, so its APKs come out the same as ours
+          cargo install cargo-ndk --version 4.1.2 --locked
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" "platforms;android-37.1" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >>"$GITHUB_ENV"
+
+      - name: Release key
+        env:
+          KEYSTORE_BASE64: ${{ needs.prepare.outputs.publish == 'true' && secrets.PROCRAFT_KEYSTORE_BASE64 || '' }}
+        run: |
+          if [ "$RELEASE_BUILD" = true ]; then
+            if [ -z "$KEYSTORE_BASE64" ]; then
+              echo "::error::No release key: a release is never signed with the debug key"
+              exit 1
+            fi
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d >"$RUNNER_TEMP/release.p12"
+            echo "PROCRAFT_KEYSTORE=$RUNNER_TEMP/release.p12" >>"$GITHUB_ENV"
+          else
+            # PR and branch artifacts are validation builds, never signed with the release key.
+            echo "::warning::Validation build: signed with the debug key."
+          fi
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Build
+        working-directory: android
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+          PROCRAFT_KEYSTORE_PASSWORD: ${{ needs.prepare.outputs.publish == 'true' && secrets.PROCRAFT_KEYSTORE_PASSWORD || '' }}
+          PROCRAFT_KEY_ALIAS: ${{ needs.prepare.outputs.publish == 'true' && secrets.PROCRAFT_KEY_ALIAS || '' }}
+          PROCRAFT_KEY_PASSWORD: ${{ needs.prepare.outputs.publish == 'true' && secrets.PROCRAFT_KEY_PASSWORD || '' }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a x86_64:x86_64; do
+            ./gradlew --no-daemon :app:assembleFullRelease "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION" "-Pprocraft.versionCode=$VERSION_CODE"
+            cp app/build/outputs/apk/full/release/app-full-release.apk "$GITHUB_WORKSPACE/dist/procraft-$VERSION-android-${build#*:}.apk"
+          done
+          # ProCraft Pocket, the app's pocket flavor (both interfaces, a first start on the phone's):
+          # its own app ID and version, a nightly's date and number added as the tablet app's are,
+          # and the same key
+          pocket="$(sed -n 's/^pocket\.version=//p' ../pocket/android/version.properties | tr -d '\r' | head -n 1)"
+          case "$VERSION" in *-nightly.*) pocket="$pocket-nightly.${VERSION##*-nightly.}" ;; esac
+          for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a x86_64:x86_64; do
+            ./gradlew --no-daemon :app:assemblePocketRelease "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION" "-Ppocket.version=$pocket" "-Pprocraft.versionCode=$VERSION_CODE"
+            cp app/build/outputs/apk/pocket/release/app-pocket-release.apk "$GITHUB_WORKSPACE/dist/procraft-pocket-$pocket-android-${build#*:}.apk"
+          done
+
+      - name: APK
+        run: |
+          apksigner="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)apksigner"
+          echo >>"$GITHUB_STEP_SUMMARY"
+          for apk in dist/*.apk; do
+            certs="$("$apksigner" verify --print-certs "$apk")"
+            if [ "$RELEASE_BUILD" = true ] && grep -q "CN=Android Debug" <<<"$certs"; then
+              echo "::error::$apk is signed with the debug key"
+              exit 1
+            fi
+            {
+              echo "    $(basename "$apk")"
+              grep -E "certificate (DN|SHA-256)" <<<"$certs" | sed 's/^/      /'
+            } >>"$GITHUB_STEP_SUMMARY"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-apk
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Remove the release key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.p12"
+
+  desktop:
+    needs: [stock-quick-looks, prepare, create-tag]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') }}
+    name: Desktop (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-2025
+          # an older Ubuntu, so the binary runs on any distro with glibc 2.35 or newer
+          - name: linux-x86_64
+            os: ubuntu-22.04
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      DIST: ${{ github.workspace }}/dist
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stock-quick-looks
+          path: assets/brushes
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-desktop-${{ matrix.name }}
+
+      - name: Install WiX v5
+        if: runner.os == 'Windows'
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          echo "$USERPROFILE/.dotnet/tools" >>"$GITHUB_PATH"
+          "$USERPROFILE/.dotnet/tools/wix" extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
+
+      - name: Package for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          # the version the app shows (About, the log): a nightly's whole name
+          PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
+        run: ./packaging/windows/package.ps1
+
+      - name: Install verified nfpm (Linux x86_64)
+        if: runner.os == 'Linux'
+        run: |
+          NFPM_VERSION="2.49.0"
+          NFPM_SHA256="2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7"
+          NFPM_ARCHIVE="$RUNNER_TEMP/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+            --output "$NFPM_ARCHIVE"
+          printf '%s  %s\n' "$NFPM_SHA256" "$NFPM_ARCHIVE" | sha256sum --check -
+          tar -xzf "$NFPM_ARCHIVE" -C "$RUNNER_TEMP" nfpm
+          sudo install -m755 "$RUNNER_TEMP/nfpm" /usr/local/bin/nfpm
+          sudo apt-get update >/dev/null
+          # WebKitGTK's headers for the web view library
+          sudo apt-get install -y --no-install-recommends desktop-file-utils libwebkit2gtk-4.1-dev >/dev/null
+
+      - name: Package for Linux
+        if: runner.os == 'Linux'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          # the version the app shows (About, the log): a nightly's whole name
+          PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
+        run: bash packaging/linux/package.sh
+
+      - name: Files
+        run: ls -l dist >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-desktop-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    needs: [stock-quick-looks, prepare, create-tag]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') && !github.event.repository.private && github.event_name != 'pull_request' && vars.RELEASE_MAC == 'true' }}
+    name: Desktop (macos-universal)
+    # Both binary slices are cross-compiled; use the Intel runner pool for reliable provisioning.
+    # macOS release packaging is opt-in and does not block PR validation.
+    continue-on-error: true
+    runs-on: macos-15-intel
+    env:
+      DIST: ${{ github.workspace }}/dist
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stock-quick-looks
+          path: assets/brushes
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-desktop-macos-universal
+
+      - name: Set up Developer ID signing and notarization
+        # without the secrets (forks, dry runs) the app stays signed ad hoc, not notarized
+        env:
+          APPLE_CERTIFICATE_P12: ${{ needs.prepare.outputs.publish == 'true' && secrets.APPLE_CERTIFICATE_P12 || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ needs.prepare.outputs.publish == 'true' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_API_KEY_P8: ${{ needs.prepare.outputs.publish == 'true' && secrets.APPLE_API_KEY_P8 || '' }}
+          APPLE_API_KEY_ID: ${{ needs.prepare.outputs.publish == 'true' && secrets.APPLE_API_KEY_ID || '' }}
+          APPLE_API_ISSUER: ${{ needs.prepare.outputs.publish == 'true' && secrets.APPLE_API_ISSUER || '' }}
+        run: bash packaging/macos/signing.sh --setup
+
+      - name: Package for macOS
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          # the version the app shows (About, the log): a nightly's whole name
+          PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
+        run: bash packaging/macos/package.sh
+
+      - name: Remove the signing keychain and key
+        if: always()
+        run: bash packaging/macos/signing.sh --cleanup
+
+      - name: Files
+        run: ls -l dist >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-desktop-macos-universal
+          path: dist/*
+          if-no-files-found: error
+
+  # the iPad app: unsigned for sideloading tools; on manual runs also signed for testers
+  ipados:
+    needs: [stock-quick-looks, prepare, create-tag]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') && !github.event.repository.private && ((github.event_name == 'workflow_dispatch' && inputs.mode != 'publish') || vars.RELEASE_IPAD == 'true') }}
+    name: iPadOS (IPA)
+    # The device IPA is cross-compiled for arm64; use the Intel runner pool for reliable provisioning.
+    # released once the repository's variable RELEASE_IPAD is true; built on manual runs always
+    continue-on-error: true
+    runs-on: macos-15-intel
+    env:
+      DIST: ${{ github.workspace }}/dist
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stock-quick-looks
+          path: assets/brushes
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-ipados
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build the IPA
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          # the version the app shows (About, the log): a nightly's whole name
+          PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
+          # the Recent artwork widget comes along once the repository's variable IPAD_WIDGET is
+          # true (its signing set up: ios/widget.yml)
+          PROCRAFT_WIDGET: ${{ vars.IPAD_WIDGET == 'true' && 'YES' || 'NO' }}
+        run: bash ios/build-ipa.sh
+
+      - name: Sign the IPA for testers
+        # manual runs only, never released: it installs on the profile's devices alone. Without
+        # the secrets (forks, before they are set) nothing is signed; a failed signing leaves the
+        # unsigned .ipa as it is
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'publish' }}
+        continue-on-error: true
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SIGNED_DIST: ${{ github.workspace }}/signed
+          IOS_CERTIFICATE_P12: ${{ secrets.IOS_CERTIFICATE_P12 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
+          IOS_WIDGET_PROVISIONING_PROFILE: ${{ secrets.IOS_WIDGET_PROVISIONING_PROFILE }}
+        run: bash ios/sign-ipa.sh
+
+      - name: Files
+        run: ls -l dist signed 2>/dev/null >>"$GITHUB_STEP_SUMMARY" || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-ipados
+          path: dist/*
+          if-no-files-found: error
+
+      # kept apart from the release files, and briefly: it carries the team's certificate and the
+      # profile's device list
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'publish' }}
+        with:
+          name: ipados-signed-for-testers
+          path: signed/*
+          if-no-files-found: ignore
+          retention-days: 3
+
+  # Windows on ARM: cross-built on the x64 runner, which has Visual Studio's ARM64 build tools
+  windows-arm64:
+    needs: [stock-quick-looks, prepare, create-tag]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') }}
+    name: Desktop (windows-arm64)
+    runs-on: windows-2025
+    continue-on-error: ${{ github.event_name != 'pull_request' }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      DIST: ${{ github.workspace }}/dist
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stock-quick-looks
+          path: assets/brushes
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-desktop-windows-arm64
+
+      - name: Install WiX v5
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          echo "$USERPROFILE/.dotnet/tools" >>"$GITHUB_PATH"
+          "$USERPROFILE/.dotnet/tools/wix" extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
+
+      - name: Package for Windows on ARM
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          # the version the app shows (About, the log): a nightly's whole name
+          PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
+          ARCH: arm64
+        run: ./packaging/windows/package.ps1
+
+      - name: Files
+        run: ls -l dist >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-desktop-windows-arm64
+          path: dist/*
+          if-no-files-found: error
+
+  # Linux on 64-bit ARM: built on GitHub's ARM runner, on the public repository alone (a private
+  # one has no ARM runners on its plan); an older Ubuntu, as for x86_64, for glibc 2.35 or newer
+  linux-aarch64:
+    needs: [stock-quick-looks, prepare, create-tag]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stock-quick-looks.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') && !github.event.repository.private }}
+    name: Desktop (linux-aarch64)
+    runs-on: ubuntu-22.04-arm
+    continue-on-error: ${{ github.event_name != 'pull_request' }}
+    env:
+      DIST: ${{ github.workspace }}/dist
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stock-quick-looks
+          path: assets/brushes
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-desktop-linux-aarch64
+
+      - name: Install verified nfpm (Linux aarch64)
+        run: |
+          NFPM_VERSION="2.49.0"
+          NFPM_SHA256="d4eee71839e92c68cbd3b101640bad32d2856fc551acae0635be9118e48c9d9c"
+          NFPM_ARCHIVE="$RUNNER_TEMP/nfpm_${NFPM_VERSION}_Linux_arm64.tar.gz"
+          curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_arm64.tar.gz" \
+            --output "$NFPM_ARCHIVE"
+          printf '%s  %s\n' "$NFPM_SHA256" "$NFPM_ARCHIVE" | sha256sum --check -
+          tar -xzf "$NFPM_ARCHIVE" -C "$RUNNER_TEMP" nfpm
+          sudo install -m755 "$RUNNER_TEMP/nfpm" /usr/local/bin/nfpm
+          sudo apt-get update >/dev/null
+          # WebKitGTK's headers for the web view library
+          sudo apt-get install -y --no-install-recommends desktop-file-utils libwebkit2gtk-4.1-dev >/dev/null
+
+      # the AppImage, .deb and .tar.gz for aarch64 (package.sh builds for the machine it runs on)
+      - name: Package for Linux on ARM
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          # the version the app shows (About, the log): a nightly's whole name
+          PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
+        run: bash packaging/linux/package.sh
+
+      - name: Files
+        run: ls -l dist >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-desktop-linux-aarch64
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    needs: [prepare, apk, desktop, windows-arm64, linux-aarch64, macos, ipados]
+    # Optional platform jobs may be skipped or may leave their files out of the release.
+    if: ${{ needs.prepare.outputs.publish == 'true' && !cancelled() && needs.apk.result == 'success' && needs.desktop.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      TITLE: ${{ needs.prepare.outputs.title }}
+      PRERELEASE: ${{ needs.apk.outputs.prerelease }}
+      NIGHTLY: ${{ needs.apk.outputs.nightly }}
+    steps:
+      # a nightly's notes name the tag before it: the history and the tags, no files' history
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ needs.apk.outputs.nightly == 'true' }}
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: tree:0
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Checksums
+        run: (cd dist && sha256sum -- * >SHA256SUMS.txt && cat SHA256SUMS.txt >>"$GITHUB_STEP_SUMMARY")
+
+      - name: Draft the release
+        run: |
+          if [ "$NIGHTLY" = true ]; then
+            # Nightlies get generated notes linking to the commits since the previous tag.
+            bash packaging/nightly-notes.sh "$TAG" "$GITHUB_SHA" >"$RUNNER_TEMP/notes.md"
+            gh release create "$TAG" --draft --prerelease --latest=false --verify-tag --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" -- dist/*
+            echo "Draft nightly pre-release **$TAG** is ready: publish it." >>"$GITHUB_STEP_SUMMARY"
+          elif [ "$PRERELEASE" = true ]; then
+            # Beta, alpha and release-candidate tags are prereleases, not nightly builds.
+            gh release create "$TAG" --draft --prerelease --latest=false --verify-tag --title "$TITLE" --notes "## What's Changed" -- dist/*
+            echo "Draft beta pre-release **$TAG** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
+          else
+            gh release create "$TAG" --draft --verify-tag --title "$TITLE" --notes "## What's Changed" -- dist/*
+            echo "Draft **$TAG** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
+          fi
+\t' read -r _ ref; do
+                  [ -n "$ref" ] || continue
+                  candidate="${ref#refs/tags/v${base}-}"
+                  candidate="${candidate%\\^\\{\\}}"
+                  if [[ "$candidate" =~ ^([1-9]|[1-8][0-9]|9[0-8])$ ]]; then
+                    number="${BASH_REMATCH[1]}"
+                    if (( number > highest )); then highest="$number"; fi
+                  fi
+                done <<<"$remote_tags"
+                if (( highest >= 98 )); then
+                  echo "::error::Revisions 1..98 are exhausted; enter stable to publish v$base."
+                  exit 1
+                fi
+                revision=$((highest + 1))
+              fi
+
+              [[ "$revision" =~ ^([1-9]|[1-8][0-9]|9[0-8])$ ]] || {
+                echo "::error::Local release number must be from 1 to 98, or stable for v$base."
+                exit 1
+              }
+              tag="v$base-$revision"
+            fi
 
             GITHUB_REF_TYPE=tag GITHUB_REF_NAME="$tag" bash packaging/release-name.sh "$out"
             if git ls-remote --exit-code origin "refs/tags/$tag" >/dev/null 2>&1; then
