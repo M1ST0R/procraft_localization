@@ -73,7 +73,7 @@ on:
         default: test
         required: true
       revision:
-        description: "Local release number 1..98; leave blank for the next unused number, or enter stable for v<version>"
+        description: "Number 1..98, greater than all published revisions; blank selects next, stable publishes v<version>"
         type: string
         required: false
 
