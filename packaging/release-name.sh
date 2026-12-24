@@ -38,7 +38,11 @@ if [ "${GITHUB_REF_TYPE:-}" = tag ]; then
     if [[ "$listed" == *-* ]]; then prerelease=true; fi
   elif [[ "$tag" == "v$core"* ]]; then
     rest="${tag#v$core}"
-    if [[ "$rest" =~ $LOCAL_TAG ]]; then
+    if [ -z "$rest" ]; then
+      # Final stable release follows prerelease slots 1..98 and occupies slot 99.
+      version="$core"
+      title="$tag"
+    elif [[ "$rest" =~ $LOCAL_TAG ]]; then
       revision="${BASH_REMATCH[1]}"
       nightly_suffix="${BASH_REMATCH[2]}"
       version="$core-$revision$nightly_suffix"
