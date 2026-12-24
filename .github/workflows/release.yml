@@ -138,7 +138,7 @@ jobs:
             # Also accept the full stable tag (v0.0.9) as an alias for "stable".
             case "$revision" in
               "v$base") revision=stable ;;
-              "v$base-"*) revision="${revision#v$base-}" ;;
+              "v$base-"*) revision="${revision#v"$base"-}" ;;
             esac
 
             if [ "$revision" = stable ]; then
