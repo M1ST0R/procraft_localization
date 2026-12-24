@@ -38,7 +38,7 @@ The Android release requires these repository secrets:
 - `PROCRAFT_KEY_ALIAS`
 - `PROCRAFT_KEY_PASSWORD`
 
-Mac and iPad release files remain optional and are controlled by `RELEASE_MAC` and `RELEASE_IPAD`. A missing optional platform build does not block the rest of the draft release.
+For tag-triggered releases, macOS and iPadOS builds are optional and controlled by `RELEASE_MAC` and `RELEASE_IPAD`. A manual workflow run also builds iPadOS for testers. A missing optional platform build does not block the rest of the draft release.
 
 ## Upstream update monitoring
 
