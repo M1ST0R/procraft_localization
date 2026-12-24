@@ -1,9 +1,9 @@
 # Supply-chain hardening — GitHub Actions and build tools
 
 **Last updated:** 2026-12-24  
-**Applies to:** `main` (Community Language Packs; six workflows). The separate `russian` branch has an outstanding iPad workflow hardening gap, documented below.
+**Applies to:** `main` (Community Language Packs; six workflows).
 
-This document records the current supply-chain controls on `main`. The `russian` edition remains a separate branch and is not merged into `main`; its legacy iPad workflow still needs a separate hardening pass.
+This document records the current supply-chain controls for the maintained Community Language Packs edition.
 
 ## GitHub Actions pinned to immutable commit SHAs
 
@@ -66,15 +66,11 @@ The Windows packaging script pins DXC `v1.9.2609`, verifies the downloaded ZIP u
 
 ## Workflow permissions and credentials
 
-- All six workflows on `main` request `contents: read` at the top level; the tag-only GitHub Release job elevates to `contents: write` for publishing the release.
-- Every checkout step in the six workflows on `main` sets `persist-credentials: false`; the separate Russian Edition iPad workflow still lacks this setting along with the mutable pins listed below.
-- The Russian Android release keystore is available only to owner-triggered push/manual runs on the `russian` branch. Pull requests and other triggers use a debug-signed test APK and do not receive signing secrets.
+- All six workflows on `main` request `contents: read` at the top level. The Release workflow grants `contents: write` only to the `create-tag` job for a validated manual publish and to the GitHub Release job for creating the draft.
+- Every checkout step in the six workflows on `main` sets `persist-credentials: false`.
+- Android signing secrets are validated only for actual tag/publish runs and are not passed to PR or test-build preparation. APK and macOS packaging steps receive signing secrets only when `publish` is true.
 - Android APK and Desktop build workflows cancel superseded branch runs. iPad and Release cancel only superseded pull-request validations; tag and manual Release runs are not cancelled. CI and the upstream monitor do not cancel in-progress runs.
-- Android APK, Desktop, iPad and upstream-monitor test artifacts use 30-day retention where configured. The tag Release workflow creates `SHA256SUMS.txt` and publishes its packages as GitHub Release assets; a manual Release run is a dry-run that leaves workflow artifacts and creates no release.
-
-## Russian Edition workflow gap
-
-The `russian` branch has four workflows, but its `.github/workflows/ipad.yml` still uses mutable references: `actions/checkout@v4`, `dtolnay/rust-toolchain@master`, `Swatinem/rust-cache@v2` and `actions/upload-artifact@v4`. That workflow is not covered by the immutable-pin guarantee above. Update those pins and set `persist-credentials: false` on its checkout steps in a separate change to the Russian Edition branch; do not merge `main` into `russian`.
+- Android APK, Desktop, iPad and upstream-monitor test artifacts use 30-day retention where configured. The Release workflow creates `SHA256SUMS.txt` and a Draft GitHub Release for tag pushes or manual `publish` runs; manual `test` runs leave workflow artifacts and create no tag or release.
 ## Gradle Wrapper validation
 
 The Android workflows use `gradle/actions/setup-gradle`. Since Gradle Actions v4, `setup-gradle` performs Gradle Wrapper validation automatically, so the separate standalone wrapper-validation job was removed. The Android build still executes the checked-in wrapper from `android/gradlew`; the distribution URL and SHA-256 are pinned in its wrapper properties.
@@ -96,9 +92,9 @@ These are recorded limitations, not claims of a fully hermetic or reproducible b
 ## Maintenance checklist
 
 1. Resolve each intended GitHub Action release tag to its full commit SHA and review the upstream source before updating it.
-2. Update the same action pin in both `main` and `russian`.
+2. Update the action pin consistently in every workflow on `main` that uses it.
 3. For downloaded tools, update the version, exact URL and SHA-256 together.
 4. Verify hashes against the upstream release metadata before committing.
 5. Keep mutable `master`, `main`, `latest` and `continuous` references out of executable build inputs.
-6. Run CI, Android APK, Desktop and iPad workflows on each edition branch after changing its build tooling.
+6. Run CI, Android APK, Desktop, iPad and Release workflows on `main` after changing build tooling.
 7. Never expose Android signing secrets to pull-request builds or untrusted actors.
