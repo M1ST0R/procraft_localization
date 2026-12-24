@@ -85,6 +85,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned 2026-11-15
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -113,6 +115,8 @@ jobs:
       nightly: ${{ steps.v.outputs.nightly }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stock-quick-looks
@@ -234,6 +238,8 @@ jobs:
       DIST: ${{ github.workspace }}/dist
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stock-quick-looks
@@ -270,10 +276,17 @@ jobs:
           PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
         run: ./packaging/windows/package.ps1
 
-      - name: Install nfpm
+      - name: Install verified nfpm (Linux x86_64)
         if: runner.os == 'Linux'
         run: |
-          curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.47.0/nfpm_2.47.0_Linux_x86_64.tar.gz | tar -xz -C "$RUNNER_TEMP" nfpm
+          NFPM_VERSION="2.49.0"
+          NFPM_SHA256="2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7"
+          NFPM_ARCHIVE="$RUNNER_TEMP/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+            --output "$NFPM_ARCHIVE"
+          printf '%s  %s\n' "$NFPM_SHA256" "$NFPM_ARCHIVE" | sha256sum --check -
+          tar -xzf "$NFPM_ARCHIVE" -C "$RUNNER_TEMP" nfpm
           sudo install -m755 "$RUNNER_TEMP/nfpm" /usr/local/bin/nfpm
           sudo apt-get update >/dev/null
           # WebKitGTK's headers for the web view library
@@ -308,6 +321,8 @@ jobs:
       DIST: ${{ github.workspace }}/dist
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stock-quick-looks
@@ -372,6 +387,8 @@ jobs:
       DIST: ${{ github.workspace }}/dist
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stock-quick-looks
@@ -453,6 +470,8 @@ jobs:
       DIST: ${{ github.workspace }}/dist
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stock-quick-looks
@@ -510,6 +529,8 @@ jobs:
       DIST: ${{ github.workspace }}/dist
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stock-quick-looks
@@ -530,9 +551,16 @@ jobs:
         with:
           key: release-desktop-linux-aarch64
 
-      - name: Install nfpm
+      - name: Install verified nfpm (Linux aarch64)
         run: |
-          curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.47.0/nfpm_2.47.0_Linux_arm64.tar.gz | tar -xz -C "$RUNNER_TEMP" nfpm
+          NFPM_VERSION="2.49.0"
+          NFPM_SHA256="d4eee71839e92c68cbd3b101640bad32d2856fc551acae0635be9118e48c9d9c"
+          NFPM_ARCHIVE="$RUNNER_TEMP/nfpm_${NFPM_VERSION}_Linux_arm64.tar.gz"
+          curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_arm64.tar.gz" \
+            --output "$NFPM_ARCHIVE"
+          printf '%s  %s\n' "$NFPM_SHA256" "$NFPM_ARCHIVE" | sha256sum --check -
+          tar -xzf "$NFPM_ARCHIVE" -C "$RUNNER_TEMP" nfpm
           sudo install -m755 "$RUNNER_TEMP/nfpm" /usr/local/bin/nfpm
           sudo apt-get update >/dev/null
           # WebKitGTK's headers for the web view library
@@ -575,6 +603,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: ${{ needs.apk.outputs.nightly == 'true' }}
         with:
+          persist-credentials: false
           fetch-depth: 0
           filter: tree:0
 
