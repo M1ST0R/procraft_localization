@@ -77,9 +77,6 @@ for revision in 1 2 98; do
   tag="v$local_version"
   good "local revision $tag" tag "$tag" "version=$local_version" "title=$tag" "prerelease=true" "nightly=false" "version_code=$(version_code_for "$local_version")"
 done
-nightly_tag="v$core-2-nightly.20261205.1"
-nightly_version="${nightly_tag#v}"
-good "local revision nightly $nightly_tag" tag "$nightly_tag" "version=$nightly_version" "title=ProCraft $nightly_tag (nightly)" "prerelease=true" "nightly=true" "version_code=$(version_code_for "$nightly_version")"
 # A run by hand: a test build at gradle.properties' version.
 good "test build" branch main "version=$v" "title=v$v" "prerelease=false" "nightly=false" "version_code=$(version_code_for "$v")"
 good "test build of a branch" branch some-branch "version=$v" "title=v$v" "prerelease=false" "nightly=false" "version_code=$(version_code_for "$v")"
@@ -90,7 +87,7 @@ for t in "v$v-nightly.20261205.1" "v$v-nightly.20261205.2" "v$v-nightly.20261205
   good "legacy nightly $t" tag "$t" "version=$nightly_version" "title=ProCraft $t (nightly)" "prerelease=true" "nightly=true" "version_code=$(version_code_for "$nightly_version")"
 done
 # Tags outside the revision scheme, invalid revisions and malformed nightlies must be rejected.
-for t in "$v" "v$core-99" "v$core-0" "v$core-01" "v$core-99" "v$core-100" "v$core-1-test" "v$core-2-Nightly.20261205.1" \
+for t in "$v" "v$core-99" "v$core-0" "v$core-01" "v$core-99" "v$core-100" "v$core-1-test" "v$core-2-Nightly.20261205.1" "v$core-2-nightly.20261205.1" \
   "v$v.1" "v${v}x" "v$v-test.20261205.1" "v$v-Nightly.20261205.1" "v$v-nightly" \
   "v$v-nightly." "v$v-nightly.20261205" "v$v-nightly.20261205." "v$v-nightly.2026125.1" \
   "v$v-nightly.202612051.1" "v$v-nightly.20261305.1" "v$v-nightly.20261200.1" "v$v-nightly.20261232.1" \
