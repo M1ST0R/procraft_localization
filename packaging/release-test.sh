@@ -69,14 +69,14 @@ core="${v%%-*}"
 # Preserve the exact upstream version tag for compatibility; local releases use numeric revisions.
 tag_prerelease=false
 [[ "$v" == *-* ]] && tag_prerelease=true
-good "upstream version tag v$v" tag "v$v" "version=$v" "title=v$v" "prerelease=$tag_prerelease" "nightly=false" "version_code=$(version_code_for "$v")"
+good "upstream version tag v$v" tag "v$v" "version=$v" "title=ProCraft Localized — v$v" "prerelease=$tag_prerelease" "nightly=false" "version_code=$(version_code_for "$v")"
 # Stable release follows the local prerelease series and occupies slot 99.
-good "stable tag v$core" tag "v$core" "version=$core" "title=v$core" "prerelease=false" "nightly=false" "version_code=$(version_code_for "$core")"
+good "stable tag v$core" tag "v$core" "version=$core" "title=ProCraft Localized — v$core" "prerelease=false" "nightly=false" "version_code=$(version_code_for "$core")"
 # Local revisions occupy prerelease slots 1..98; stable release is slot 99.
 for revision in 1 2 98; do
   local_version="$core-$revision"
   tag="v$local_version"
-  good "local revision $tag" tag "$tag" "version=$local_version" "title=$tag" "prerelease=true" "nightly=false" "version_code=$(version_code_for "$local_version")"
+  good "local revision $tag" tag "$tag" "version=$local_version" "title=ProCraft Localized — $tag" "prerelease=true" "nightly=false" "version_code=$(version_code_for "$local_version")"
 done
 # A run by hand: a test build at gradle.properties' version.
 good "test build" branch main "version=$v" "title=v$v" "prerelease=false" "nightly=false" "version_code=$(version_code_for "$v")"
@@ -85,7 +85,7 @@ good "test build of a branch" branch some-branch "version=$v" "title=v$v" "prere
 for t in "v$v-nightly.20261205.1" "v$v-nightly.20261205.2" "v$v-nightly.20261205.12" "v$v-nightly.20261231.3" \
   "v$v-nightly.20270101.1" "v$v-nightly.20261130.1"; do
   nightly_version="${t#v}"
-  good "legacy nightly $t" tag "$t" "version=$nightly_version" "title=ProCraft $t (nightly)" "prerelease=true" "nightly=true" "version_code=$(version_code_for "$nightly_version")"
+  good "legacy nightly $t" tag "$t" "version=$nightly_version" "title=ProCraft Localized — $t (nightly)" "prerelease=true" "nightly=true" "version_code=$(version_code_for "$nightly_version")"
 done
 # Tags outside the revision scheme, invalid revisions and malformed nightlies must be rejected.
 for t in "$v" "v$core-99" "v$core-0" "v$core-01" "v$core-99" "v$core-100" "v$core-1-test" "v$core-2-Nightly.20261205.1" "v$core-2-nightly.20261205.1" \
@@ -168,9 +168,13 @@ python3 "$HERE/create-release-notes.py" \
   --repo-url https://github.com/owner/repo \
   --dist "$notes_tmp/dist" \
   --changelog "$notes_tmp/changelog.md" \
+  --channel beta \
   --output "$notes_tmp/notes.md" || failed=1
 for expected in \
-  "## 🎨 ProCraft RU — v0.0.9-1" \
+  "# ProCraft Localized — v0.0.9-1" \
+  "Language Pack Manager" \
+  "Japanese packs" \
+  "Beta / pre-release" \
   "Test change (#1)" \
   "procraft-0.0.9-1-windows-x64.msi" \
   "procraft-0.0.9-1-linux-x86_64.AppImage" \
