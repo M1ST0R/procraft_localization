@@ -2,7 +2,7 @@
 # Checks composite version naming, beta/stable channels and release notes.
 # Run it from anywhere in a checkout: bash packaging/release-test.sh
 set -uo pipefail
-HERE="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 v="$(sed -n 's/^procraft\.version=//p' "$HERE/../android/gradle.properties" | tr -d '\r' | head -n 1)"
 out="$(mktemp)"
 repo="$(mktemp -d)"
@@ -14,7 +14,7 @@ version_code=1000123
 
 names() {
   : >"$out"
-  GITHUB_REF_TYPE="$1" GITHUB_REF_NAME="$2" GITHUB_RUN_NUMBER="$run_number" "$BASH" "$HERE/release-name.sh" "$out" "\${3:-}" >/dev/null
+  GITHUB_REF_TYPE="$1" GITHUB_REF_NAME="$2" GITHUB_RUN_NUMBER="$run_number" "$BASH" "$HERE/release-name.sh" "$out" "${3:-}" >/dev/null
 }
 expect() {
   local what="$1"
