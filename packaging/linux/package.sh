@@ -44,7 +44,7 @@ case "$EDITION" in
 esac
 BASENAME="$PKG_NAME-$VERSION-linux-$ARCH"
 has() { case " $FORMATS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
-echo "==> ProCraft $VERSION for Linux $ARCH ($FORMATS)"
+echo "==> ProCraft Localized $VERSION for Linux $ARCH ($FORMATS)"
 
 if [ "$SKIP_BUILD" = 0 ]; then
   pkg-config --exists webkit2gtk-4.1 || { echo "error: WebKitGTK's headers missing (libwebkit2gtk-4.1-dev)" >&2; exit 1; }
