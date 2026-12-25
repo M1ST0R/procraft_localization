@@ -1,1 +1,1 @@
-ProCraft painting with Russian localization, community language packs and a built-in language manager
+ProCraft Localized painting with Russian UI and community language packs
