@@ -11,6 +11,9 @@ fail() { echo "::error::$1"; exit 1; }
 VERSION_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)_(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta)?$'
 listed="$(sed -n 's/^procraft\.version=//p' "$ROOT/android/gradle.properties" | tr -d '\r' | head -n 1)"
 [[ "$listed" =~ $VERSION_RE ]] || fail "gradle.properties procraft.version=$listed must use <upstream>_<localized>, e.g. 0.0.9_0.0.1"
+local_listed="$(sed -n 's/^version = "\\([^"]*\\)"/\\1/p' "$ROOT/Cargo.toml" | head -n 1)"
+[[ -n "$local_listed" && "${listed#*_}" == "$local_listed" ]] ||
+  fail "Cargo.toml workspace version ($local_listed) must match the localized component in procraft.version ($listed)"
 
 version=""
 title=""
@@ -22,11 +25,14 @@ if [[ "${GITHUB_REF_TYPE:-}" == tag ]]; then
   [[ "$tag" == v* ]] || fail "release tag must start with v"
   version="${tag#v}"
   [[ "$version" =~ $VERSION_RE ]] || fail "tag $tag must be v<upstream>_<localized>[-beta]"
+  version_base="${version%-beta}"
+  [[ "$version_base" == "$listed" ]] || fail "tag $tag does not match source version $listed in android/gradle.properties"
   if [[ "$version" == *-beta ]]; then prerelease=true; fi
   title="ProCraft Localized — $tag"
 elif [[ -n "$REQUESTED_VERSION" ]]; then
   version="$REQUESTED_VERSION"
   [[ "$version" =~ $VERSION_RE ]] || fail "version '$version' must look like 0.0.9_0.0.1"
+  [[ "$version" == "$listed" ]] || fail "requested version $version does not match android/gradle.properties ($listed)"
   title="ProCraft Localized — $version (test build)"
 else
   version="$listed"
