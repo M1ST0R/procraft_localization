@@ -9,7 +9,7 @@ repo="$(mktemp -d)"
 notes_tmp="$(mktemp -d)"
 trap 'rm -rf "$out" "$repo" "$notes_tmp"' EXIT
 failed=0
-run_number=123
+run_number=1000123
 
 names() {
   : >"$out"
