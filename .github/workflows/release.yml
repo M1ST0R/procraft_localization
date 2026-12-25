@@ -48,11 +48,10 @@
 # testers between releases, in place of the hand-run test builds below. None is ever deleted.
 # packaging/release-name.sh checks the tag (packaging/release-test.sh tests it and the notes).
 #
-# A manual run (Actions › Release › Run workflow) offers two modes:
+# A manual run (Actions › Build and Release › Run workflow) offers two modes:
 #   - test: build test artifacts at procraft.version; create no tag or release.
-#   - publish: from main, optionally enter a local revision (1..98); otherwise the next unused
-#     v<upstream-version>-<revision> tag is selected automatically; after required builds pass, the
-#     tag and a published GitHub pre-release are created in the same run. Example: v0.0.9-1, then v0.0.9-2.
+#   - publish: choose beta (the next unused v<version>-<revision> tag) or stable (v<version>).
+#     The selected channel determines GitHub's pre-release flag; the release is published after builds.
 # GITHUB_TOKEN-created tags do not need to trigger a second workflow.
 # A tag pushed directly still follows the same release path. Manual runs also sign a separate iPad
 # test artifact when the IOS_* secrets exist; that signed artifact is never attached to a release.
