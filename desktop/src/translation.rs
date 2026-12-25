@@ -1587,7 +1587,6 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Could not delete pack." => "Не удалось удалить языковой пакет.",
         "Could not create the pack." => "Не удалось создать языковой пакет.",
         "Refresh" => "Обновить",
-        _ => source,
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help." => {
             "\n\nПерепробованы все графические системы. Попробуйте обновить графический драйвер."
         }
@@ -3501,6 +3500,7 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Zoom in or out" => "Изменить масштаб",
         "Zoom out" => "Уменьшить",
         "Zzzap" => "Зззап",
+        _ => source,
     };
     if translated != source {
         Cow::Borrowed(translated)
