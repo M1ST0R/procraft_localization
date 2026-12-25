@@ -11,7 +11,7 @@ fail() { echo "::error::$1"; exit 1; }
 VERSION_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)_(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta)?$'
 listed="$(sed -n 's/^procraft\.version=//p' "$ROOT/android/gradle.properties" | tr -d '\r' | head -n 1)"
 [[ "$listed" =~ $VERSION_RE ]] || fail "gradle.properties procraft.version=$listed must use <upstream>_<localized>, e.g. 0.0.9_0.0.1"
-local_listed="$(sed -n 's/^version = "\\([^"]*\\)"/\\1/p' "$ROOT/Cargo.toml" | head -n 1)"
+local_listed="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)"
 [[ -n "$local_listed" && "${listed#*_}" == "$local_listed" ]] ||
   fail "Cargo.toml workspace version ($local_listed) must match the localized component in procraft.version ($listed)"
 
