@@ -15,9 +15,9 @@ mod korean;
 mod malay;
 mod marathi;
 mod polish;
+mod punjabi;
 #[cfg(target_os = "ios")]
 mod russian;
-mod punjabi;
 mod simplified_chinese;
 mod spanish;
 mod swahili;
@@ -587,7 +587,10 @@ mod tests {
             .collect();
         let every: BTreeSet<_> = CATALOGS.iter().map(|(locale, _)| Some(*locale)).collect();
         assert_eq!(picked, every);
-        assert!(choices.iter().any(|choice| choice.tag == "ru"), "Russian is available through the localized overlay or the iPadOS catalog");
+        assert!(
+            choices.iter().any(|choice| choice.tag == "ru"),
+            "Russian is available through the localized overlay or the iPadOS catalog"
+        );
         assert!(catalogs(&[language_tag("en")], CATALOGS).next().is_none());
     }
 

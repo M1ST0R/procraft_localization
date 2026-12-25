@@ -117,7 +117,11 @@ mod tests {
     #[test]
     fn each_language_choice_names_the_brushes_in_itself() {
         let choices = super::super::language_choices();
-        let offered: BTreeSet<_> = choices.iter().map(|c| c.tag.as_str()).filter(|tag| *tag != "en" && (cfg!(target_os = "ios") || *tag != "ru")).collect();
+        let offered: BTreeSet<_> = choices
+            .iter()
+            .map(|c| c.tag.as_str())
+            .filter(|tag| *tag != "en" && (cfg!(target_os = "ios") || *tag != "ru"))
+            .collect();
         let catalogs: BTreeSet<_> = CATALOGS.iter().map(|(locale, _)| *locale).collect();
         assert_eq!(offered, catalogs);
         for choice in &choices {

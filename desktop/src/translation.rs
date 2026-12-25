@@ -1588,24 +1588,42 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Could not create the pack." => "Не удалось создать языковой пакет.",
         "Refresh" => "Обновить",
         _ => source,
-        "\n\nEach graphics backend has been tried. Updating the graphics driver may help." => "\n\nПерепробованы все графические системы. Попробуйте обновить графический драйвер.",
-        "\n\nIt was the tablet's driver. ProCraft now starts without the driver's WinTab until it is updated: the pen's pressure comes through Windows Ink, if the tablet's settings have it on." => "\n\nЭто был драйвер планшета. ProCraft теперь запускается без драйвера WinTab до тех пор, пока он не будет обновлен: давление ручки поступает через Windows Ink, если в настройках планшета это включено.",
-        "\n\nStart it again to try another graphics backend." => "\n\nПерезапустите ProCraft, чтобы попробовать другую графическую систему.",
-        "“{0}” can't be changed while a layer in it is hidden." => "Нельзя изменить \"{0}\", пока один из слоёв внутри скрыт.",
-        "“{0}” can't be changed while another layer is shown alone." => "Нельзя изменить \"{0}\", пока другой слой открыт в режиме соло.",
+        "\n\nEach graphics backend has been tried. Updating the graphics driver may help." => {
+            "\n\nПерепробованы все графические системы. Попробуйте обновить графический драйвер."
+        }
+        "\n\nIt was the tablet's driver. ProCraft now starts without the driver's WinTab until it is updated: the pen's pressure comes through Windows Ink, if the tablet's settings have it on." => {
+            "\n\nЭто был драйвер планшета. ProCraft теперь запускается без драйвера WinTab до тех пор, пока он не будет обновлен: давление ручки поступает через Windows Ink, если в настройках планшета это включено."
+        }
+        "\n\nStart it again to try another graphics backend." => {
+            "\n\nПерезапустите ProCraft, чтобы попробовать другую графическую систему."
+        }
+        "“{0}” can't be changed while a layer in it is hidden." => {
+            "Нельзя изменить \"{0}\", пока один из слоёв внутри скрыт."
+        }
+        "“{0}” can't be changed while another layer is shown alone." => {
+            "Нельзя изменить \"{0}\", пока другой слой открыт в режиме соло."
+        }
         "“{0}” can't be changed while it is hidden." => "Нельзя изменить \"{0}\", пока этот элемент скрыт.",
         "“{0}” can't be changed while it is locked." => "Нельзя изменить \"{0}\", пока этот элемент заблокирован.",
         "“{0}” can't be changed while its group is hidden." => "Нельзя изменить \"{0}\", пока его группа скрыта.",
         "“{0}” can't be changed while its layer is hidden." => "Нельзя изменить \"{0}\", пока его слой скрыт.",
-        "“{0}” can't be liquified while its alpha is locked." => "Нельзя применить пластику к \"{0}\", пока альфа-канал заблокирован.",
+        "“{0}” can't be liquified while its alpha is locked." => {
+            "Нельзя применить пластику к \"{0}\", пока альфа-канал заблокирован."
+        }
         "“{0}” can't be painted while it is hidden." => "Нельзя рисовать на \"{0}\", пока слой скрыт.",
         "“{0}” can't be painted while it is locked." => "Нельзя рисовать на \"{0}\", пока слой заблокирован.",
-        "“{0}” couldn't be put where you can get it back, so it was kept. Deleting it for good can't be undone." => "Не удалось переместить «{0}» туда, откуда это можно вернуть, поэтому ничего не удалено. Удаление навсегда нельзя отменить.",
+        "“{0}” couldn't be put where you can get it back, so it was kept. Deleting it for good can't be undone." => {
+            "Не удалось переместить «{0}» туда, откуда это можно вернуть, поэтому ничего не удалено. Удаление навсегда нельзя отменить."
+        }
         "“{0}” goes, and its settings with it." => "\"{0}\" будет удалён вместе с настройками.",
         "“{0}” holds no layers to change." => "В \"{0}\" нет слоёв для изменения.",
-        "“{0}” is a group: choose one of its layers to paint on." => "\"{0}\" - группа. Выберите внутри неё слой для рисования.",
+        "“{0}” is a group: choose one of its layers to paint on." => {
+            "\"{0}\" - группа. Выберите внутри неё слой для рисования."
+        }
         "“{0}” is a group: choose one of the layers in it." => "\"{0}\" - группа. Выберите один из её слоёв.",
-        "“{0}” is on every mesh of this texture set." => "\"{0}\" используется на всех сетках этого набора текстур.",
+        "“{0}” is on every mesh of this texture set." => {
+            "\"{0}\" используется на всех сетках этого набора текстур."
+        }
         "{0} (Inverted)" => "{0} (инвертировано)",
         "{0} {1}" => "{0} {1}",
         "{0} {1} was turned off: {2}" => "{0} {1} отключён: {2}",
@@ -1613,10 +1631,16 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "{0} × {1}{2}" => "{0} × {1}{2}",
         "{0} × {1}px" => "{0} × {1} пкс",
         "{0} and {1}" => "{0} и {1}",
-        "{0} and {1} now come as plugins. Your settings are kept: import each plugin and it picks them up." => "{0} и {1} теперь доступны как плагины. Импортируйте каждый плагин, чтобы он подхватил сохранённые настройки.",
+        "{0} and {1} now come as plugins. Your settings are kept: import each plugin and it picks them up." => {
+            "{0} и {1} теперь доступны как плагины. Импортируйте каждый плагин, чтобы он подхватил сохранённые настройки."
+        }
         "{0} artworks" => "Работ: {0}",
-        "{0} asks to use the internet. To let it, turn on Network on its card in Plugins." => "{0} просит использовать интернет. Чтобы разрешить это, включите Сеть на своей карте в Плагины.",
-        "{0} brushes imported, {1} drawn by the built-in reader." => "Импортировано кистей: {0}. Из них встроенным модулем отрисовано: {1}.",
+        "{0} asks to use the internet. To let it, turn on Network on its card in Plugins." => {
+            "{0} просит использовать интернет. Чтобы разрешить это, включите Сеть на своей карте в Плагины."
+        }
+        "{0} brushes imported, {1} drawn by the built-in reader." => {
+            "Импортировано кистей: {0}. Из них встроенным модулем отрисовано: {1}."
+        }
         "{0} brushes imported." => "Импортировано кистей: {0}.",
         "{0} bytes for {1} × {2} pixels" => "{0} байт для {1} × {2} пикселей",
         "{0} couldn't be begun" => "Не удалось начать: {0}",
@@ -1634,29 +1658,45 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "{0} downloads" => "Загрузок: {0}",
         "{0} Dual" => "{0} (второй наконечник кисти)",
         "{0} files couldn't be imported." => "Не удалось импортировать {0} файлов.",
-        "{0} frames of the time-lapse can't be read on this computer: the one before each shows in its place." => "Не удалось прочитать кадры таймлапса на этом компьютере ({0}). Вместо каждого показан предыдущий кадр.",
-        "{0} frames of the time-lapse can't be read on this device: the one before each shows in its place." => "Не удалось прочитать кадры таймлапса на этом устройстве ({0}). Вместо каждого показан предыдущий кадр.",
-        "{0} frames recorded. Made: {1}, {2} s, {3} x {4}, {5} bytes. " => "Записано кадров: {0}. Создано: {1}, {2} с, {3} × {4}, {5} байт. ",
+        "{0} frames of the time-lapse can't be read on this computer: the one before each shows in its place." => {
+            "Не удалось прочитать кадры таймлапса на этом компьютере ({0}). Вместо каждого показан предыдущий кадр."
+        }
+        "{0} frames of the time-lapse can't be read on this device: the one before each shows in its place." => {
+            "Не удалось прочитать кадры таймлапса на этом устройстве ({0}). Вместо каждого показан предыдущий кадр."
+        }
+        "{0} frames recorded. Made: {1}, {2} s, {3} x {4}, {5} bytes. " => {
+            "Записано кадров: {0}. Создано: {1}, {2} с, {3} × {4}, {5} байт. "
+        }
         "{0} frames.\n" => "Кадров: {0}.\n",
         "{0} hours ago" => "Часов назад: {0}",
         "{0} is there already" => "Уже существует: {0}",
         "{0} isn't a file's name" => "\"{0}\" не является именем файла",
         "{0} isn't a folder" => "\"{0}\" не является папкой",
         "{0} isn't there" => "Не найдено: {0}",
-        "{0} items couldn't be put where you can get them back, so they were kept. Deleting them for good can't be undone." => "Не удалось переместить объекты ({0}) туда, откуда их можно вернуть, поэтому они сохранены. Удаление навсегда нельзя отменить.",
-        "{0} Its brushes came in with the built-in reader instead, so they may look a little different. {1} is still on." => "{0} Кисти загружены встроенным модулем и могут выглядеть иначе. {1} по-прежнему включён.",
+        "{0} items couldn't be put where you can get them back, so they were kept. Deleting them for good can't be undone." => {
+            "Не удалось переместить объекты ({0}) туда, откуда их можно вернуть, поэтому они сохранены. Удаление навсегда нельзя отменить."
+        }
+        "{0} Its brushes came in with the built-in reader instead, so they may look a little different. {1} is still on." => {
+            "{0} Кисти загружены встроенным модулем и могут выглядеть иначе. {1} по-прежнему включён."
+        }
         "{0} MB" => "{0} МБ",
         "{0} minutes ago" => "Минут назад: {0}",
         "{0} months ago" => "{0} мес. назад",
-        "{0} now comes as a plugin. Your setting is kept: import the plugin and it picks it up." => "{0} теперь доступен как плагин. Импортируйте его, чтобы он подхватил сохранённую настройку.",
-        "{0} of {1} artworks couldn't be exported and were left out." => "Экспортировано не всё: не удалось сохранить работы ({0} из {1}).",
+        "{0} now comes as a plugin. Your setting is kept: import the plugin and it picks it up." => {
+            "{0} теперь доступен как плагин. Импортируйте его, чтобы он подхватил сохранённую настройку."
+        }
+        "{0} of {1} artworks couldn't be exported and were left out." => {
+            "Экспортировано не всё: не удалось сохранить работы ({0} из {1})."
+        }
         "{0} of {1} from the gallery" => "{0} из {1} в галерее",
         "{0} plugins have an update." => "Плагинов с обновлениями: {0}.",
         "{0} plugins updated." => "Обновлено плагинов: {0}.",
         "{0} saved to Gallery" => "Сохранено в галерее: {0}",
         "{0} seconds ago" => "Секунд назад: {0}",
         "{0} stopped. {1}" => "Работа {0} остановлена. {1}",
-        "{0} stopped. {1} Turn it on again in Actions › Plugins." => "{0} остановлен. {1} Включите его снова в разделе Действия › Плагины.",
+        "{0} stopped. {1} Turn it on again in Actions › Plugins." => {
+            "{0} остановлен. {1} Включите его снова в разделе Действия › Плагины."
+        }
         "{0} to {1}" => "от {0} до {1}",
         "{0} took too long" => "{0}: превышено время выполнения",
         "{0} took too long with this file." => "{0}: превышено время обработки файла.",
@@ -1679,10 +1719,14 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "{0}px" => "{0} пкс",
         "{0}s" => "{0} с",
         "{name} copy" => "{name} (копия)",
-        "1 brush imported, {0} drawn by the built-in reader." => "Импортирована 1 кисть. Из них встроенным модулем отрисовано: {0}.",
+        "1 brush imported, {0} drawn by the built-in reader." => {
+            "Импортирована 1 кисть. Из них встроенным модулем отрисовано: {0}."
+        }
         "1 brush imported." => "Импортирована 1 кисть.",
         "1 download" => "1 загрузка",
-        "1 of {0} artworks couldn't be exported and was left out." => "Экспортировано не всё: не удалось сохранить 1 работу из {0}.",
+        "1 of {0} artworks couldn't be exported and was left out." => {
+            "Экспортировано не всё: не удалось сохранить 1 работу из {0}."
+        }
         "1 plugin has an update." => "Есть обновление для 1 плагина.",
         "1 plugin updated." => "Обновлён 1 плагин.",
         "1 update" => "1 обновление",
@@ -1693,28 +1737,48 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "4B Compressed" => "4B Сжатый уголь",
         "6B Compressed" => "6B Сжатый уголь",
         "A brush file couldn't be read." => "Не удалось прочитать файл кисти.",
-        "A brush that comes with the app can't be combined. Duplicate it first." => "Кисть, которая поставляется с приложением, не может быть объединена. Сначала дублируйте ее.",
-        "A colour triangle in Classic, colour labels on layers and ColorDrop tools, each with a switch of its own." => "Цветовой треугольник в режиме «Классика», цветовые метки слоёв и инструменты ColorDrop — каждая функция включается отдельно.",
-        "A combined brush can't take another one. Uncombine it first." => "К паре кистей нельзя добавить третью. Сначала разделите пару.",
+        "A brush that comes with the app can't be combined. Duplicate it first." => {
+            "Кисть, которая поставляется с приложением, не может быть объединена. Сначала дублируйте ее."
+        }
+        "A colour triangle in Classic, colour labels on layers and ColorDrop tools, each with a switch of its own." => {
+            "Цветовой треугольник в режиме «Классика», цветовые метки слоёв и инструменты ColorDrop — каждая функция включается отдельно."
+        }
+        "A combined brush can't take another one. Uncombine it first." => {
+            "К паре кистей нельзя добавить третью. Сначала разделите пару."
+        }
         "a day ago" => "день назад",
         "a few seconds ago" => "несколько секунд назад",
         "A file couldn't be imported." => "Не удалось импортировать файл.",
-        "A GitHub repository (owner/name or its address), or the https address of a plugin file." => "Репозиторий GitHub (owner/name или его адрес) или https-адрес файла плагина.",
+        "A GitHub repository (owner/name or its address), or the https address of a plugin file." => {
+            "Репозиторий GitHub (owner/name или его адрес) или https-адрес файла плагина."
+        }
         "a minute ago" => "минуту назад",
         "A model can have four lights at most." => "Для модели доступно не больше четырёх источников света.",
         "a moment ago" => "только что",
         "a month ago" => "месяц назад",
         "A new library couldn't be made." => "Не удалось создать библиотеку.",
         "A newer version of this plugin is already imported." => "Уже импортирована более новая версия этого плагина.",
-        "A picked layer's opacity changed sets every picked layer's." => "Изменение прозрачности выбранного слоя устанавливает прозрачность всех выбранных слоев.",
+        "A picked layer's opacity changed sets every picked layer's." => {
+            "Изменение прозрачности выбранного слоя устанавливает прозрачность всех выбранных слоев."
+        }
         "A plugin already here takes this one's place." => "Вместо этого используется уже установленный плагин.",
         "A plugin stopped. {0}" => "Плагин остановлен. {0}",
         "a plugin's {0}" => "плагин: {0}",
-        "A plugin's folder can't be reached. Pick the folder again on the plugin's card to keep using it." => "Папка плагина недоступна. Выберите её заново в карточке плагина, чтобы продолжить работу.",
-        "A quick pinch leaves the canvas's size as it is, rather than fitting it." => "Быстрое прижатие оставляет размер холста таким, как он есть, а не изменяет его.",
-        "A ring of your recent colours and brushes that opens where the pen is: set a pen button to Pop-up palette in Prefs, Pen buttons, then tap a colour or a brush to take it." => "Кольцо последних цветов и кистей открывается рядом с пером. Назначьте кнопку пера на «Всплывающую палитру» в разделе «Кнопки пера», затем коснитесь цвета или кисти, чтобы выбрать их.",
-        "A touch on the canvas with a panel open paints at once and leaves the panel up." => "Прикосновение к холсту с панелью открывает краски сразу и оставляет панели вверх.",
-        "A two-finger gesture leaves the canvas's turn as it is." => "Жест двумя пальцами оставляет поворот холста таким, как он есть.",
+        "A plugin's folder can't be reached. Pick the folder again on the plugin's card to keep using it." => {
+            "Папка плагина недоступна. Выберите её заново в карточке плагина, чтобы продолжить работу."
+        }
+        "A quick pinch leaves the canvas's size as it is, rather than fitting it." => {
+            "Быстрое прижатие оставляет размер холста таким, как он есть, а не изменяет его."
+        }
+        "A ring of your recent colours and brushes that opens where the pen is: set a pen button to Pop-up palette in Prefs, Pen buttons, then tap a colour or a brush to take it." => {
+            "Кольцо последних цветов и кистей открывается рядом с пером. Назначьте кнопку пера на «Всплывающую палитру» в разделе «Кнопки пера», затем коснитесь цвета или кисти, чтобы выбрать их."
+        }
+        "A touch on the canvas with a panel open paints at once and leaves the panel up." => {
+            "Прикосновение к холсту с панелью открывает краски сразу и оставляет панели вверх."
+        }
+        "A two-finger gesture leaves the canvas's turn as it is." => {
+            "Жест двумя пальцами оставляет поворот холста таким, как он есть."
+        }
         "A video can't be placed on a model." => "Видео нельзя поместить на модель.",
         "a year ago" => "год назад",
         "Aberdeen" => "Aberdeen",
@@ -1741,15 +1805,21 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "AM" => "ДП",
         "Amber Cove" => "Янтарная бухта",
         "an hour ago" => "час назад",
-        "An in-between goes between two frames of one layer each, with something drawn." => "Промежуточный кадр можно вставить между двумя кадрами, если в каждом есть один непустой слой.",
+        "An in-between goes between two frames of one layer each, with something drawn." => {
+            "Промежуточный кадр можно вставить между двумя кадрами, если в каждом есть один непустой слой."
+        }
         "Andromeda" => "Андромеда",
         "animated {0}" => "анимация {0}",
         "Animated rotate" => "Анимация вращения",
         "Animated swing" => "Анимация качания",
         "Animation" => "Анимация",
         "Animation duration" => "Длительность анимации",
-        "Another import or an export is still under way. Try again once it has finished." => "Импорт или экспорт уже выполняется. Дождитесь его завершения и повторите попытку.",
-        "Another plugin already holds a setting this one needs." => "Нужный этому плагину параметр уже занят другим плагином.",
+        "Another import or an export is still under way. Try again once it has finished." => {
+            "Импорт или экспорт уже выполняется. Дождитесь его завершения и повторите попытку."
+        }
+        "Another plugin already holds a setting this one needs." => {
+            "Нужный этому плагину параметр уже занят другим плагином."
+        }
         "Another reference window" => "Новое окно референса",
         "Anwen Pencil" => "Карандаш Энвен",
         "Apple Pencil" => "Apple Pencil",
@@ -1762,7 +1832,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Arc" => "Дуга",
         "Arcadia" => "Аркадия",
         "Arctic Golden" => "Арктическое золото",
-        "Are you sure you want to delete these artworks?\nThis cannot be undone." => "Удалить эти произведения?\nЭто действие нельзя отменить.",
+        "Are you sure you want to delete these artworks?\nThis cannot be undone." => {
+            "Удалить эти произведения?\nЭто действие нельзя отменить."
+        }
         "Artist Crayon" => "Художественный восковой мелок",
         "Artworks" => "Работы",
         "Artworks and models" => "Работы и модели",
@@ -1907,7 +1979,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Collapsed" => "Свёрнуто",
         "color patterns" => "цветовые модели",
         "Color profiles" => "Цветовые профили",
-        "ColorDrop measures what it fills on every layer seen." => "ColorDrop измеряет, что оно заполняет на каждом видном слое.",
+        "ColorDrop measures what it fills on every layer seen." => {
+            "ColorDrop измеряет, что оно заполняет на каждом видном слое."
+        }
         "Colour tools" => "Инструменты цвета",
         "Colours" => "Цвета",
         "combine down" => "сгруппировать с нижним",
@@ -1916,7 +1990,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Community plugins" => "Плагины сообщества",
         "Concrete Block" => "Бетонный блок",
         "Confetti" => "Конфетти",
-        "Copied to paste here: the system clipboard didn't take the picture." => "Изображение скопировано для вставки в ProCraft. Системный буфер обмена его не принял.",
+        "Copied to paste here: the system clipboard didn't take the picture." => {
+            "Изображение скопировано для вставки в ProCraft. Системный буфер обмена его не принял."
+        }
         "Copperwing" => "Медное крыло",
         "Copy link" => "Скопировать ссылку",
         "Copy the canvas" => "Копировать холст",
@@ -1935,11 +2011,17 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "couldn't be kept" => "не могла быть сохранена",
         "couldn't be shared" => "нельзя поделиться",
         "Couldn't check for updates." => "Не удалось проверить обновления.",
-        "Couldn't connect. Check your internet connection." => "Не удалось подключиться. Проверьте подключение к интернету.",
+        "Couldn't connect. Check your internet connection." => {
+            "Не удалось подключиться. Проверьте подключение к интернету."
+        }
         "Couldn't import the file" => "Не удалось импортировать файл",
         "Couldn't reach the plugin list." => "Не удалось получить список плагинов.",
-        "Couldn't reach the plugin list. This is the list from {0}." => "Не удалось получить список плагинов. Это список от {0}.",
-        "Couldn't reach the plugin list. This is the list kept from before." => "Не удалось получить список плагинов. Это ранее сохранённый список.",
+        "Couldn't reach the plugin list. This is the list from {0}." => {
+            "Не удалось получить список плагинов. Это список от {0}."
+        }
+        "Couldn't reach the plugin list. This is the list kept from before." => {
+            "Не удалось получить список плагинов. Это ранее сохранённый список."
+        }
         "Couldn't save to Gallery" => "Не удалось сохранить в галерею",
         "Couldn't save to Gallery without storage access" => "Для сохранения в галерею нужен доступ к хранилищу",
         "Cowslip" => "Подснежник",
@@ -1984,9 +2066,15 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Delete this artwork?" => "Удалить это произведение?",
         "Delete this group?" => "Удалить группу?",
         "Delete this picture?" => "Удалить это изображение?",
-        "Deleted artworks go to the Recycle Bin, where you can get them back." => "Удаленные произведения искусства идут в корзину, где вы можете получить их обратно.",
-        "Deleted artworks go to the trash, where you can get them back." => "Удалённые произведения искусства идут в корзину, где вы можете получить их обратно.",
-        "Deleted artworks go to the Trash, where you can get them back." => "Удалённые работы попадают в корзину, где вы можете получить их обратно.",
+        "Deleted artworks go to the Recycle Bin, where you can get them back." => {
+            "Удаленные произведения искусства идут в корзину, где вы можете получить их обратно."
+        }
+        "Deleted artworks go to the trash, where you can get them back." => {
+            "Удалённые произведения искусства идут в корзину, где вы можете получить их обратно."
+        }
+        "Deleted artworks go to the Trash, where you can get them back." => {
+            "Удалённые работы попадают в корзину, где вы можете получить их обратно."
+        }
         "Deleting" => "Удаление",
         "Deselect" => "Снять выделение",
         "Deselect All" => "Снять выбор",
@@ -1995,10 +2083,14 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Diamonds" => "Бриллианты",
         "Disco" => "Диско",
         "Display" => "Экран",
-        "Display P3 canvases show their brightest colors. Turn off if the bars blur or colors look dull on this screen." => "Холсты Display P3 поддерживают расширенный цветовой охват. Отключите эту функцию, если панели размываются или цвета на экране выглядят тускло.",
+        "Display P3 canvases show their brightest colors. Turn off if the bars blur or colors look dull on this screen." => {
+            "Холсты Display P3 поддерживают расширенный цветовой охват. Отключите эту функцию, если панели размываются или цвета на экране выглядят тускло."
+        }
         "distort transform" => "исказить",
         "Dithering" => "Дизеринг",
-        "Do you want to delete this palette? You can't undo this." => "Хотите ли вы удалить эту палитру? Вы не можете отменить это.",
+        "Do you want to delete this palette? You can't undo this." => {
+            "Хотите ли вы удалить эту палитру? Вы не можете отменить это."
+        }
         "Don't Purge" => "Не удалять",
         "Dot Screen" => "Растр",
         "Double brush" => "Двойная кисть",
@@ -2042,7 +2134,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Export {0}" => "Экспортировать {0}",
         "export card" => "карточка экспорта",
         "export check" => "проверка экспорта",
-        "Export the whole time-lapse, or a 30-second cut of it." => "Экспортировать весь time-lapse, или 30-секундный отрезок от него.",
+        "Export the whole time-lapse, or a 30-second cut of it." => {
+            "Экспортировать весь time-lapse, или 30-секундный отрезок от него."
+        }
         "exporting the model" => "экспорт модели",
         "exporting the textures" => "экспорт текстур",
         "Eyedropper Delay" => "Задержка капельницы",
@@ -2116,7 +2210,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Gallery Recovery" => "Восстановление галереи",
         "Gannet" => "Баклан",
         "Garnet Rose" => "Гранатовый роза",
-        "GitHub has had too many requests from here. Try again in an hour." => "GitHub получил отсюда слишком много запросов. Повторите попытку через час.",
+        "GitHub has had too many requests from here. Try again in an hour." => {
+            "GitHub получил отсюда слишком много запросов. Повторите попытку через час."
+        }
         "Glenbrook" => "Гленбрук",
         "Glossy" => "Глянец",
         "Goldcrest" => "Золотистая шапочка",
@@ -2205,38 +2301,72 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "invert" => "инверсия",
         "Ironwood" => "Железное дерево",
         "Iso" => "ИСО",
-        "It can change your artwork when you tap one of its actions: add layers, name and mark them, set how they show and paint on them, one step undo takes back." => "По нажатию на свои команды плагин может менять работу: добавлять, называть и помечать слои, менять способ их отображения и рисовать на них. Изменения отменяются одним действием.",
-        "It can read and change the settings of brushes it draws, in a studio of its own." => "Плагин может читать и менять настройки кистей, которыми рисует, в своей студии кистей.",
-        "It can read and set the brush's colour, size and opacity, read your recent colours and brushes, and choose a brush." => "Плагин может получать и задавать цвет, размер и непрозрачность кисти, просматривать недавние цвета и кисти и выбирать кисть.",
-        "It can read your artwork: its size, its layers and their pixels." => "Плагин может читать размер работы, её слои и их пиксели.",
-        "It can show a panel of its own when you tap one of its actions." => "Плагин может показывать свою панель при нажатии на одну из своих команд.",
+        "It can change your artwork when you tap one of its actions: add layers, name and mark them, set how they show and paint on them, one step undo takes back." => {
+            "По нажатию на свои команды плагин может менять работу: добавлять, называть и помечать слои, менять способ их отображения и рисовать на них. Изменения отменяются одним действием."
+        }
+        "It can read and change the settings of brushes it draws, in a studio of its own." => {
+            "Плагин может читать и менять настройки кистей, которыми рисует, в своей студии кистей."
+        }
+        "It can read and set the brush's colour, size and opacity, read your recent colours and brushes, and choose a brush." => {
+            "Плагин может получать и задавать цвет, размер и непрозрачность кисти, просматривать недавние цвета и кисти и выбирать кисть."
+        }
+        "It can read your artwork: its size, its layers and their pixels." => {
+            "Плагин может читать размер работы, её слои и их пиксели."
+        }
+        "It can show a panel of its own when you tap one of its actions." => {
+            "Плагин может показывать свою панель при нажатии на одну из своих команд."
+        }
         "It can show a short message." => "Плагин может показывать короткие сообщения.",
-        "It can turn the canvas on the screen when you tap one of its actions." => "Плагин может поворачивать холст на экране при нажатии на одну из своих команд.",
+        "It can turn the canvas on the screen when you tap one of its actions." => {
+            "Плагин может поворачивать холст на экране при нажатии на одну из своих команд."
+        }
         "It can't reach your files or the internet." => "У плагина нет доступа к вашим файлам или интернету.",
-        "It can't reach your files, your layers or the internet." => "У плагина нет доступа к вашим файлам, слоям или интернету.",
+        "It can't reach your files, your layers or the internet." => {
+            "У плагина нет доступа к вашим файлам, слоям или интернету."
+        }
         "it couldn't make its window's event loop: {0}" => "не удалось создать цикл событий окна: {0}",
         "it couldn't open its window: {0}" => "не удалось открыть окно: {0}",
         "it crashed in {0} (exception {1})" => "сбой в {0} (исключение {1})",
-        "It crashed. It may crash again if you open it now. Share the log so the problem can be found." => "Произошёл сбой. При повторном открытии сбой может повториться. Поделитесь журналом, чтобы помочь найти причину.",
-        "It goes back to its last reset point, or to how it came. You can't undo this." => "Он возвращается к своей последней точке сброса, или к тому, как он появился. Вы не можете отменить это.",
+        "It crashed. It may crash again if you open it now. Share the log so the problem can be found." => {
+            "Произошёл сбой. При повторном открытии сбой может повториться. Поделитесь журналом, чтобы помочь найти причину."
+        }
+        "It goes back to its last reset point, or to how it came. You can't undo this." => {
+            "Он возвращается к своей последней точке сброса, или к тому, как он появился. Вы не можете отменить это."
+        }
         "It goes from the plugin's textures." => "Оно будет удалено из текстур плагина.",
         "It goes from this set. You can't undo this." => "Он уходит из этого набора, ты не можешь это отменить.",
-        "It has more layers than a canvas its size holds ({0})." => "Слоёв больше, чем вмещает холст такого размера ({0}).",
-        "It is open in another ProCraft window. Close it there first." => "Работа открыта в другом окне ProCraft. Сначала закройте её там.",
+        "It has more layers than a canvas its size holds ({0})." => {
+            "Слоёв больше, чем вмещает холст такого размера ({0})."
+        }
+        "It is open in another ProCraft window. Close it there first." => {
+            "Работа открыта в другом окне ProCraft. Сначала закройте её там."
+        }
         "It isn't a PSD, or it's damaged." => "Это не PSD или файл повреждён.",
-        "It may close again if you open it now. Share the log so the problem can be found." => "При повторном открытии приложение может снова закрыться. Поделитесь журналом, чтобы помочь найти причину.",
+        "It may close again if you open it now. Share the log so the problem can be found." => {
+            "При повторном открытии приложение может снова закрыться. Поделитесь журналом, чтобы помочь найти причину."
+        }
         "it stopped" => "работа остановлена",
         "It takes the place of {0}, keeping what was set." => "Заменяет {0}, сохраняя настройки.",
-        "It was kept {0}, before the artwork was last opened or cropped. The version you have now is kept in its place, so restoring again brings it back." => "Она была сохранена {0} до последнего открытия или вырезания рисунка. Версия, которую вы имеете сейчас, сохранена на своем месте, так что восстановление вновь вернет ее обратно.",
+        "It was kept {0}, before the artwork was last opened or cropped. The version you have now is kept in its place, so restoring again brings it back." => {
+            "Она была сохранена {0} до последнего открытия или вырезания рисунка. Версия, которую вы имеете сейчас, сохранена на своем месте, так что восстановление вновь вернет ее обратно."
+        }
         "Italic Nib" => "Курсивное перо",
         "Its {0} artworks go with it. {1}" => "Все {0} работы в этом стеке также будут удалены. {1}",
-        "Its {0} artworks go with it. This can't be undone." => "Вместе со стопкой удалятся все работы в ней ({0}). Это действие нельзя отменить.",
+        "Its {0} artworks go with it. This can't be undone." => {
+            "Вместе со стопкой удалятся все работы в ней ({0}). Это действие нельзя отменить."
+        }
         "Its 1 artwork goes with it. {0}" => "Художественные работы в этом стеке также будут удалены. {0}",
         "Its canvas is larger than this computer can hold." => "Этот компьютер не поддерживает холст такого размера.",
         "its file didn't read back as written" => "Не удалось проверить содержимое сохраненного слоя.",
-        "Its new version can do something its old one couldn't. Update it from its page." => "Новая версия может делать то, чего не могла старая. Обновите плагин на его странице.",
-        "its pipelines failed on this graphics backend, and it couldn't start itself again" => "не удалось создать конвейеры отрисовки или перезапустить приложение с этой графической системой",
-        "Its settings go back to how it came. It can't be undone." => "Его настройки возвращаются к тому, как он появился. Его нельзя отменить.",
+        "Its new version can do something its old one couldn't. Update it from its page." => {
+            "Новая версия может делать то, чего не могла старая. Обновите плагин на его странице."
+        }
+        "its pipelines failed on this graphics backend, and it couldn't start itself again" => {
+            "не удалось создать конвейеры отрисовки или перезапустить приложение с этой графической системой"
+        }
+        "Its settings go back to how it came. It can't be undone." => {
+            "Его настройки возвращаются к тому, как он появился. Его нельзя отменить."
+        }
         "Its settings go with it." => "Его настройки тоже будут удалены.",
         "its window's event loop stopped: {0}" => "цикл событий окна остановлен: {0}",
         "Jackdaw" => "Скворец",
@@ -2264,7 +2394,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "keeping the photo" => "сохранение фото",
         "keeping the plugins' brushes given" => "сохранение кистей из плагинов",
         "keeping the signature" => "сохранение подписи",
-        "Keeps your artworks and time-lapse videos in a folder you pick, such as one a sync app keeps the same on your other devices, and brings in what changed there." => "Сохраняет работы и видеозаписи таймлапса в выбранную папку, например в синхронизируемую между устройствами, и импортирует появившиеся там изменения.",
+        "Keeps your artworks and time-lapse videos in a folder you pick, such as one a sync app keeps the same on your other devices, and brings in what changed there." => {
+            "Сохраняет работы и видеозаписи таймлапса в выбранную папку, например в синхронизируемую между устройствами, и импортирует появившиеся там изменения."
+        }
         "Kerguelen" => "Kerguelen",
         "Keyboard" => "Клавиатура",
         "Kingsley" => "Kingsley",
@@ -2274,7 +2406,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Lake Mirror" => "Lake Mirror",
         "Language" => "Язык",
         "Lasso fill" => "Заливка лассо",
-        "Lasso fill, a paper for each artwork, the Solo and Trace layer views, filter layers and colour panel extras, each with a switch of its own." => "Заливка лассо, бумага для каждой работы, режимы изолированного просмотра и просмотра контуров, фильтрующие слои и дополнительные функции панели цветов — каждая функция включается отдельно.",
+        "Lasso fill, a paper for each artwork, the Solo and Trace layer views, filter layers and colour panel extras, each with a switch of its own." => {
+            "Заливка лассо, бумага для каждой работы, режимы изолированного просмотра и просмотра контуров, фильтрующие слои и дополнительные функции панели цветов — каждая функция включается отдельно."
+        }
         "Last reset point: {0}" => "Последняя точка восстановления: {0}",
         "Last update: {0}" => "Последнее обновление: {0}",
         "Laurel" => "Лавр",
@@ -2289,7 +2423,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Leading" => "Межстрочный интервал",
         "Leather" => "Кожа",
         "Leave Without Saving" => "Выйти без сохранения",
-        "Leaving without saving loses the changes made since it was last saved." => "При выходе без сохранения изменения после последнего сохранения будут потеряны.",
+        "Leaving without saving loses the changes made since it was last saved." => {
+            "При выходе без сохранения изменения после последнего сохранения будут потеряны."
+        }
         "Leaving without saving loses this artwork." => "При выходе без сохранения эта работа будет потеряна.",
         "Legacy" => "Классические кисти",
         "Legionary" => "Легионер",
@@ -2334,7 +2470,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Magnetics on" => "Привязка к направлению включена",
         "Make" => "Создать",
         "Make a set with +, then brushes in it." => "Создайте набор кнопкой \"+\", а затем добавьте в него кисти.",
-        "Making and opening videos needs ffmpeg: install it from your system's packages." => "Для создания и открытия видео нужен ffmpeg. Установите его из пакетов вашей системы.",
+        "Making and opening videos needs ffmpeg: install it from your system's packages." => {
+            "Для создания и открытия видео нужен ffmpeg. Установите его из пакетов вашей системы."
+        }
         "making the folder" => "создание папки",
         "making the picture" => "создание картины",
         "making the video ({0}%)" => "создание видео ({0}%)",
@@ -2397,11 +2535,17 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Nightlife" => "Ночной город",
         "Nimbus" => "Нимб",
         "no app can take it" => "ни одно приложение не может взять его",
-        "No brush QR codes could be read in this picture." => "На этом изображении не удалось прочитать ни одного QR-кода кисти.",
+        "No brush QR codes could be read in this picture." => {
+            "На этом изображении не удалось прочитать ни одного QR-кода кисти."
+        }
         "no camera app is available" => "нет приложения камеры доступно",
         "No camera is available." => "Камера недоступна.",
-        "No community plugins yet. Browse the plugin store, or import a .craft-plugin file." => "Плагинов сообщества пока нет. Загляните в магазин плагинов или импортируйте файл .craft-plugin.",
-        "No graphics backend could draw the window.\n\n{0}\n\nUpdating the graphics driver may help. ProCraft's log is {1}" => "Ни одна графическая система не смогла отрисовать окно.\n\n{0}\n\nПопробуйте обновить графический драйвер. Журнал ProCraft: {1}",
+        "No community plugins yet. Browse the plugin store, or import a .craft-plugin file." => {
+            "Плагинов сообщества пока нет. Загляните в магазин плагинов или импортируйте файл .craft-plugin."
+        }
+        "No graphics backend could draw the window.\n\n{0}\n\nUpdating the graphics driver may help. ProCraft's log is {1}" => {
+            "Ни одна графическая система не смогла отрисовать окно.\n\n{0}\n\nПопробуйте обновить графический драйвер. Журнал ProCraft: {1}"
+        }
         "no model" => "нет модели",
         "no model in the zip" => "в ZIP нет модели",
         "No plugins for this app yet." => "Для этого приложения пока нет плагинов.",
@@ -2415,10 +2559,14 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "non-uniform transform" => "непропорциональная трансформация",
         "none given" => "не указано",
         "Nori" => "Нори",
-        "not a picture, an artwork, a PSD, a PDF, brushes or a palette{0}" => "не распознаны изображение, работа, PSD, PDF, кисти или палитра{0}",
+        "not a picture, an artwork, a PSD, a PDF, brushes or a palette{0}" => {
+            "не распознаны изображение, работа, PSD, PDF, кисти или палитра{0}"
+        }
         "Not available on this device" => "Недоступно на этом устройстве",
         "Not enough storage" => "Недостаточно места в хранилище",
-        "Not enough storage: free some space to keep saving" => "Освободите место в хранилище, чтобы продолжить сохранение",
+        "Not enough storage: free some space to keep saving" => {
+            "Освободите место в хранилище, чтобы продолжить сохранение"
+        }
         "Not every artwork can be shown" => "Не каждое произведение искусства может быть показано",
         "Notable" => "Заметный",
         "Nothing from the plugin list is installed." => "Ничего из списка плагинов не установлено.",
@@ -2444,7 +2592,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Onion skin frames" => "Кадры кальки",
         "Onion skin opacity" => "Непрозрачность кальки",
         "Only https addresses can be used." => "Можно использовать только https-адреса.",
-        "Only the plugins that come with ProCraft run. Turn it off to use plugins from anywhere else." => "Запускаются только плагины, поставляемые с ProCraft. Выключите это, чтобы использовать плагины из любого другого источника.",
+        "Only the plugins that come with ProCraft run. Turn it off to use plugins from anywhere else." => {
+            "Запускаются только плагины, поставляемые с ProCraft. Выключите это, чтобы использовать плагины из любого другого источника."
+        }
         "Op Art" => "Оп-арт",
         "opacity by speed" => "непрозрачность по скорости",
         "Open All" => "Развернуть всё",
@@ -2452,7 +2602,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Open group" => "Открытая группа",
         "Open or import" => "Открыть или импортировать",
         "opening a layer" => "открытие слоя",
-        "Opening a PDF needs pdftoppm: install poppler-utils from your system's packages." => "Для открытия PDF нужен pdftoppm. Установите пакет poppler-utils из пакетов вашей системы.",
+        "Opening a PDF needs pdftoppm: install poppler-utils from your system's packages." => {
+            "Для открытия PDF нужен pdftoppm. Установите пакет poppler-utils из пакетов вашей системы."
+        }
         "opening the artwork again" => "повторное открытие работы",
         "opening the file" => "открытие файла",
         "opening the model" => "открытие модели",
@@ -2463,10 +2615,16 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Oxbow" => "Оксбоу",
         "Pack too big for {0}" => "Пакет слишком велик для {0}",
         "Padstow" => "Padstow",
-        "Paint moved past the canvas's edge stays with its layer, to bring back later. Off, it is cut off." => "То, что вы переместите за пределы холста, останется в слое. Позже это можно вернуть. Если отключить настройку, всё за краем холста обрезается.",
+        "Paint moved past the canvas's edge stays with its layer, to bring back later. Off, it is cut off." => {
+            "То, что вы переместите за пределы холста, останется в слое. Позже это можно вернуть. Если отключить настройку, всё за краем холста обрезается."
+        }
         "Paint stroke" => "Нарисовать штрих",
-        "Painting on this model may not go as expected because of:\n" => "При рисовании на этой модели возможны проблемы:\n",
-        "Painting on this model may not go as expected because of:\n{0}" => "При рисовании на этой модели возможны проблемы:\n{0}",
+        "Painting on this model may not go as expected because of:\n" => {
+            "При рисовании на этой модели возможны проблемы:\n"
+        }
+        "Painting on this model may not go as expected because of:\n{0}" => {
+            "При рисовании на этой модели возможны проблемы:\n{0}"
+        }
         "Painting with the current brush" => "Рисование текущей кистью",
         "Palette added." => "Палитра добавлена.",
         "Palette from image" => "Палитра из изображения",
@@ -2476,7 +2634,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Pan left" => "Сдвинуть холст влево",
         "Pan right" => "Сдвинуть холст вправо",
         "Pan up" => "Сдвинуть холст вверх",
-        "Panels that float, snap to the edges and to each other, fold to a tab and make room for the canvas, and bars you move anywhere, kept for each way the screen turns." => "Плавающие панели, привязка к краям и друг к другу, сворачивание во вкладку и освобождение места для холста; панели можно перемещать в любом месте. Расположение сохраняется отдельно для каждой ориентации экрана.",
+        "Panels that float, snap to the edges and to each other, fold to a tab and make room for the canvas, and bars you move anywhere, kept for each way the screen turns." => {
+            "Плавающие панели, привязка к краям и друг к другу, сворачивание во вкладку и освобождение места для холста; панели можно перемещать в любом месте. Расположение сохраняется отдельно для каждой ориентации экрана."
+        }
         "Pangolin" => "Панголин",
         "Pansy" => "Фиалка",
         "Part of the time-lapse is missing from the artwork" => "В работе отсутствует часть записи таймлапса",
@@ -2487,13 +2647,17 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Pause" => "Пауза",
         "Pebbles" => "Галька",
         "Pen buttons" => "Кнопки пера",
-        "Pen strokes erase while the second pen button is held down" => "Штрихи пером стирают при зажатой второй кнопке пера",
+        "Pen strokes erase while the second pen button is held down" => {
+            "Штрихи пером стирают при зажатой второй кнопке пера"
+        }
         "Per frame color palette" => "Палитра для каждого кадра",
         "Perspective guide on or off" => "Переключить направляющую перспективы",
         "Petrel" => "Тупик",
         "Pheasant" => "Фазан",
         "pick layer" => "выбрать слой",
-        "Picked layers take one opacity together, paste goes into masks and the eyedropper picks from a layer; grid and paper fills; and effects, each with a switch of its own." => "Для выбранных слоёв действует общая непрозрачность; можно вставлять в маски, брать цвет с отдельного слоя, заливать слой сеткой или текстурой бумаги и применять эффекты — каждую функцию можно включать отдельно.",
+        "Picked layers take one opacity together, paste goes into masks and the eyedropper picks from a layer; grid and paper fills; and effects, each with a switch of its own." => {
+            "Для выбранных слоёв действует общая непрозрачность; можно вставлять в маски, брать цвет с отдельного слоя, заливать слой сеткой или текстурой бумаги и применять эффекты — каждую функцию можно включать отдельно."
+        }
         "Picking color from active layer" => "Выбор цвета с активного слоя",
         "Picture" => "Изображение",
         "pictures" => "изображения",
@@ -2511,8 +2675,12 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Plover" => "Чибис",
         "plugin selection" => "выбор плагина",
         "Plugin store" => "Магазин плагинов",
-        "Plugins can do anything ProCraft can do, including reading and changing your artworks, and use the internet once you let each one. Only turn on plugins from people you trust." => "Плагины могут делать все, что может ProCraft, включая чтение и изменение ваших рисунков, и использовать Интернет, как только вы позволите каждому из них. Только включайте плагины от людей, которым вы доверяете.",
-        "Plugins from anywhere else can run. They can do anything ProCraft can do." => "Плагины из любого другого источника могут запускаться. Они могут делать все, что может ProCraft.",
+        "Plugins can do anything ProCraft can do, including reading and changing your artworks, and use the internet once you let each one. Only turn on plugins from people you trust." => {
+            "Плагины могут делать все, что может ProCraft, включая чтение и изменение ваших рисунков, и использовать Интернет, как только вы позволите каждому из них. Только включайте плагины от людей, которым вы доверяете."
+        }
+        "Plugins from anywhere else can run. They can do anything ProCraft can do." => {
+            "Плагины из любого другого источника могут запускаться. Они могут делать все, что может ProCraft."
+        }
         "Plugins from outside the app will run." => "Плагины вне приложения будут работать.",
         "PM" => "ПП",
         "Polar Lights" => "Полярное сияние",
@@ -2526,12 +2694,18 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Private" => "Приватный",
         "ProCraft artwork" => "Работа ProCraft",
         "ProCraft can't draw" => "ProCraft не может отрисовать холст",
-        "ProCraft closed unexpectedly while these plugins were on: {0}. Start with them turned off? You can turn each on again on the Plugins page." => "ProCraft неожиданно закрылся, когда были включены следующие плагины: {0}. Начните с отключенных? Вы можете включить их снова на странице Плагины.",
+        "ProCraft closed unexpectedly while these plugins were on: {0}. Start with them turned off? You can turn each on again on the Plugins page." => {
+            "ProCraft неожиданно закрылся, когда были включены следующие плагины: {0}. Начните с отключенных? Вы можете включить их снова на странице Плагины."
+        }
         "ProCraft closed while opening this artwork" => "ProCraft закрылся при открытии этой работы",
-        "ProCraft draws with it from its next start. Automatic takes the graphics card, unless it is an old or entry-level one and the computer's own graphics are recent." => "Настройка вступит в силу после перезапуска ProCraft. Автоматический выбор предпочитает дискретную видеокарту. Если она старая или маломощная, а встроенная графика современная, используется встроенная.",
+        "ProCraft draws with it from its next start. Automatic takes the graphics card, unless it is an old or entry-level one and the computer's own graphics are recent." => {
+            "Настройка вступит в силу после перезапуска ProCraft. Автоматический выбор предпочитает дискретную видеокарту. Если она старая или маломощная, а встроенная графика современная, используется встроенная."
+        }
         "ProCraft Pencil" => "Карандаш ProCraft",
         "ProCraft plugins" => "Плагины ProCraft",
-        "ProCraft starts again, with the artwork as it was last saved." => "ProCraft перезапустится с последней сохранённой версией работы.",
+        "ProCraft starts again, with the artwork as it was last saved." => {
+            "ProCraft перезапустится с последней сохранённой версией работы."
+        }
         "ProCraft stopped" => "Работа ProCraft остановлена",
         "ProCraft stopped: {0}.{1}\n\nIts log is {2}" => "Работа ProCraft остановлена: {0}.{1}\n\nЖурнал: {2}",
         "ProCraft.brushLibrary" => "ProCraft.brushLibrary",
@@ -2553,7 +2727,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Rad" => "Рад",
         "Rain" => "Дождь",
         "Rain Delay" => "Задержка дождя",
-        "Randomise in the brush studio, a sound as you draw, a pressure for your finger, strokes moved off the pen tip and QuickShape curves, each with a switch of its own." => "Случайная настройка кисти в Студии кистей, звуки рисования, нажим пальцем, смещение штриха относительно наконечника и кривые автофигур — каждая функция включается отдельно.",
+        "Randomise in the brush studio, a sound as you draw, a pressure for your finger, strokes moved off the pen tip and QuickShape curves, each with a switch of its own." => {
+            "Случайная настройка кисти в Студии кистей, звуки рисования, нажим пальцем, смещение штриха относительно наконечника и кривые автофигур — каждая функция включается отдельно."
+        }
         "Ranger" => "Рейнджер",
         "Rapid Undo Delay" => "Задержка быстрой отмены",
         "Rasmus Roll" => "Rasmus Roll",
@@ -2600,7 +2776,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Repository: " => "Репозиторий: ",
         "Reptile" => "Рептилия",
         "Resample canvas" => "Пересчитать пиксели холста",
-        "Reset brush will bring it back to how it is now. You can't undo this." => "Сброс кисти вернет ее в то состояние, в котором она находится сейчас. Вы не можете отменить это.",
+        "Reset brush will bring it back to how it is now. You can't undo this." => {
+            "Сброс кисти вернет ее в то состояние, в котором она находится сейчас. Вы не можете отменить это."
+        }
         "Reset brush?" => "Сбросить настройки кисти?",
         "Reset Position" => "Вернуть на место",
         "Resize" => "Изменить размер",
@@ -2608,10 +2786,18 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Restore brush libraries" => "Восстановление библиотек кистей",
         "Restore the earlier version of “{0}”?" => "Восстановить предыдущую версию «{0}»?",
         "Restricted mode" => "Ограниченный режим",
-        "Restricted mode is on, so plugins from outside the app don't run. Turn it off at the top of this page to use this one." => "Ограниченный режим включен, так что плагины вне приложения не работают. Отключите его в верхней части этой страницы, чтобы использовать этот.",
-        "Restricted mode is on, so plugins from outside the app don't run. Turn it off on the Plugins page to use this one." => "Ограниченный режим включён, поэтому плагины вне приложения не работают. Отключите его на странице «Плагины», чтобы использовать этот.",
-        "Restricted mode is on: turn it off on the Plugins page to use this plugin." => "Ограниченный режим включён: отключите его на странице Плагины, чтобы использовать этот плагин.",
-        "Restricted mode is on. Turn it off to update plugins." => "Ограниченный режим включён. Отключите его, чтобы обновлять плагины.",
+        "Restricted mode is on, so plugins from outside the app don't run. Turn it off at the top of this page to use this one." => {
+            "Ограниченный режим включен, так что плагины вне приложения не работают. Отключите его в верхней части этой страницы, чтобы использовать этот."
+        }
+        "Restricted mode is on, so plugins from outside the app don't run. Turn it off on the Plugins page to use this one." => {
+            "Ограниченный режим включён, поэтому плагины вне приложения не работают. Отключите его на странице «Плагины», чтобы использовать этот."
+        }
+        "Restricted mode is on: turn it off on the Plugins page to use this plugin." => {
+            "Ограниченный режим включён: отключите его на странице Плагины, чтобы использовать этот плагин."
+        }
+        "Restricted mode is on. Turn it off to update plugins." => {
+            "Ограниченный режим включён. Отключите его, чтобы обновлять плагины."
+        }
         "Retro Lines" => "Ретро-линии",
         "Retro Stipple" => "Ретро-пуантизм",
         "RGB" => "RGB",
@@ -2621,7 +2807,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Ripsaw" => "Пила",
         "River Silt" => "Речной ил",
         "Rolling" => "Перекатывание",
-        "Rolling the pen's barrel turns Liquify's twirl" => "Вращение пера вокруг оси изменяет завихрение инструмента «Пластика».",
+        "Rolling the pen's barrel turns Liquify's twirl" => {
+            "Вращение пера вокруг оси изменяет завихрение инструмента «Пластика»."
+        }
         "Rookwood" => "Rookwood",
         "Rosedale" => "Rosedale",
         "Rosette" => "Розетка",
@@ -2729,7 +2917,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Soft Blend" => "Мягкое смешивание",
         "Soft Brush" => "Мягкая кисть",
         "Solid Fill" => "Сплошная заливка",
-        "Some files are still in use. Try again in a moment." => "Некоторые файлы ещё используются. Повторите попытку через несколько секунд.",
+        "Some files are still in use. Try again in a moment." => {
+            "Некоторые файлы ещё используются. Повторите попытку через несколько секунд."
+        }
         "some plugins" => "некоторые плагины",
         "something went wrong" => "произошла ошибка",
         "Sooty" => "Сажа",
@@ -2793,23 +2983,47 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "The artworks couldn't be shared." => "Художественные произведения не могли быть поделены.",
         "The brush couldn't be exported." => "Не удалось экспортировать кисть.",
         "The brush library couldn't be kept." => "Не удалось сохранить библиотеку кистей.",
-        "The brush library couldn't be kept. The storage may be full." => "Не удалось сохранить библиотеку кистей. Возможно, хранилище заполнено.",
-        "The built-in reader only approximates these settings in {0} of these {1} brushes: {2}." => "Встроенное чтение приближает эти настройки только в {0} из {1} кистей: {2}.",
-        "The built-in reader only approximates these settings in 1 of these {0} brushes: {1}." => "Встроенный считыватель приближает эти настройки только в 1 из этих {0} кистей: {1}.",
-        "The built-in reader only approximates these settings in these brushes: {0}." => "Встроенное чтение только приближает эти настройки в этих кистях: {0}.",
-        "The built-in reader only approximates these settings in this brush: {0}." => "Встроенное чтение только приближает эти настройки в этой кисти: {0}.",
-        "The canvas couldn't be cropped, most likely for lack of graphics memory. Nothing was changed." => "Не удалось обрезать холст. Возможно, не хватает видеопамяти. Холст остался без изменений.",
+        "The brush library couldn't be kept. The storage may be full." => {
+            "Не удалось сохранить библиотеку кистей. Возможно, хранилище заполнено."
+        }
+        "The built-in reader only approximates these settings in {0} of these {1} brushes: {2}." => {
+            "Встроенное чтение приближает эти настройки только в {0} из {1} кистей: {2}."
+        }
+        "The built-in reader only approximates these settings in 1 of these {0} brushes: {1}." => {
+            "Встроенный считыватель приближает эти настройки только в 1 из этих {0} кистей: {1}."
+        }
+        "The built-in reader only approximates these settings in these brushes: {0}." => {
+            "Встроенное чтение только приближает эти настройки в этих кистях: {0}."
+        }
+        "The built-in reader only approximates these settings in this brush: {0}." => {
+            "Встроенное чтение только приближает эти настройки в этой кисти: {0}."
+        }
+        "The canvas couldn't be cropped, most likely for lack of graphics memory. Nothing was changed." => {
+            "Не удалось обрезать холст. Возможно, не хватает видеопамяти. Холст остался без изменений."
+        }
         "the canvas is not shown yet" => "холст ещё не показан",
         "The canvas isn't ready for a filter yet." => "Холст ещё не готов к применению фильтра.",
-        "The canvas shows smoothed between its pixels however far it is zoomed in, on the screen alone." => "Холст показывает сглаженное между его пикселями, как бы далеко он не был увеличен, только на экране.",
+        "The canvas shows smoothed between its pixels however far it is zoomed in, on the screen alone." => {
+            "Холст показывает сглаженное между его пикселями, как бы далеко он не был увеличен, только на экране."
+        }
         "The download was sent somewhere it may not go." => "Загрузка была перенаправлена в недопустимое место.",
         "The downloaded file doesn't match its release." => "Загруженный файл не соответствует своему выпуску.",
-        "The downloaded file isn't the size its release says." => "Размер загруженного файла не совпадает с указанным в выпуске.",
-        "The export stopped responding and was cancelled. Try again, or restart the app." => "Экспорт перестал отвечать и был отменён. Попробуйте ещё раз или перезапустите приложение.",
-        "The eyedropper reads the current layer alone, not the canvas as it shows." => "Капельница читает только текущий слой, а не полотно, как она показывает.",
-        "The eyedropper reads the pictures laid round the canvas where they lie." => "Пипетка берёт цвет и с картинок, разложенных вокруг холста, там, где они лежат.",
+        "The downloaded file isn't the size its release says." => {
+            "Размер загруженного файла не совпадает с указанным в выпуске."
+        }
+        "The export stopped responding and was cancelled. Try again, or restart the app." => {
+            "Экспорт перестал отвечать и был отменён. Попробуйте ещё раз или перезапустите приложение."
+        }
+        "The eyedropper reads the current layer alone, not the canvas as it shows." => {
+            "Капельница читает только текущий слой, а не полотно, как она показывает."
+        }
+        "The eyedropper reads the pictures laid round the canvas where they lie." => {
+            "Пипетка берёт цвет и с картинок, разложенных вокруг холста, там, где они лежат."
+        }
         "The file picker gave no file." => "Файл не выбран.",
-        "The file was exported, but it couldn't be offered to other apps." => "Файл экспортирован, но передать его другим приложениям не удалось.",
+        "The file was exported, but it couldn't be offered to other apps." => {
+            "Файл экспортирован, но передать его другим приложениям не удалось."
+        }
         "the folder can't be read" => "не удалось прочитать папку",
         "the folder can't rename {0}" => "в папке не удалось переименовать {0}",
         "the folder is gone" => "папка больше недоступна",
@@ -2818,23 +3032,49 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "the frames differ in size" => "кадры различаются по размеру",
         "the GPU record" => "журнал GPU",
         "The graphics device stopped" => "Графическое устройство остановилось",
-        "the graphics device stopped, and it couldn't start itself again" => "графическое устройство остановилось, перезапуск не удался",
+        "the graphics device stopped, and it couldn't start itself again" => {
+            "графическое устройство остановилось, перезапуск не удался"
+        }
         "the graphics device was lost" => "потеряна связь с графическим устройством",
         "The graphics stopped working" => "Сбой графической системы",
-        "The graphics stopped working and were started again. The artwork hadn't been saved yet, so its layers start again empty." => "Графическая система перезапущена после сбоя. Работа ещё не была сохранена, поэтому слои пусты.",
-        "The graphics stopped working and were started again. The artwork is back as it was last saved, {0}; changes made after that couldn't be kept." => "Графическая система перезапущена после сбоя. Восстановлена версия работы на момент сохранения ({0}). Более поздние изменения потеряны.",
-        "The graphics stopped working and were started again. The artwork is back as it was last saved; changes made after that couldn't be kept." => "Графическая система перезапущена после сбоя. Восстановлена последняя сохранённая версия работы. Более поздние изменения потеряны.",
-        "The graphics stopped working before this artwork was first saved, so it couldn't be kept." => "Графическая система остановилась до первого сохранения. Работу сохранить не удалось.",
-        "The graphics stopped working, and the artwork couldn't be opened again. It is kept as it was last saved: go back to the gallery and open it again." => "После сбоя графики не удалось открыть работу повторно. Вернитесь в галерею и откройте последнюю сохранённую версию.",
-        "The graphics stopped working, so the latest changes couldn't be saved. The artwork is kept as it was last saved, {0}." => "Из-за сбоя графики последние изменения не сохранились. Доступна версия на момент сохранения ({0}).",
-        "The graphics stopped working, so the latest changes couldn't be saved. The artwork is kept as it was last saved." => "Из-за сбоя графики последние изменения не сохранились. Доступна последняя сохранённая версия работы.",
-        "The graphics stopped working. Go back to the gallery and open the artwork again: it comes back as last saved." => "Произошёл сбой графики. Вернитесь в галерею и снова откройте работу. Загрузится последняя сохранённая версия.",
-        "The interface font is Inter, by The Inter Project Authors, under the SIL Open Font License 1.1." => "В интерфейсе используется шрифт Inter от The Inter Project Authors по лицензии SIL Open Font License 1.1.",
-        "The interface font is Inter, by The Inter Project Authors.\n\n" => "В интерфейсе используется шрифт Inter от The Inter Project Authors.\n\n",
+        "The graphics stopped working and were started again. The artwork hadn't been saved yet, so its layers start again empty." => {
+            "Графическая система перезапущена после сбоя. Работа ещё не была сохранена, поэтому слои пусты."
+        }
+        "The graphics stopped working and were started again. The artwork is back as it was last saved, {0}; changes made after that couldn't be kept." => {
+            "Графическая система перезапущена после сбоя. Восстановлена версия работы на момент сохранения ({0}). Более поздние изменения потеряны."
+        }
+        "The graphics stopped working and were started again. The artwork is back as it was last saved; changes made after that couldn't be kept." => {
+            "Графическая система перезапущена после сбоя. Восстановлена последняя сохранённая версия работы. Более поздние изменения потеряны."
+        }
+        "The graphics stopped working before this artwork was first saved, so it couldn't be kept." => {
+            "Графическая система остановилась до первого сохранения. Работу сохранить не удалось."
+        }
+        "The graphics stopped working, and the artwork couldn't be opened again. It is kept as it was last saved: go back to the gallery and open it again." => {
+            "После сбоя графики не удалось открыть работу повторно. Вернитесь в галерею и откройте последнюю сохранённую версию."
+        }
+        "The graphics stopped working, so the latest changes couldn't be saved. The artwork is kept as it was last saved, {0}." => {
+            "Из-за сбоя графики последние изменения не сохранились. Доступна версия на момент сохранения ({0})."
+        }
+        "The graphics stopped working, so the latest changes couldn't be saved. The artwork is kept as it was last saved." => {
+            "Из-за сбоя графики последние изменения не сохранились. Доступна последняя сохранённая версия работы."
+        }
+        "The graphics stopped working. Go back to the gallery and open the artwork again: it comes back as last saved." => {
+            "Произошёл сбой графики. Вернитесь в галерею и снова откройте работу. Загрузится последняя сохранённая версия."
+        }
+        "The interface font is Inter, by The Inter Project Authors, under the SIL Open Font License 1.1." => {
+            "В интерфейсе используется шрифт Inter от The Inter Project Authors по лицензии SIL Open Font License 1.1."
+        }
+        "The interface font is Inter, by The Inter Project Authors.\n\n" => {
+            "В интерфейсе используется шрифт Inter от The Inter Project Authors.\n\n"
+        }
         "the interface's pipelines: {0} GPU errors, lost {1}" => "конвейеры интерфейса: ошибок GPU {0}, потеряно {1}",
-        "The interface's size, colour and notices, its sliders, the area round the canvas and coloured brush previews, each with a switch of its own." => "Размер, цвет и уведомления интерфейса, внешний вид ползунков, область вокруг холста и цветные эскизы кистей — каждая функция включается отдельно.",
+        "The interface's size, colour and notices, its sliders, the area round the canvas and coloured brush previews, each with a switch of its own." => {
+            "Размер, цвет и уведомления интерфейса, внешний вид ползунков, область вокруг холста и цветные эскизы кистей — каждая функция включается отдельно."
+        }
         "the last export is still ending" => "последний экспорт все еще заканчивается",
-        "The last export is still stopping. Try again in a moment." => "Предыдущий экспорт ещё останавливается. Повторите попытку через несколько секунд.",
+        "The last export is still stopping. Try again in a moment." => {
+            "Предыдущий экспорт ещё останавливается. Повторите попытку через несколько секунд."
+        }
         "The layers couldn't be exported." => "Не удалось экспортировать слои.",
         "the layers couldn't be written" => "слои не могут быть записаны",
         "The library couldn't be copied." => "Не удалось скопировать библиотеку.",
@@ -2854,29 +3094,47 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "The pen is set to smudge" => "Перо настроено на растушёвку",
         "the picture can't be read" => "изображение не может быть прочитано",
         "The picture couldn't be exported." => "Не удалось экспортировать изображение.",
-        "The pictures laid round the canvas show, on the screen alone." => "Картинки, разложенные вокруг холста, видны, только на экране.",
+        "The pictures laid round the canvas show, on the screen alone." => {
+            "Картинки, разложенные вокруг холста, видны, только на экране."
+        }
         "The plugin couldn't make this artwork." => "Плагину не удалось создать эту работу.",
         "The plugin list isn't here yet." => "Список плагинов ещё не получен.",
         "The plugins couldn't be updated." => "Не удалось обновить плагины.",
         "The plugins' order couldn't be saved." => "Не удалось сохранить порядок плагинов.",
         "The server answered {0}." => "Сервер ответил: {0}.",
-        "The stacks' artworks go with them, {0} artworks in all. {1}" => "Выбранные стеки содержат {0} работ, которые также будут удалены. {1}",
-        "The stacks' artworks go with them, 1 artwork in all. {0}" => "Выбранные стеки содержат одно изображение, которое также будет удалено. {0}",
+        "The stacks' artworks go with them, {0} artworks in all. {1}" => {
+            "Выбранные стеки содержат {0} работ, которые также будут удалены. {1}"
+        }
+        "The stacks' artworks go with them, 1 artwork in all. {0}" => {
+            "Выбранные стеки содержат одно изображение, которое также будет удалено. {0}"
+        }
         "The system clipboard didn't take the text." => "Системный буфер обмена не принял текст.",
-        "The tablet took that three-finger touch: turn off its three-finger screenshot to use three fingers here." => "Планшет перехватил жест. Отключите снимок экрана тремя пальцами в его настройках, чтобы использовать жест здесь.",
+        "The tablet took that three-finger touch: turn off its three-finger screenshot to use three fingers here." => {
+            "Планшет перехватил жест. Отключите снимок экрана тремя пальцами в его настройках, чтобы использовать жест здесь."
+        }
         "The time-lapse can't be read on this device" => "На этом устройстве таймлапс не читается",
         "The time-lapse can't be read on this device." => "На этом устройстве таймлапс не читается.",
-        "The time-lapse couldn't be kept. The disk may be full: replay and export leave out what wasn't kept." => "Не удалось сохранить таймлапс. Возможно, диск заполнен. Несохранённая часть не попадёт в просмотр и экспорт.",
+        "The time-lapse couldn't be kept. The disk may be full: replay and export leave out what wasn't kept." => {
+            "Не удалось сохранить таймлапс. Возможно, диск заполнен. Несохранённая часть не попадёт в просмотр и экспорт."
+        }
         "The time-lapse video couldn't be made." => "Не удалось создать видео таймлапса.",
-        "The transform was cancelled because its off-canvas paint could not be kept." => "Трансформация была отменена, потому что её краска на холсте не могла быть сохранена.",
+        "The transform was cancelled because its off-canvas paint could not be kept." => {
+            "Трансформация была отменена, потому что её краска на холсте не могла быть сохранена."
+        }
         "the window's surface couldn't be set up" => "не удалось настроить поверхность окна",
         "the window's surface: {0}" => "поверхность окна: {0}",
         "Their {0} artworks go with them. {1}" => "Все {0} работы внутри выбранных стеков также будут удалены. {1}",
-        "Their 1 artwork goes with them. {0}" => "Художественные работы внутри выбранных стеков также будут удалены. {0}",
+        "Their 1 artwork goes with them. {0}" => {
+            "Художественные работы внутри выбранных стеков также будут удалены. {0}"
+        }
         "there are no frames" => "нет кадров",
         "There is no time-lapse to export yet." => "Пока нет таймлапса для экспорта.",
-        "There isn't enough graphics memory to smudge on this canvas." => "Для растушёвки на таком холсте не хватает видеопамяти.",
-        "There isn't enough room on this device to import this file." => "На устройстве не хватает места для импорта этого файла.",
+        "There isn't enough graphics memory to smudge on this canvas." => {
+            "Для растушёвки на таком холсте не хватает видеопамяти."
+        }
+        "There isn't enough room on this device to import this file." => {
+            "На устройстве не хватает места для импорта этого файла."
+        }
         "There's no GPU device to draw it with." => "Нет графического устройства для отрисовки.",
         "There's no picture to paste." => "Нет изображения для вставки.",
         "This artwork can't be exported." => "Эту работу нельзя экспортировать.",
@@ -2891,7 +3149,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "This file can't be opened." => "Этот файл нельзя открыть.",
         "This file can't be read." => "Этот файл нельзя прочитать.",
         "This file couldn't be read." => "Не удалось прочитать файл.",
-        "This file has more layers than a canvas its size can hold ({0})." => "В файле больше слоёв, чем вмещает холст такого размера ({0}).",
+        "This file has more layers than a canvas its size can hold ({0})." => {
+            "В файле больше слоёв, чем вмещает холст такого размера ({0})."
+        }
         "This file has no brushes in it." => "В файле нет кистей.",
         "This file is a different plugin than the list says." => "В этом файле не тот плагин, что указан в списке.",
         "This file is too big for {0} on this device." => "Файл слишком велик для {0} на этом устройстве.",
@@ -2899,16 +3159,22 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "This file isn't a colour profile that can be used." => "Цветовой профиль из этого файла не поддерживается.",
         "this file isn't one" => "этот файл не является файлом",
         "This file's canvas is larger than this device can hold." => "Устройство не поддерживает холст такого размера.",
-        "This fill is too big for a plugin: it stays as it is." => "Область заливки слишком велика для плагина. Заливка не изменится.",
+        "This fill is too big for a plugin: it stays as it is." => {
+            "Область заливки слишком велика для плагина. Заливка не изменится."
+        }
         "This filter takes too long on a canvas this big." => "Фильтр слишком долго обрабатывает холст такого размера.",
         "This filter's code can't run in ProCraft." => "Код фильтра не запускается в ProCraft.",
         "This filter's files don't hold up." => "Файлы фильтра повреждены.",
         "This folder couldn't be used." => "Не удалось использовать папку.",
         "this font can't be read" => "этот шрифт не может быть прочитан",
-        "This is ProCraft's 32-bit version, for older tablets. This tablet runs the 64-bit one, which newer Android expects: install the file ending in arm64.apk over this one, and your artworks stay." => "Это 32-разрядная версия ProCraft для старых планшетов. На вашем планшете работает 64-разрядная версия для новых выпусков Android. Установите файл с окончанием arm64.apk поверх текущей версии, чтобы сохранить свои работы.",
+        "This is ProCraft's 32-bit version, for older tablets. This tablet runs the 64-bit one, which newer Android expects: install the file ending in arm64.apk over this one, and your artworks stay." => {
+            "Это 32-разрядная версия ProCraft для старых планшетов. На вашем планшете работает 64-разрядная версия для новых выпусков Android. Установите файл с окончанием arm64.apk поверх текущей версии, чтобы сохранить свои работы."
+        }
         "This isn't a ProCraft plugin." => "Этот файл не является плагином ProCraft.",
         "This kind of PSD can't be opened." => "Этот тип PSD не поддерживается.",
-        "This kind of PSD isn't read (bitmap, indexed, Lab or 32 bits a channel)." => "Этот тип PSD не поддерживается (битовый, индексированный, Lab или 32 бита на канал).",
+        "This kind of PSD isn't read (bitmap, indexed, Lab or 32 bits a channel)." => {
+            "Этот тип PSD не поддерживается (битовый, индексированный, Lab или 32 бита на канал)."
+        }
         "This layer is empty" => "Слой пуст",
         "This library can't be opened." => "Эту библиотеку нельзя открыть.",
         "This library couldn't be added." => "Не удалось добавить библиотеку.",
@@ -2921,69 +3187,161 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "This palette can't be read." => "Не удалось прочитать палитру.",
         "This panel needs a web view" => "Эта панель нуждается в веб-представлении",
         "This PDF can't be opened." => "Не удалось открыть PDF.",
-        "This PDF has more pages than a canvas its size can hold as layers ({0})." => "Страниц в PDF больше, чем слоёв вмещает холст такого размера ({0}).",
+        "This PDF has more pages than a canvas its size can hold as layers ({0})." => {
+            "Страниц в PDF больше, чем слоёв вмещает холст такого размера ({0})."
+        }
         "this photo has no colours" => "на этой фотографии нет цветов",
         "this picture can't be opened" => "эту картинку нельзя открыть",
         "This picture can't be opened" => "Эта картинка не может быть открыта",
         "this picture can't be read" => "это изображение не может быть прочитано",
         "This picture couldn't be kept in the gallery." => "Не удалось сохранить изображение в галерее.",
         "This picture couldn't be used." => "Не удалось использовать изображение.",
-        "This picture couldn't be used. Pick a PNG or a JPEG." => "Не удалось использовать изображение. Выберите PNG или JPEG.",
-        "This plugin adds a filter to Adjustments, which changes only the layer you use it on." => "Плагин добавляет фильтр в список коррекций. Он действует только на слой, к которому вы его примените.",
-        "This plugin adds filters to Adjustments, which change only the layer you use them on." => "Плагин добавляет фильтры в список коррекций. Они действуют только на слой, к которому вы их примените.",
-        "This plugin asks for permissions ProCraft doesn't give." => "Плагин запрашивает разрешения, которые ProCraft не выдаёт.",
-        "This plugin can act on your artwork each time you add a layer." => "Плагин может менять работу при каждом добавлении слоя.",
-        "This plugin can act on your artwork each time you finish a stroke." => "Плагин может менять работу при завершении каждого штриха.",
-        "This plugin can add kinds of layer whose strokes it keeps, and draw them again." => "Плагин может добавлять типы слоёв, на которых сохраняет и заново отрисовывает отдельные штрихи.",
-        "This plugin can bring artworks from a folder you pick into your gallery." => "Плагин может переносить работы из выбранной папки в галерею.",
-        "This plugin can change how hard your strokes press, a finger's too." => "Плагин может менять нажим штриха, в том числе при рисовании пальцем.",
-        "This plugin can change how many parts radial symmetry makes." => "Плагин может менять число секторов радиальной симметрии.",
-        "This plugin can change how the canvas looks on the screen, never the artwork." => "Плагин может менять отображение холста на экране. Сама работа не меняется.",
-        "This plugin can change how the colour panel's Classic picker looks." => "Плагин может менять вид средства выбора цвета на вкладке \"Классика\".",
-        "This plugin can change how the colour panel's sliders and swatch work." => "Плагин может менять работу ползунков и образца цвета на панели цвета.",
-        "This plugin can change how the side bar's sliders look." => "Плагин может менять вид ползунков боковой панели.",
+        "This picture couldn't be used. Pick a PNG or a JPEG." => {
+            "Не удалось использовать изображение. Выберите PNG или JPEG."
+        }
+        "This plugin adds a filter to Adjustments, which changes only the layer you use it on." => {
+            "Плагин добавляет фильтр в список коррекций. Он действует только на слой, к которому вы его примените."
+        }
+        "This plugin adds filters to Adjustments, which change only the layer you use them on." => {
+            "Плагин добавляет фильтры в список коррекций. Они действуют только на слой, к которому вы их примените."
+        }
+        "This plugin asks for permissions ProCraft doesn't give." => {
+            "Плагин запрашивает разрешения, которые ProCraft не выдаёт."
+        }
+        "This plugin can act on your artwork each time you add a layer." => {
+            "Плагин может менять работу при каждом добавлении слоя."
+        }
+        "This plugin can act on your artwork each time you finish a stroke." => {
+            "Плагин может менять работу при завершении каждого штриха."
+        }
+        "This plugin can add kinds of layer whose strokes it keeps, and draw them again." => {
+            "Плагин может добавлять типы слоёв, на которых сохраняет и заново отрисовывает отдельные штрихи."
+        }
+        "This plugin can bring artworks from a folder you pick into your gallery." => {
+            "Плагин может переносить работы из выбранной папки в галерею."
+        }
+        "This plugin can change how hard your strokes press, a finger's too." => {
+            "Плагин может менять нажим штриха, в том числе при рисовании пальцем."
+        }
+        "This plugin can change how many parts radial symmetry makes." => {
+            "Плагин может менять число секторов радиальной симметрии."
+        }
+        "This plugin can change how the canvas looks on the screen, never the artwork." => {
+            "Плагин может менять отображение холста на экране. Сама работа не меняется."
+        }
+        "This plugin can change how the colour panel's Classic picker looks." => {
+            "Плагин может менять вид средства выбора цвета на вкладке \"Классика\"."
+        }
+        "This plugin can change how the colour panel's sliders and swatch work." => {
+            "Плагин может менять работу ползунков и образца цвета на панели цвета."
+        }
+        "This plugin can change how the side bar's sliders look." => {
+            "Плагин может менять вид ползунков боковой панели."
+        }
         "This plugin can change the interface's colours." => "Плагин может менять цвета интерфейса.",
-        "This plugin can change the opacity of all the layers you've picked at once." => "Плагин может менять непрозрачность всех выбранных слоёв одновременно.",
+        "This plugin can change the opacity of all the layers you've picked at once." => {
+            "Плагин может менять непрозрачность всех выбранных слоёв одновременно."
+        }
         "This plugin can change what your keyboard's keys do." => "Плагин может менять назначение клавиш клавиатуры.",
         "This plugin can change where your strokes land." => "Плагин может смещать положение штрихов.",
-        "This plugin can dim the layers but the one you're on, on the screen alone." => "Плагин может приглушать на экране все слои, кроме текущего.",
-        "This plugin can do anything ProCraft can do, including reading and changing your artworks and reading and writing its own files, and it can use the internet once you let it. Only turn it on if you trust who made it." => "Этот плагин может делать все, что может ProCraft, включая чтение и изменение ваших рисунков и чтение и запись своих собственных файлов, и он может использовать интернет, как только вы позволите ему. Включите его только, если вы доверяете создателю.",
-        "This plugin can draw frames between your animation's frames." => "Плагин может рисовать промежуточные кадры для анимации.",
-        "This plugin can draw the brush library's sample strokes in another colour." => "Плагин может менять цвет образцов штрихов в библиотеке кистей.",
-        "This plugin can draw the colour panel's Classic picker its own way." => "Плагин может сам отрисовывать средство выбора цвета на вкладке \"Классика\".",
-        "This plugin can give the canvas a paper that your strokes and its background show." => "Плагин может задать бумагу для холста. Её текстура видна на фоне и влияет на штрихи.",
-        "This plugin can hide the notice undo and redo show." => "Плагин может скрывать уведомления при отмене и повторе.",
-        "This plugin can hide the notices shown when something is done." => "Плагин может скрывать уведомления о выполненных действиях.",
-        "This plugin can keep a copy of each artwork you save in a folder you pick." => "Плагин может сохранять копии работ в выбранную папку.",
-        "This plugin can keep panels open while you paint." => "Плагин может оставлять панели открытыми во время рисования.",
-        "This plugin can keep the interface clear of the status bar and the camera." => "Плагин может не допускать перекрытия интерфейса строкой состояния и камерой.",
-        "This plugin can keep two-finger gestures from turning the canvas." => "Плагин может блокировать поворот холста при жестах двумя пальцами.",
-        "This plugin can let more than one Reference window be open." => "Плагин может открывать несколько окон референса одновременно.",
-        "This plugin can let panels float in windows of their own." => "Плагин может делать панели отдельными плавающими окнами.",
-        "This plugin can make ColorDrop fill by every layer you see." => "Плагин может учитывать контуры всех видимых слоёв при заливке ColorDrop.",
-        "This plugin can make parts of the interface bigger or smaller." => "Плагин может менять размер отдельных частей интерфейса.",
-        "This plugin can make QuickShape snap strokes to curves." => "Плагин может преобразовывать штрихи в кривые через QuickShape.",
-        "This plugin can make the eyedropper read the current layer alone." => "Плагин может ограничить выбор цвета пипеткой текущим слоем.",
+        "This plugin can dim the layers but the one you're on, on the screen alone." => {
+            "Плагин может приглушать на экране все слои, кроме текущего."
+        }
+        "This plugin can do anything ProCraft can do, including reading and changing your artworks and reading and writing its own files, and it can use the internet once you let it. Only turn it on if you trust who made it." => {
+            "Этот плагин может делать все, что может ProCraft, включая чтение и изменение ваших рисунков и чтение и запись своих собственных файлов, и он может использовать интернет, как только вы позволите ему. Включите его только, если вы доверяете создателю."
+        }
+        "This plugin can draw frames between your animation's frames." => {
+            "Плагин может рисовать промежуточные кадры для анимации."
+        }
+        "This plugin can draw the brush library's sample strokes in another colour." => {
+            "Плагин может менять цвет образцов штрихов в библиотеке кистей."
+        }
+        "This plugin can draw the colour panel's Classic picker its own way." => {
+            "Плагин может сам отрисовывать средство выбора цвета на вкладке \"Классика\"."
+        }
+        "This plugin can give the canvas a paper that your strokes and its background show." => {
+            "Плагин может задать бумагу для холста. Её текстура видна на фоне и влияет на штрихи."
+        }
+        "This plugin can hide the notice undo and redo show." => {
+            "Плагин может скрывать уведомления при отмене и повторе."
+        }
+        "This plugin can hide the notices shown when something is done." => {
+            "Плагин может скрывать уведомления о выполненных действиях."
+        }
+        "This plugin can keep a copy of each artwork you save in a folder you pick." => {
+            "Плагин может сохранять копии работ в выбранную папку."
+        }
+        "This plugin can keep panels open while you paint." => {
+            "Плагин может оставлять панели открытыми во время рисования."
+        }
+        "This plugin can keep the interface clear of the status bar and the camera." => {
+            "Плагин может не допускать перекрытия интерфейса строкой состояния и камерой."
+        }
+        "This plugin can keep two-finger gestures from turning the canvas." => {
+            "Плагин может блокировать поворот холста при жестах двумя пальцами."
+        }
+        "This plugin can let more than one Reference window be open." => {
+            "Плагин может открывать несколько окон референса одновременно."
+        }
+        "This plugin can let panels float in windows of their own." => {
+            "Плагин может делать панели отдельными плавающими окнами."
+        }
+        "This plugin can make ColorDrop fill by every layer you see." => {
+            "Плагин может учитывать контуры всех видимых слоёв при заливке ColorDrop."
+        }
+        "This plugin can make parts of the interface bigger or smaller." => {
+            "Плагин может менять размер отдельных частей интерфейса."
+        }
+        "This plugin can make QuickShape snap strokes to curves." => {
+            "Плагин может преобразовывать штрихи в кривые через QuickShape."
+        }
+        "This plugin can make the eyedropper read the current layer alone." => {
+            "Плагин может ограничить выбор цвета пипеткой текущим слоем."
+        }
         "This plugin can make the interface bigger or smaller." => "Плагин может менять размер интерфейса.",
-        "This plugin can make your strokes fill what they go round." => "Плагин может заливать область внутри контура штриха.",
+        "This plugin can make your strokes fill what they go round." => {
+            "Плагин может заливать область внутри контура штриха."
+        }
         "This plugin can play a sound as you draw." => "Плагин может воспроизводить звук во время рисования.",
-        "This plugin can put the time-lapse videos you export in a folder you pick." => "Плагин может помещать экспортированные таймлапсы в выбранную папку.",
-        "This plugin can put what you paste into the current mask." => "Плагин может вставлять содержимое в текущую маску.",
-        "This plugin can read brush files and draw their brushes its own way." => "Плагин может читать файлы кистей и отрисовывать эти кисти своим способом.",
-        "This plugin can set a brush's settings at random in the brush studio." => "Плагин может задавать случайные параметры кисти в студии кистей.",
-        "This plugin can show a colour on the rows of layers it has marked." => "Плагин может показывать цветные метки рядом с помеченными слоями.",
-        "This plugin can show a picture you pick round the canvas." => "Плагин может показывать выбранное изображение вокруг холста.",
-        "This plugin can show the canvas smoothed when zoomed in, on the screen alone." => "Плагин может сглаживать изображение при увеличении холста на экране.",
-        "This plugin can show the floating colour window with its picker alone." => "Плагин может оставить в плавающем окне цвета только средство выбора цвета.",
-        "This plugin can snap, fold and dock the floating panels." => "Плагин может привязывать, сворачивать и закреплять плавающие панели у краёв.",
+        "This plugin can put the time-lapse videos you export in a folder you pick." => {
+            "Плагин может помещать экспортированные таймлапсы в выбранную папку."
+        }
+        "This plugin can put what you paste into the current mask." => {
+            "Плагин может вставлять содержимое в текущую маску."
+        }
+        "This plugin can read brush files and draw their brushes its own way." => {
+            "Плагин может читать файлы кистей и отрисовывать эти кисти своим способом."
+        }
+        "This plugin can set a brush's settings at random in the brush studio." => {
+            "Плагин может задавать случайные параметры кисти в студии кистей."
+        }
+        "This plugin can show a colour on the rows of layers it has marked." => {
+            "Плагин может показывать цветные метки рядом с помеченными слоями."
+        }
+        "This plugin can show a picture you pick round the canvas." => {
+            "Плагин может показывать выбранное изображение вокруг холста."
+        }
+        "This plugin can show the canvas smoothed when zoomed in, on the screen alone." => {
+            "Плагин может сглаживать изображение при увеличении холста на экране."
+        }
+        "This plugin can show the floating colour window with its picker alone." => {
+            "Плагин может оставить в плавающем окне цвета только средство выбора цвета."
+        }
+        "This plugin can snap, fold and dock the floating panels." => {
+            "Плагин может привязывать, сворачивать и закреплять плавающие панели у краёв."
+        }
         "This plugin can take parts out of a ColorDrop fill." => "Плагин может исключать участки из заливки ColorDrop.",
-        "This plugin comes with a set of brushes, added to your brush library when you turn it on." => "В комплект плагина входит набор кистей. Он появится в библиотеке кистей при включении плагина.",
+        "This plugin comes with a set of brushes, added to your brush library when you turn it on." => {
+            "В комплект плагина входит набор кистей. Он появится в библиотеке кистей при включении плагина."
+        }
         "This plugin couldn't be downloaded." => "Не удалось загрузить этот плагин.",
         "This plugin couldn't be installed." => "Не удалось установить этот плагин.",
         "This plugin couldn't be removed." => "Не удалось удалить плагин.",
         "This plugin couldn't be saved." => "Не удалось сохранить плагин.",
         "This plugin describes itself wrongly." => "В описании плагина есть ошибка.",
-        "This plugin doesn't come from a place it can be updated from." => "Этот плагин получен не из источника, откуда его можно обновить.",
+        "This plugin doesn't come from a place it can be updated from." => {
+            "Этот плагин получен не из источника, откуда его можно обновить."
+        }
         "This plugin file couldn't be read." => "Не удалось прочитать файл плагина.",
         "This plugin file is damaged." => "Файл плагина повреждён.",
         "This plugin file isn't safe to open." => "Файл плагина небезопасно открывать.",
@@ -3001,7 +3359,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "This sound couldn't be used." => "Не удалось использовать этот звук.",
         "this video can't be opened" => "это видео не может быть открыто",
         "This video can't be opened." => "Не удалось открыть видео.",
-        "This works on one layer at a time: choose just one." => "Эта команда работает с одним слоем. Выберите только один.",
+        "This works on one layer at a time: choose just one." => {
+            "Эта команда работает с одним слоем. Выберите только один."
+        }
         "Threshold {0}%" => "Порог {0}%",
         "timed taper" => "Сужение штриха по времени",
         "Titania" => "Titania",
@@ -3029,7 +3389,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Turn Liquify with the pen" => "Управлять пластикой вращением пера",
         "Turn Off" => "Выключить",
         "Turn off Restricted mode?" => "Отключить ограниченный режим?",
-        "Turn on ibisPaint brushes in Actions › Plugins to use their original settings." => "Включите кисти ibisPaint в разделе Действия › Плагины, чтобы использовать их исходные параметры.",
+        "Turn on ibisPaint brushes in Actions › Plugins to use their original settings." => {
+            "Включите кисти ibisPaint в разделе Действия › Плагины, чтобы использовать их исходные параметры."
+        }
         "Turn the canvas" => "Поворот холста",
         "Turn the canvas (with Shift, in 15° steps)" => "Повернуть холст (с Shift шаг 15°)",
         "Turn the canvas 15° (with Shift, back)" => "Повернуть холст на 15° (с Shift обратно)",
@@ -3046,7 +3408,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Ultrafine Nozzle" => "Ультратонкое сопло",
         "Underhill" => "Underhill",
         "Undo {0}" => "Отменить: {0}",
-        "Undo and redo go by without the notice naming what they did." => "Отмена и повторение проходят без уведомления о том, что они сделали.",
+        "Undo and redo go by without the notice naming what they did." => {
+            "Отмена и повторение проходят без уведомления о том, что они сделали."
+        }
         "Undo Toggle visibility" => "Отменено: изменение видимости",
         "ungroup" => "разгруппировать",
         "Ungroup" => "Разгруппировать",
@@ -3064,7 +3428,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Uppercase" => "Верхний регистр",
         "USDZ" => "USDZ",
         "Valencia" => "Valencia",
-        "Values only, more Reference windows and Reset rotation, each with a switch of its own. What you save and export stays as it is." => "Просмотр значений, дополнительные окна референсов и сброс поворота — каждая функция включается отдельно. При сохранении и экспорте изображение не меняется.",
+        "Values only, more Reference windows and Reset rotation, each with a switch of its own. What you save and export stays as it is." => {
+            "Просмотр значений, дополнительные окна референсов и сброс поворота — каждая функция включается отдельно. При сохранении и экспорте изображение не меняется."
+        }
         "Veins" => "Вены",
         "Venetian" => "Венецианская",
         "Verbena" => "Вербена",
@@ -3126,7 +3492,9 @@ fn translate_for_language<'a>(source: &'a str, app_language: &str) -> Cow<'a, st
         "Yellow Green" => "Жёлто-зелёный",
         "Yellow Orange" => "Жёлто-оранжевый",
         "You can't undo this." => "Ты не можешь отменить это.",
-        "Your device ran low on memory. Closing other apps first may help." => "На устройстве не хватает памяти. Попробуйте сначала закрыть другие приложения.",
+        "Your device ran low on memory. Closing other apps first may help." => {
+            "На устройстве не хватает памяти. Попробуйте сначала закрыть другие приложения."
+        }
         "Zombie Skin" => "Кожа зомби",
         "Zoom distance" => "Дистанция масштабирования",
         "Zoom in" => "Увеличить",
