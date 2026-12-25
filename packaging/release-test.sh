@@ -48,7 +48,7 @@ bad() {
   echo "FAIL gradle.properties composite version is invalid: $v"
   exit 1
 }
-good "test build" branch main "$v" "$v" \
+good "test build" branch main "$v" \
   "version=$v" "title=ProCraft Localized — $v (test build)" "prerelease=false" "nightly=false" "version_code=$version_code"
 good "beta publication" tag "v$v-beta" "" \
   "version=$v-beta" "title=ProCraft Localized — v$v-beta" "prerelease=true" "nightly=false" "version_code=$version_code"
