@@ -1,6 +1,6 @@
 # ProCraft Localized — builds and upstream integration
 
-ProCraft Localized is the maintained localization edition of [upstream ProCraft](https://github.com/bearcraft-studios/procraft). The repository keeps one maintained branch: `main`. It includes upstream application code, the built-in Russian localization layer, the Language Manager, Community Hub, and portable `.procraft-lang` community packs. Other upstream languages remain available; community packs are separate additions.
+ProCraft Localized is the maintained localization edition of [upstream ProCraft](https://github.com/bearcraft-studios/procraft). The repository keeps one maintained branch: `main`. It includes upstream application code, a project-owned Russian translation layer, the Language Manager, Community Hub, and portable `.procraft-lang` community packs. The upstream Russian catalogs are not registered in the core, avoiding two competing Russian translators; other upstream languages remain available. Community packs are separate additions.
 
 ## Build workflows
 
