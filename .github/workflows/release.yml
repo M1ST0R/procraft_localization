@@ -250,7 +250,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/dist"
           for build in arm64-v8a:arm64 armeabi-v7a:legacy-armeabi-v7a x86_64:x86_64; do
             ./gradlew --no-daemon :app:assembleFullRelease "-Pprocraft.abis=${build%:*}" "-Pprocraft.version=$VERSION" "-Pprocraft.versionCode=$VERSION_CODE" "-Pprocraft.demoBuild=$DEMO_BUILD"
-            cp app/build/outputs/apk/full/release/app-full-release.apk "$GITHUB_WORKSPACE/dist/procraft-$VERSION-android-${build#*:}.apk"
+            cp app/build/outputs/apk/full/release/app-full-release.apk "$GITHUB_WORKSPACE/dist/procraft-localized-$VERSION-android-${build#*:}.apk"
           done
           # ProCraft Pocket, the app's pocket flavor (both interfaces, a first start on the phone's):
           # its own app ID and version, a nightly's date and number added as the tablet app's are,
@@ -285,7 +285,7 @@ jobs:
           done
 
           # Validate the app that carries the local release version. Pocket keeps its independent version.
-          for apk in dist/procraft-"$VERSION"-android-*.apk; do
+          for apk in dist/procraft-localized-"$VERSION"-android-*.apk; do
             [ -f "$apk" ] || { echo "::error::Missing full app APK for $VERSION"; exit 1; }
             case "$apk" in
               *-legacy-armeabi-v7a.apk) abi=1 ;;
