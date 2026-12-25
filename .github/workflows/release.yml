@@ -504,6 +504,7 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           # the version the app shows (About, the log): a nightly's whole name
           PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD: ${{ needs.prepare.outputs.version_code }}
           # the Recent artwork widget comes along once the repository's variable IPAD_WIDGET is
           # true (its signing set up: ios/widget.yml)
           PROCRAFT_WIDGET: ${{ vars.IPAD_WIDGET == 'true' && 'YES' || 'NO' }}
