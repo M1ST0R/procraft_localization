@@ -38,7 +38,8 @@ if (-not $Version) {
 }
 if (-not $Version) { throw 'no version: set VERSION or procraft.version in android\gradle.properties' }
 # the MSI's own version is numbers only: a beta's suffix is left out
-$MsiVersion = if ($env:MSI_VERSION) { $env:MSI_VERSION } else { ($Version -split '-')[0] }
+$FallbackVersionCode = (Get-Content (Join-Path $Root 'android\gradle.properties') | Where-Object { $_ -match '^procraft\.versionCode=' } | Select-Object -First 1) -replace '^procraft\.versionCode=', ''
+$MsiVersion = if ($env:MSI_VERSION) { $env:MSI_VERSION } else { "1.0.$FallbackVersionCode" }
 if ($MsiVersion -notmatch '^\d+\.\d+\.\d+
 # the machine it is for: its Rust target and the PE header's machine number
 $Arch = if ($env:ARCH) { $env:ARCH } else { 'x64' }
