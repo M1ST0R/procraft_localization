@@ -74,7 +74,7 @@ jobs:
       - name: Build and package Windows desktop
         shell: pwsh
         env:
-          EDITION: localized
+          EDITION: langpack
           MSI_VERSION: 1.0.${{ github.run_number }}
         run: ./packaging/windows/package.ps1
 
@@ -140,7 +140,7 @@ jobs:
 
       - name: Build and package Linux desktop
         env:
-          EDITION: localized
+          EDITION: langpack
         run: bash packaging/linux/package.sh
 
       - name: Validate packaging shell scripts
