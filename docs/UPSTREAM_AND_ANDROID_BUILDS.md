@@ -1,97 +1,78 @@
-# Building and updating ProCraft Community Language Packs
+# ProCraft Localized — builds and upstream integration
 
-This repository maintains one edition on `main`: the Community Language Packs edition, with built-in English/Russian, the Language Manager, editor, custom `.procraft-lang` packs and Community Hub catalogue.
+ProCraft Localized is the maintained localization edition of [upstream ProCraft](https://github.com/bearcraft-studios/procraft). The repository keeps one maintained branch: `main`. It includes upstream application code, the built-in Russian localization layer, the Language Manager, Community Hub, and portable `.procraft-lang` community packs. Other upstream languages remain available; community packs are separate additions.
 
-## Main branch — Community Language Packs
+## Build workflows
 
-- [CI — translation, formatting, Clippy and tests](https://github.com/M1ST0R/procraft_localization/actions/workflows/ci.yml?query=branch%3Amain)
-- [Android ARM64 APK](https://github.com/M1ST0R/procraft_localization/actions/workflows/android-apk.yml?query=branch%3Amain)
-- [Windows and Linux Desktop packages](https://github.com/M1ST0R/procraft_localization/actions/workflows/desktop-build.yml?query=branch%3Amain)
-- [iPadOS build and simulator checks](https://github.com/M1ST0R/procraft_localization/actions/workflows/ipad.yml?query=branch%3Amain)
-- [Build and Release](https://github.com/M1ST0R/procraft_localization/actions/workflows/release.yml?query=branch%3Amain)
-- [Weekly upstream update monitor](https://github.com/M1ST0R/procraft_localization/actions/workflows/upstream-monitor.yml)
+- [CI](https://github.com/M1ST0R/procraft_localized/actions/workflows/ci.yml) — translation checks, formatting, Clippy and tests.
+- [Android APK](https://github.com/M1ST0R/procraft_localized/actions/workflows/android-apk.yml) — debug-signed test APK.
+- [Desktop builds](https://github.com/M1ST0R/procraft_localized/actions/workflows/desktop-build.yml) — Windows and Linux test packages.
+- [iPadOS](https://github.com/M1ST0R/procraft_localized/actions/workflows/ipad.yml) — unsigned IPA and simulator checks.
+- [Build and Release](https://github.com/M1ST0R/procraft_localized/actions/workflows/release.yml) — manual test builds or publications.
+- [Upstream monitor](https://github.com/M1ST0R/procraft_localized/actions/workflows/upstream-monitor.yml) — report-only upstream tracking.
 
-The Android and Desktop workflows publish test artifacts, not GitHub Releases. Artifacts are retained for 30 days.
+Android and Desktop workflows publish Actions artifacts, not GitHub Releases. The Android test package uses the separate demo application ID and debug signing; published releases use the release application ID and configured signing key. Existing application IDs are intentionally preserved so users can update installations made from earlier releases.
 
-- Android: `ProCraft-LangPack-Android-arm64` (debug-signed test APK, package ID `io.github.artcraftandroid.procraft.ru.demo`).
-- Windows: `ProCraft-LangPack-Windows-x64` (MSI and portable ZIP).
-- Linux: `ProCraft-LangPack-Linux-x86_64` (AppImage, DEB and tar.gz).
-- iPadOS: `ipados-unsigned-ipa` (unsigned IPA; cannot be installed as-is without signing).
+## Versioning
 
-The Android workflow reads `procraft.version` and `procraft.versionCode` from `android/gradle.properties`. For the current `0.0.9-beta` source version, the base code is `901`; the arm64 APK code is `9012`. The workflow verifies the APK's signature, package ID, version name, version code and SHA-256 checksum.
+Every ProCraft Localized version has two explicit components:
 
-The iPad workflow runs automatically only when iOS/shared Rust/plugin/assets code changes, or when started manually. It does not publish releases.
+`<upstream-version>_<localized-version>`
 
-## Release workflow
+Example: `0.0.9_0.0.1`
 
-The [Build and Release workflow](https://github.com/M1ST0R/procraft_localization/actions/workflows/release.yml) has two manual modes:
+- `0.0.9` is the version of the upstream ProCraft codebase included in the build.
+- `0.0.1` is the independent ProCraft Localized release version.
+- When upstream moves to `0.1.0`, our next version becomes `0.1.0_0.0.1` (or a newer localized version), never plain `0.1.0`.
+- The localized component advances when this repository makes a release of its own. It does not reset merely because upstream releases a new version.
 
-- `test` builds installable test artifacts using the source version from `android/gradle.properties`. It creates no tag and no GitHub Release.
-- `publish` runs from `main` and creates a numbered local release tag automatically. Enter a revision from `1` to `98` to choose it explicitly (it must be higher than all numbered tags already published), leave the field blank to select the next unused revision, or enter `stable` for the final stable tag. Reused or lower revisions are rejected before a tag is created.
+The Git tag and package version use the same combined value:
 
-### Version and tag format
-
-The upstream version remains in `android/gradle.properties`. With the current source value `procraft.version=0.0.9-beta`, the local release series is:
-
-| Release | Tag | SemVer status |
+| Release type | Example tag | GitHub Release |
 |---|---|---|
-| First test release | `v0.0.9-1` | Pre-release |
-| Second test release | `v0.0.9-2` | Pre-release |
-| Later test releases | `v0.0.9-3` … `v0.0.9-98` | Pre-release |
-| Final stable release | `v0.0.9` | Stable; GitHub Latest |
+| Beta | `v0.0.9_0.0.1-beta` | Pre-release |
+| Stable | `v0.0.9_0.0.1` | Normal release |
 
-The revision number is part of the SemVer version, not GitHub's run number. Each new local release gets a higher Android `versionCode`, so installing `0.0.9-2` updates `0.0.9-1`. PR and `test` builds use the separate Android package ID `io.github.artcraftandroid.procraft.ru.demo` and are debug-signed; published releases use `io.github.artcraftandroid.procraft.ru` and the configured release key. They can be installed side by side. The current Android base codes are:
+The `-beta` suffix is the publication channel, not a third version component. The stable release uses the same combined version without the suffix. A tag is unique, so publish a new localized version before creating another release in the same channel.
 
-| App version | Android base `versionCode` | ARM64 APK code |
-|---|---:|---:|
-| `0.0.9-beta` (source/test) | 901 | 9012 |
-| `0.0.9-1` | 902 | 9022 |
-| `0.0.9-2` | 903 | 9032 |
-| `0.0.9-98` | 999 | 9992 |
-| `0.0.9` (stable) | 1000 | 10002 |
+## Manual Build and Release workflow
 
-The ABI suffix is added to the base code by Gradle; x86_64 and legacy ARM APKs have their own ABI digit. The Release workflow calculates the version code from the tag and passes it into Gradle. The source `procraft.versionCode=901` remains the base code for the upstream `0.0.9-beta` test build. Local revisions start at 902, so none reuses the source beta's code; the stable release uses slot 100.
+The workflow inputs appear in this order:
 
-When the upstream version changes in `gradle.properties` (for example to `0.0.10-beta`), a new local series begins at `v0.0.10-1`. Do not reuse a number or move backward within one series. Revisions `1..98` are reserved for pre-releases; Android uses slots `2..99` for them (slot 1 remains the source beta), while `stable` selects `v<major>.<minor>.<patch>` and uses slot 100. A stable tag closes that series: publish the next release only after bumping the upstream source version.
+1. **Mode** — `test` or `publish`.
+2. **Version** — combined upstream and localized version, for example `0.0.9_0.0.1`.
+3. **Release type** — `beta` or `stable`; used only when Mode is `publish`.
 
-A successful `publish` run validates the Android signing secrets, checks that the tag is unused, creates the tag on the selected commit and builds the packages in the same workflow run. Numeric releases produce a **Draft Pre-release**; `stable` produces a normal **Draft Release**. Review its assets and release notes, then publish the draft manually. Tags pushed directly are also supported.
+A `test` run builds installable test artifacts and does not create a tag or GitHub Release. A `publish` run must be started from `main`; it builds all required packages first, then creates the tag and publishes the Release automatically. The Beta channel adds `-beta` to the tag and marks the GitHub Release as a pre-release. Stable creates the tag without the suffix and publishes a normal release. A direct push of a correctly formatted version tag follows the same build-and-publish path.
 
-The Android release requires these repository secrets:
+The workflow run number is used as the monotonically increasing Android version-code base. Gradle adds an ABI digit to it. This keeps Android update ordering independent of the two human-readable version components. Windows MSI metadata uses a numeric version derived from the workflow run number; Debian packages use a Debian-compatible version containing both upstream and localized components. Package filenames and the in-app version display retain the full combined version.
+
+Published Android releases require these repository secrets:
 
 - `PROCRAFT_KEYSTORE_BASE64`
 - `PROCRAFT_KEYSTORE_PASSWORD`
 - `PROCRAFT_KEY_ALIAS`
 - `PROCRAFT_KEY_PASSWORD`
 
-For tag-triggered releases and manual `publish` runs, macOS and iPadOS builds are optional and controlled by `RELEASE_MAC` and `RELEASE_IPAD`. Manual `test` runs build a separate iPad IPA for testers regardless of `RELEASE_IPAD`; its signed test artifact is never attached to a release. A missing optional platform build does not block the rest of the draft release.
+macOS and iPadOS release builds are optional and controlled by `RELEASE_MAC` and `RELEASE_IPAD`. They do not block the required Android and Desktop packages.
 
 ## Upstream update monitoring
 
-The official upstream repository is `bearcraft-studios/procraft` (the project moved from `artcraft-android/procraft`).
+The official upstream repository is `bearcraft-studios/procraft`. The scheduled monitor reports:
 
-The scheduled workflow runs every Monday at 09:00 UTC. It checks:
+- latest published upstream release and current `main` HEAD;
+- commits and changed paths since the reviewed baseline;
+- areas affected: Android, iPadOS, Rust engine/core/GPU, Desktop, plugins, assets and tooling.
 
-- the latest published upstream release;
-- the current upstream branch HEAD and commit date;
-- commit subjects since the last reviewed baseline, with heuristic labels for potential bug fixes, security-related changes, performance and tests/CI;
-- changed paths since the last reviewed baseline;
-- which large areas changed: Android, iPad/iOS, Rust engine/core/GPU, Desktop, plugins, assets and tooling.
+The report appears in the Actions summary and as an artifact. Keyword-based labels are review hints, not verified fixes or confirmed vulnerabilities. The monitor is report-only: it does not merge code, create branches, update the baseline, commit or push.
 
-The report appears in the Actions run summary and as the `ProCraft-upstream-update-report` artifact. Potential fixes/security items are identified from commit-message keywords only; they are review candidates, not verified fixes or confirmed vulnerabilities. The GitHub Compare API returns at most 300 changed paths; when that cap is reached, the report marks its path/category breakdown as partial and links to the full upstream comparison. It is also possible to run the monitor manually from the Actions tab.
-
-The baseline is stored in `.github/upstream.json`. As of 2026-12-24, it records `v0.0.8-beta`, reviewed on `2026-12-04`, at commit `b5486737a9fe26b6e50b361505b0e838bb05b307`. The newer upstream `v0.0.9-beta` release is intentionally still reported until the imported changes have passed review and CI; do not advance the baseline early.
-
-**The monitor is report-only.** It does not merge upstream code, create branches, change the baseline, commit or push. A new upstream release or a series of unreleased commits is a review signal, not permission to import it automatically.
+The reviewed baseline is stored in `.github/upstream.json`. Advance it only after the imported upstream changes have been reviewed, tested and accepted.
 
 ## Safe upstream integration
 
-Do not replace the Community Language Packs edition with a fresh upstream checkout. Preserve community changes and merge an exact upstream release tag into `main` only.
+Merge official upstream release tags into `main` only. Do not replace the localized edition with a fresh upstream checkout: preserve the language layer, Language Manager, Community Hub, local-edit protection, pack validation and `.procraft-lang` format.
 
-The helper `tools/merge_upstream_release.sh` requires a clean working tree, checks the selected branch, validates the requested version tag, and fetches it from the official upstream. It stages a no-commit merge and leaves conflicts for manual resolution. It does not push, create branches, publish releases or update the monitoring baseline.
-
-Run locally in PowerShell's Git Bash, WSL or another Bash environment from a clone of this repository.
-
-**Community Language Packs — main**
+The helper `tools/merge_upstream_release.sh` requires a clean checkout of `main`, fetches the exact upstream tag, and stages a no-commit merge. It does not push, create branches, resolve conflicts automatically, publish releases or advance the monitoring baseline.
 
 ```bash
 git switch main
@@ -99,11 +80,7 @@ git pull --ff-only origin main
 bash tools/merge_upstream_release.sh main vX.Y.Z
 ```
 
-Replace `vX.Y.Z` with the exact upstream release tag selected for review.
-
-Resolve conflicts manually. Keep upstream engine/brush/plugin behavior, then reapply localization changes in the existing wrappers. Preserve the Language Manager, catalogue, built-in English/Russian, local edit protection, backups, Hub validation and pack schemas.
-
-Run the checks before committing:
+Resolve conflicts manually and review the complete diff. Then run:
 
 ```bash
 python3 tools/check_translation_coverage.py
@@ -115,15 +92,13 @@ cargo test --locked -p procraft-desktop language_packs::tests
 cargo test --locked -p procraft-core --lib project::signature_tests
 ```
 
-Then run Android unit tests/lint and build Android, Windows and Linux packages in GitHub Actions. Update the shared Android/Desktop source catalog and `catalog_version` only after reviewing upstream UI strings. Revalidate every published pack and preserve the format-v1 contract unless its serialization actually changes.
+Also run Android unit tests/lint and build Android, Windows and Linux packages in Actions. Review upstream UI strings before updating translation catalogs. Smoke-test brush imports (including Krita), default brush loading, pressure/smoothing, export/import and plugin loading on Android and Desktop.
 
-Commit and push only after all checks pass:
+After all checks pass:
 
 ```bash
 git commit -m "Merge upstream vX.Y.Z"
 git push origin main
 ```
 
-After the integration passes all checks and is accepted, update `.github/upstream.json` to the actual upstream release tag and commit now included in `main`. Do not advance it merely because a merge was started.
-
-After each upstream integration, smoke-test brush imports (including Krita), default brush loading, pressure/smoothing, dual/mixing brushes, brush sounds, export/import and plugin loading on Android and Desktop. The iPad workflow is a test artifact, not a published/signed app.
+Only then update `.github/upstream.json` to the exact upstream tag and commit now included in `main`.
