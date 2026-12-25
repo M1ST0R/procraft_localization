@@ -62,7 +62,7 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: desktop-langpack-windows-x64
+          key: desktop-localized-windows-x64
 
       - name: Install WiX v5
         shell: bash
@@ -74,7 +74,7 @@ jobs:
       - name: Build and package Windows desktop
         shell: pwsh
         env:
-          EDITION: langpack
+          EDITION: localized
         run: ./packaging/windows/package.ps1
 
       - name: Create package checksums
@@ -98,7 +98,7 @@ jobs:
       - name: Upload Windows packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ProCraft-LangPack-Windows-x64
+          name: ProCraft-Localized-Windows-x64
           path: dist/*
           if-no-files-found: error
           retention-days: 30
@@ -120,7 +120,7 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: desktop-langpack-linux-x86_64
+          key: desktop-localized-linux-x86_64
 
       - name: Install verified packaging tools
         shell: bash
@@ -139,7 +139,7 @@ jobs:
 
       - name: Build and package Linux desktop
         env:
-          EDITION: langpack
+          EDITION: localized
         run: bash packaging/linux/package.sh
 
       - name: Validate packaging shell scripts
@@ -167,7 +167,7 @@ jobs:
       - name: Upload Linux packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ProCraft-LangPack-Linux-x86_64
+          name: ProCraft-Localized-Linux-x86_64
           path: dist/*
           if-no-files-found: error
           retention-days: 30
