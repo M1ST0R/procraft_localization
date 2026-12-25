@@ -39,10 +39,11 @@ case "$EDITION" in
   official) PKG_NAME="procraft"; BIN_NAME="procraft"; APP_NAME="ProCraft"; APP_ID="procraft" ;;
   langpack) PKG_NAME="procraft-langpack"; BIN_NAME="procraft-langpack"; APP_NAME="ProCraft Localized (Test)"; APP_ID="procraft-langpack" ;;
   ru) PKG_NAME="procraft-ru"; BIN_NAME="procraft-ru"; APP_NAME="ProCraft Localized"; APP_ID="procraft-ru" ;;
-  localized) PKG_NAME="procraft-ru"; BIN_NAME="procraft-ru"; APP_NAME="ProCraft Localized"; APP_ID="procraft-ru" ;;
+  localized) PKG_NAME="procraft-ru"; BIN_NAME="procraft-ru"; APP_NAME="ProCraft Localized"; APP_ID="procraft-ru"; FILE_PREFIX="procraft-localized" ;;
   *) echo "unknown EDITION: $EDITION (expected official, langpack, ru, or localized)" >&2; exit 2 ;;
 esac
-BASENAME="$PKG_NAME-$VERSION-linux-$ARCH"
+FILE_PREFIX="${FILE_PREFIX:-$PKG_NAME}"
+BASENAME="$FILE_PREFIX-$VERSION-linux-$ARCH"
 has() { case " $FORMATS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 echo "==> ProCraft Localized $VERSION for Linux $ARCH ($FORMATS)"
 
