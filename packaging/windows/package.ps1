@@ -69,6 +69,11 @@ switch ($Edition) {
     $UpgradeCode = '3C4D8F5E-6C12-4E2D-90B2-9A4A1B0E6D31'
     $RegistryKey = 'Software\ProCraftRU'; $ComponentGuid = 'B48C2A01-AD6C-44E1-95B0-4D3D6D04F2A8'
   }
+  'localized' {
+    $PackageName = 'procraft-localized'; $ProductName = 'ProCraft Localized'
+    $UpgradeCode = '3C4D8F5E-6C12-4E2D-90B2-9A4A1B0E6D31'
+    $RegistryKey = 'Software\ProCraftRU'; $ComponentGuid = 'B48C2A01-AD6C-44E1-95B0-4D3D6D04F2A8'
+  }
   default { throw "EDITION must be official, langpack, ru, or localized; got '$Edition'" }
 }
 $Dist = if ($env:DIST) { $env:DIST } else { Join-Path $Root 'dist' }
