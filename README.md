@@ -13,14 +13,14 @@
 
 ---
 <p align="center">
-  <img src="assets/app-icon/procraft-1024.png" alt="ProCraft's app icon: a paintbrush in a warm-to-cool blend, in a black outline, on a black tile" width="128">
+  <img src="assets/app-icon/procraft-1024.png" alt="ProCraft Localized app icon: a paintbrush in a warm-to-cool blend, in a black outline, on a black tile" width="128">
 </p>
 
 <h1 align="center">ProCraft Localized</h1>
 
 <p align="center">
   <b>A localized edition of ProCraft for Android tablets, Windows and Linux, built on the upstream Rust engine and GPU renderer.</b><br>
-  Pressure-sensitive brushes, layers with blend modes, adjustments, selection and transform, animation and 3D painting, written from scratch.
+  Pressure-sensitive brushes, layers with blend modes, adjustments, selection and transform, animation and 3D painting from the upstream ProCraft engine.
 </p>
 
 <p align="center">
@@ -185,8 +185,8 @@ The first time, iPadOS asks you to trust your Apple ID (Settings › General ›
 
 The AppImage and the `.deb` look for their libraries where NixOS doesn't keep them, so this repository is also a flake, for x86_64 and aarch64, which packages the latest release with all it needs (flakes turned on: `experimental-features = nix-command flakes`):
 
-* **Run it**: `nix run github:bearcraft-studios/procraft`
-* **Add it to your configuration**: `procraft.url = "github:bearcraft-studios/procraft";` among your flake's inputs, then `nixpkgs.overlays = [ procraft.overlays.default ];` and `environment.systemPackages = [ pkgs.procraft ];`
+* **Run it**: `nix run github:M1ST0R/procraft_localized`
+* **Add it to your configuration**: `procraft.url = "github:M1ST0R/procraft_localized";` among your flake's inputs, then `nixpkgs.overlays = [ procraft.overlays.default ];` and `environment.systemPackages = [ pkgs.procraft ];`
 * Or run the AppImage with nixpkgs' `appimage-run`: `appimage-run procraft-<version>-linux-x86_64.AppImage`
 
 <br>
