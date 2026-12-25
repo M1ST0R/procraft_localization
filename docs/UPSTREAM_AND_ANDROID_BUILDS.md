@@ -11,7 +11,7 @@ ProCraft Localized is the maintained localization edition of [upstream ProCraft]
 - [Build and Release](https://github.com/M1ST0R/procraft_localized/actions/workflows/release.yml) — manual test builds or publications.
 - [Upstream monitor](https://github.com/M1ST0R/procraft_localized/actions/workflows/upstream-monitor.yml) — report-only upstream tracking.
 
-Android and Desktop workflows publish Actions artifacts, not GitHub Releases. The Android test package uses the separate demo application ID and debug signing; published releases use the release application ID and configured signing key. Existing application IDs are intentionally preserved so users can update installations made from earlier releases.
+Android and Desktop workflows publish Actions artifacts, not GitHub Releases. The Android test package uses the separate demo application ID and debug signing. Desktop test packages use a separate package identity and display `ProCraft Localized (Test)`, so they do not replace a published installation. Published releases use the stable application/package identities and configured Android signing key. Existing stable identifiers are intentionally preserved so users can update installations made from earlier releases.
 
 ## Versioning
 
