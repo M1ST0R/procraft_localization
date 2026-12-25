@@ -20,13 +20,18 @@ BUILD="${BUILD:-$(sed -n 's/^procraft\.versionCode=//p' "$PROPERTIES" | tr -d '\
 [ -n "$VERSION" ] && [ -n "$BUILD" ] || { echo "no version: set VERSION and BUILD or see $PROPERTIES" >&2; exit 2; }
 # the bundle's own version is numbers only; a nightly's whole name (<version>-nightly.<date>.<n>)
 # goes in as ProCraftNightly too, for About and the log
-SHORT="${VERSION%%-*}"
+# Apple bundle marketing versions are numeric; keep the combined version in the app's About/log.
+if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+_[0-9]+\.[0-9]+\.[0-9]+(-beta)?$ ]]; then
+  SHORT="0.0.$BUILD"
+else
+  SHORT="${VERSION%%-*}"
+fi
 case "$VERSION" in *-nightly.*) NIGHTLY="$VERSION" ;; *) NIGHTLY="" ;; esac
 DIST="$(mkdir -p "${DIST:-$ROOT/dist}" && cd "${DIST:-$ROOT/dist}" && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 WORK="$TARGET_DIR/ios-package"
 IPA="$DIST/procraft-$VERSION-ipados-unsigned.ipa"
-echo "==> ProCraft $VERSION ($SHORT, build $BUILD) for iPadOS, unsigned"
+echo "==> ProCraft Localized $VERSION ($SHORT, build $BUILD) for iPadOS, unsigned"
 
 # the core and its bindings first: the project lists the files they make
 bash "$ROOT/ios/build-rust.sh" iphoneos
