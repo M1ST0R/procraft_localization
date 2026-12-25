@@ -565,7 +565,7 @@ mod tests {
         assert_eq!(label, "4 pages dans Papier");
     }
 
-    /// The Language row offers English and every language the app has words for, once each, by
+    /// The Language row offers English, the localized Russian overlay and every upstream language once, by
     /// a name of its own; each but English picks its catalog.
     #[test]
     fn the_language_choices_are_english_and_each_catalog() {
