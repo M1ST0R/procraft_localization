@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 const FORMAT_VERSION: u32 = 1;
 const MAX_PACK_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_STRINGS: usize = 20_000;
-const MAX_TEMPLATE_STRINGS: usize = 128;
+const MAX_TEMPLATE_STRINGS: usize = 512;
 const MAX_SOURCE_TEXT_BYTES: usize = 4096;
 const MAX_SOURCE_KEY_CHARS: usize = 512;
 
@@ -448,7 +448,7 @@ fn validate(pack: &LanguagePack) -> Result<(), String> {
         return Err("Language-pack metadata or string count exceeds the format limits.".to_owned());
     }
     if pack.strings.keys().filter(|source| source.contains('{')).count() > MAX_TEMPLATE_STRINGS {
-        return Err("Language pack has too many dynamic templates (maximum 128).".to_owned());
+        return Err("Language pack has too many dynamic templates (maximum 512).".to_owned());
     }
     for (source, translated) in &pack.strings {
         if source.is_empty() || source.chars().count() > MAX_SOURCE_KEY_CHARS || translated.len() > 4000 {
