@@ -37,7 +37,7 @@ esac
 EDITION="${EDITION:-official}"
 case "$EDITION" in
   official) PKG_NAME="procraft"; BIN_NAME="procraft"; APP_NAME="ProCraft"; APP_ID="procraft" ;;
-  langpack) PKG_NAME="procraft-langpack"; BIN_NAME="procraft-langpack"; APP_NAME="ProCraft LangPack Demo"; APP_ID="procraft-langpack" ;;
+  langpack) PKG_NAME="procraft-langpack"; BIN_NAME="procraft-langpack"; APP_NAME="ProCraft Localized (Test)"; APP_ID="procraft-langpack" ;;
   ru) PKG_NAME="procraft-ru"; BIN_NAME="procraft-ru"; APP_NAME="ProCraft Localized"; APP_ID="procraft-ru" ;;
   localized) PKG_NAME="procraft-ru"; BIN_NAME="procraft-ru"; APP_NAME="ProCraft Localized"; APP_ID="procraft-ru" ;;
   *) echo "unknown EDITION: $EDITION (expected official, langpack, ru, or localized)" >&2; exit 2 ;;
