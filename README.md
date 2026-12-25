@@ -38,7 +38,7 @@ The goal is simple: **make translations easy to choose, improve, create, share, 
 | 🏠 **Community Hub** | Browse community translations and check for updates from the app. |
 | ↩️ **English fallback** | Missing entries remain readable in English instead of becoming blank or broken. |
 
-The Russian translation is maintained separately from upstream's built-in language catalogs. This keeps the project's wording consistent and lets the localized layer evolve without changing other languages.
+On Android and Desktop, the project-owned Russian overlay is the single source of truth; the upstream Russian core catalogs are not compiled for those targets. iPadOS temporarily retains its upstream catalog because it does not yet have the same native overlay. Other upstream languages remain unchanged.
 
 ## 📥 Downloads
 
@@ -58,7 +58,7 @@ For experimental builds, open **[GitHub Actions](https://github.com/M1ST0R/procr
 ProCraft Localized keeps the original English source text as the stable key. A translation changes only what is displayed in the interface.
 
 1. **Select a language.** Choose Russian, English, or another available language in the app's language settings.
-2. **Resolve the text.** The selected project translation or community pack is applied to the English source string.
+2. **Resolve the text.** The selected project translation or community pack is applied to the English source string. Android and Desktop use the project-owned Russian overlay; iPadOS currently uses the upstream Russian catalog.
 3. **Use fallback when needed.** If a translation does not contain a string, the original English text is shown.
 4. **Keep personal content intact.** Artwork names and user-created text are not translated just because they happen to be displayed in the app.
 
