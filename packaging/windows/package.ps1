@@ -60,7 +60,7 @@ switch ($Edition) {
     $RegistryKey = 'Software\ProCraft'; $ComponentGuid = 'ACC6EA13-1460-4C60-8E6A-0479BAD6FEB4'
   }
   'langpack' {
-    $PackageName = 'procraft-langpack'; $ProductName = 'ProCraft LangPack Demo'
+    $PackageName = 'procraft-langpack'; $ProductName = 'ProCraft Localized (Test)'
     $UpgradeCode = 'E2C92B8A-7D8A-46D2-9C2B-3F0F9B5A8C71'
     $RegistryKey = 'Software\ProCraftLangPack'; $ComponentGuid = '1F97F9E8-3D1E-4F75-AF4C-3E0D7E1D4C91'
   }
@@ -205,7 +205,7 @@ switch ($Edition) {
     $RegistryKey = 'Software\ProCraft'; $ComponentGuid = 'ACC6EA13-1460-4C60-8E6A-0479BAD6FEB4'
   }
   'langpack' {
-    $PackageName = 'procraft-langpack'; $ProductName = 'ProCraft LangPack Demo'
+    $PackageName = 'procraft-langpack'; $ProductName = 'ProCraft Localized (Test)'
     $UpgradeCode = 'E2C92B8A-7D8A-46D2-9C2B-3F0F9B5A8C71'
     $RegistryKey = 'Software\ProCraftLangPack'; $ComponentGuid = '1F97F9E8-3D1E-4F75-AF4C-3E0D7E1D4C91'
   }
