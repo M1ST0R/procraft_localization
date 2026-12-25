@@ -1,60 +1,14 @@
-# Release pipeline: pushing a version tag (v0.0.1-beta, v0.2.0, v1.0.0-rc.1, …) builds and publishes
-# a GitHub release with its packages and generated release notes automatically. SemVer pre-release
-# suffixes (-beta, -alpha, -rc.1, …) are marked as prereleases and never latest; nightly tags get
-# their own generated notes. Manual publish runs create the tag only after required builds succeed. It builds:
+# ProCraft Localized release pipeline.
+# Version format: <upstream-version>_<localized-version>, e.g. 0.0.9_0.0.1.
+# Manual workflow order: mode (test/publish), version, then channel (beta/stable).
+# Test builds create Actions artifacts only. Publish builds create a tag and GitHub Release
+# after the required packages have built successfully. Beta tags append -beta; stable tags do not.
+# The workflow run number is used as the monotonically increasing Android versionCode base.
 #
-#   procraft-<version>-android-arm64.apk          64-bit ARM tablets, signed with the release key
-#   procraft-<version>-android-legacy-armeabi-v7a.apk   older 32-bit ARM tablets, signed likewise (named to list after arm64)
-#   procraft-<version>-android-x86_64.apk         Chromebooks and PCs with an Intel or AMD chip, signed likewise
-#   procraft-pocket-<pocket version>-android-arm64.apk                ProCraft Pocket, the phone download
-#   procraft-pocket-<pocket version>-android-legacy-armeabi-v7a.apk   (the app's pocket flavor), the same
-#   procraft-pocket-<pocket version>-android-x86_64.apk
-#                                                 three, signed likewise; at Pocket's own version
-#                                                 (pocket/android/version.properties), a nightly's
-#                                                 date and number added (0.0.1-alpha-nightly.20261211.1)
-#   procraft-<version>-windows-x64.msi            the desktop app's installer (packaging/windows)
-#   procraft-<version>-windows-x64-portable.zip   the desktop app to run from anywhere
-#   procraft-<version>-windows-arm64.msi          the same for Windows on ARM (Snapdragon PCs)
-#   procraft-<version>-windows-arm64-portable.zip
-#   procraft-<version>-linux-x86_64.AppImage      any distro (packaging/linux)
-#   procraft-<version>-linux-x86_64.deb           Debian, Ubuntu and the like
-#   procraft-<version>-linux-x86_64.tar.gz        the plain tree
-#   procraft-<version>-linux-aarch64.AppImage     the same three for 64-bit ARM (Raspberry Pi 4 and 5,
-#   procraft-<version>-linux-aarch64.deb          ARM laptops and boards)
-#   procraft-<version>-linux-aarch64.tar.gz
-#   procraft-<version>-macos-universal.dmg        Apple silicon and Intel Macs (packaging/macos):
-#                                                 signed with a Developer ID and notarized when
-#                                                 the APPLE_* secrets exist, else ad hoc
-#   procraft-<version>-ipados-unsigned.ipa        the iPad app (ios/), unsigned: sideloading tools
-#                                                 (AltStore, SideStore, Sideloadly) sign it with the
-#                                                 user's own Apple ID
-#   SHA256SUMS.txt                                each file's SHA-256
+# Package names carry the combined version so both release histories remain visible.
+# Optional macOS/iPadOS and ARM desktop builds do not block the required Android/desktop release.
 #
-# The Mac and iPad files are built on the public repository alone (a private one pays for macOS
-# runners' minutes, ten times Linux's), and only once the repository's variables RELEASE_MAC and
-# RELEASE_IPAD are true. While they are new, their failing leaves their files out rather than
-# holding up the release; so do Windows on ARM's and Linux on ARM's (also built on the public
-# repository alone).
-#
-# A nightly: push a tag v<version>-nightly.<YYYYMMDD>.<n>, the version in gradle.properties, the day
-# it is built and that day's build number, 1 for the first (`git tag v0.0.8-beta-nightly.20261205.1`
-# and push it). It is built as a release is, every platform, with the release key, and published the
-# same way, but as a pre-release (never the latest) titled "ProCraft <tag> (nightly)", whose notes
-# the run writes itself: one line linking to the commits since the tag before it, a nightly or a
-# release (packaging/nightly-notes.sh). Its files are procraft-<version>-nightly.<date>.<n>-...
-# gradle.properties keeps <version> and the version code: only the build carries the nightly's
-# name (the Android version name, About and the log on every platform), so it installs over the
-# release it was built from, and the next release installs over it. Nightlies are how fixes reach
-# testers between releases, in place of the hand-run test builds below. None is ever deleted.
-# packaging/release-name.sh checks the tag (packaging/release-test.sh tests it and the notes).
-#
-# A manual run (Actions › Build and Release › Run workflow) offers two modes:
-#   - test: build test artifacts at procraft.version; create no tag or release.
-#   - publish: choose beta (the next unused v<version>-<revision> tag) or stable (v<version>).
-#     The selected channel determines GitHub's pre-release flag; the release is published after builds.
-# GITHUB_TOKEN-created tags do not need to trigger a second workflow.
-# A tag pushed directly still follows the same release path. Manual runs also sign a separate iPad
-# test artifact when the IOS_* secrets exist; that signed artifact is never attached to a release.
+# Legacy nightly tag support remains in packaging/nightly-notes.sh for already-created tags.
 name: Build and Release
 
 on:
@@ -71,16 +25,16 @@ on:
         options: [test, publish]
         default: test
         required: true
+      version:
+        description: "Combined upstream and ProCraft Localized version, e.g. 0.0.9_0.0.1"
+        type: string
+        required: true
       release_type:
-        description: "Choose whether this publication is a beta pre-release or a stable release"
+        description: "Used only for publish: choose beta pre-release or stable release"
         type: choice
         options: [beta, stable]
         default: beta
         required: true
-      revision:
-        description: "Beta revision only: enter 1..98 or full tag v<version>-N; leave blank to select the next number"
-        type: string
-        required: false
 
 permissions:
   contents: read
@@ -121,94 +75,50 @@ jobs:
         name: Validate version and release signing
         env:
           MODE: ${{ inputs.mode || 'test' }}
-          REQUESTED_REVISION: ${{ inputs.revision }}
+          REQUESTED_VERSION: ${{ inputs.version }}
           REQUESTED_RELEASE_TYPE: ${{ inputs.release_type || 'beta' }}
         run: |
           set -euo pipefail
           out="$GITHUB_OUTPUT"
           publish=false
           tag=""
+          version="$REQUESTED_VERSION"
 
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$MODE" == "publish" ]]; then
-            [[ "$GITHUB_REF" == "refs/heads/main" ]] || {
-              echo "::error::Publish mode must be started from the main branch."
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)_(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+              echo "::error::Version must be <upstream>_<localized>, for example 0.0.9_0.0.1."
               exit 1
             }
 
-            listed="$(sed -n 's/^procraft\.version=//p' android/gradle.properties | tr -d '\r' | head -n 1)"
-            base="${listed%%-*}"
-            revision="$REQUESTED_REVISION"
-            case "$REQUESTED_RELEASE_TYPE" in
-              stable)
-                if [[ -n "$revision" && "$revision" != stable && "$revision" != "v$base" ]]; then
-                  echo "::error::Revision is only used for beta releases. Clear it or select Beta."
-                  exit 1
-                fi
-                tag="v$base"
-                ;;
-              beta)
-                if [[ "$revision" == stable || "$revision" == "v$base" ]]; then
-                  echo "::error::Select Stable in release type instead of entering 'stable' as the revision."
-                  exit 1
-                fi
-                case "$revision" in
-                  "v$base-"*) revision="${revision#v"$base"-}" ;;
-                esac
-
-                if git ls-remote --exit-code origin "refs/tags/v$base" >/dev/null 2>&1; then
-                  echo "::error::Stable tag v$base already exists; bump procraft.version before publishing another release."
-                  exit 1
-                fi
-
-                remote_tags="$(git ls-remote --tags origin "refs/tags/v${base}-*" || true)"
-                highest=0
-                while read -r _ ref; do
-                  [ -n "$ref" ] || continue
-                  candidate="${ref#refs/tags/v"$base"-}"
-                  if [[ "$candidate" =~ ^([1-9]|[1-8][0-9]|9[0-8])$ ]]; then
-                    number="${BASH_REMATCH[1]}"
-                    if (( number > highest )); then highest="$number"; fi
-                  fi
-                done <<<"$remote_tags"
-
-                if [ -z "$revision" ]; then
-                  if (( highest >= 98 )); then
-                    echo "::error::Revisions 1..98 are exhausted; bump procraft.version before publishing another beta."
-                    exit 1
-                  fi
-                  revision=$((highest + 1))
-                else
-                  [[ "$revision" =~ ^([1-9]|[1-8][0-9]|9[0-8])$ ]] || {
-                    echo "::error::Beta revision must be from 1 to 98."
-                    exit 1
-                  }
-                  if (( revision <= highest )); then
-                    echo "::error::Revision $revision is not newer than the latest published revision $highest; choose a higher number."
-                    exit 1
-                  fi
-                fi
-                tag="v$base-$revision"
-                ;;
-              *)
-                echo "::error::Unknown release type '$REQUESTED_RELEASE_TYPE'; choose beta or stable."
+            if [[ "$MODE" == "publish" ]]; then
+              [[ "$GITHUB_REF" == "refs/heads/main" ]] || {
+                echo "::error::Publish mode must be started from the main branch."
                 exit 1
-                ;;
-            esac
-
-            GITHUB_REF_TYPE=tag GITHUB_REF_NAME="$tag" bash packaging/release-name.sh "$out"
-            if git ls-remote --exit-code origin "refs/tags/$tag" >/dev/null 2>&1; then
-              echo "::error::Tag $tag already exists; choose a new version."
-              exit 1
+              }
+              case "$REQUESTED_RELEASE_TYPE" in
+                beta) tag="v$version-beta" ;;
+                stable) tag="v$version" ;;
+                *)
+                  echo "::error::Choose beta or stable."
+                  exit 1
+                  ;;
+              esac
+              if git ls-remote --exit-code origin "refs/tags/$tag" >/dev/null 2>&1; then
+                echo "::error::Tag $tag already exists. Bump the ProCraft Localized version before publishing again."
+                exit 1
+              fi
+              GITHUB_REF_TYPE=tag GITHUB_REF_NAME="$tag" GITHUB_RUN_NUMBER="$GITHUB_RUN_NUMBER" bash packaging/release-name.sh "$out"
+              publish=true
+            else
+              GITHUB_REF_TYPE=branch GITHUB_REF_NAME="$GITHUB_REF_NAME" GITHUB_RUN_NUMBER="$GITHUB_RUN_NUMBER" bash packaging/release-name.sh "$out" "$version"
             fi
-            publish=true
-
           elif [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "tag" ]]; then
             tag="$GITHUB_REF_NAME"
-            GITHUB_REF_TYPE=tag GITHUB_REF_NAME="$tag" bash packaging/release-name.sh "$out"
+            GITHUB_REF_TYPE=tag GITHUB_REF_NAME="$tag" GITHUB_RUN_NUMBER="$GITHUB_RUN_NUMBER" bash packaging/release-name.sh "$out"
             publish=true
-
           else
-            bash packaging/release-name.sh "$out"
+            # Pull-request validation uses the checked-in composite version.
+            GITHUB_REF_TYPE=branch GITHUB_REF_NAME="$GITHUB_REF_NAME" GITHUB_RUN_NUMBER="$GITHUB_RUN_NUMBER" bash packaging/release-name.sh "$out"
           fi
 
           version="$(sed -n 's/^version=//p' "$out" | tail -n 1)"
@@ -218,7 +128,7 @@ jobs:
             echo "publish=$publish"
             echo "version_code=$version_code"
           } >>"$out"
-          echo "Prepared build for $version (Android versionCode=$version_code, publish=$publish, tag=${tag:-none})." >>"$GITHUB_STEP_SUMMARY"
+          echo "Prepared ProCraft Localized $version (Android versionCode base=$version_code, publish=$publish, tag=${tag:-none})." >>"$GITHUB_STEP_SUMMARY"
 
       - name: Validate Android release-signing secrets
         if: ${{ (github.event_name == 'workflow_dispatch' && inputs.mode == 'publish') || (github.event_name == 'push' && github.ref_type == 'tag') }}
