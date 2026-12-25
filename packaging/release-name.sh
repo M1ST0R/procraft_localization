@@ -33,7 +33,7 @@ if [ "${GITHUB_REF_TYPE:-}" = tag ]; then
   tag="${GITHUB_REF_NAME:-}"
   if [ "$tag" = "v$listed" ]; then
     # Keep accepting the exact upstream version tag already represented in gradle.properties.
-    title="$tag"
+    title="ProCraft Localized — $tag"
     if [[ "$listed" == *-* ]]; then prerelease=true; fi
   elif [[ "$tag" == "v$core"* ]]; then
     rest="${tag#v$core}"
@@ -51,7 +51,7 @@ if [ "${GITHUB_REF_TYPE:-}" = tag ]; then
       rest="${tag#v$listed}"
       if printf '%s' "$rest" | grep -Eq "^$NIGHTLY_SUFFIX$"; then
         version="$listed$rest"
-        title="ProCraft $tag (nightly)"
+        title="ProCraft Localized — $tag (nightly)"
         prerelease=true
         nightly=true
       else
