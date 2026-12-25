@@ -40,12 +40,12 @@ if [ "${GITHUB_REF_TYPE:-}" = tag ]; then
     if [ -z "$rest" ]; then
       # Final stable release follows prerelease slots 1..98 and occupies slot 99.
       version="$core"
-      title="$tag"
+      title="ProCraft Localized — $tag"
     elif [[ "$rest" =~ $LOCAL_TAG ]]; then
       revision="${BASH_REMATCH[1]}"
       version="$core-$revision"
       prerelease=true
-      title="$tag"
+      title="ProCraft Localized — $tag"
     elif [[ "$tag" == "v$listed"* ]]; then
       # Legacy nightlies use the entire upstream version, e.g. v0.0.9-beta-nightly.DATE.N.
       rest="${tag#v$listed}"
