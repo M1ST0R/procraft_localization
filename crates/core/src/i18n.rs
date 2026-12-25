@@ -16,7 +16,6 @@ mod malay;
 mod marathi;
 mod polish;
 mod punjabi;
-mod russian;
 mod simplified_chinese;
 mod spanish;
 mod swahili;
@@ -51,7 +50,6 @@ const CATALOGS: &[Catalog] = &[
     ("pa-Guru", punjabi::MESSAGES),
     ("pl", polish::MESSAGES),
     ("pt-BR", brazilian_portuguese::MESSAGES),
-    ("ru", russian::MESSAGES),
     ("sw", swahili::MESSAGES),
     ("ta", tamil::MESSAGES),
     ("te", telugu::MESSAGES),
@@ -111,7 +109,17 @@ fn catalogs(languages: &[String], available: &'static [Catalog]) -> impl Iterato
 
 /// The first available language, for choosing a desktop font that matches its script.
 pub fn app_language() -> &'static str {
-    with_languages(|languages| catalogs(languages, CATALOGS).next().map_or("en", |(language, _)| language))
+    with_languages(|languages| {
+        for tag in locale_chain(languages) {
+            if tag == "ru" {
+                return "ru";
+            }
+            if let Some((language, _)) = CATALOGS.iter().find(|(locale, _)| locale.eq_ignore_ascii_case(tag)) {
+                return language;
+            }
+        }
+        "en"
+    })
 }
 
 #[uniffi::export]
@@ -570,10 +578,12 @@ mod tests {
         let picked: BTreeSet<_> = choices
             .iter()
             .skip(1)
+            .filter(|choice| choice.tag != "ru")
             .map(|c| catalogs(&[language_tag(&c.tag)], CATALOGS).next().map(|(locale, _)| locale))
             .collect();
         let every: BTreeSet<_> = CATALOGS.iter().map(|(locale, _)| Some(*locale)).collect();
         assert_eq!(picked, every);
+        assert!(choices.iter().any(|choice| choice.tag == "ru"), "Russian is provided by the localized overlay");
         assert!(catalogs(&[language_tag("en")], CATALOGS).next().is_none());
     }
 
