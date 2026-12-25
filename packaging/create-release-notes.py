@@ -51,7 +51,7 @@ def render_downloads(dist: Path, release_url: str) -> str:
 
 
 def render(template: str, version: str, changelog: str, downloads: str, checksums_url: str, release_channel: str) -> str:
-    if not re.fullmatch(r"v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", version):
+    if not re.fullmatch(r"v\d+\.\d+\.\d+_\d+\.\d+\.\d+(?:-beta)?", version):
         raise ValueError(f"Invalid release tag: {version}")
     if not changelog.strip():
         changelog = "_No GitHub-generated changelog entries were returned for this release._"
