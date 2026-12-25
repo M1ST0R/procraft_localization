@@ -29,7 +29,6 @@ APP_CATALOGS = {
     "pa-Guru": "punjabi",
     "pl": "polish",
     "pt-BR": "brazilian_portuguese",
-    "ru": "russian",
     "sw": "swahili",
     "ta": "tamil",
     "te": "telugu",
