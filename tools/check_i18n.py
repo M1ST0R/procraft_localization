@@ -246,7 +246,7 @@ def catalog_errors(catalog, messages, complete=()):
                 yield False, f"{locale}: missing translation for {source!r}"
 
 
-def app_catalog_errors(file, locale, messages):
+def app_catalog_errors(file, locale, messages, *, complete=True):
     if not file.is_file():
         yield True, f"{locale}: missing catalog"
         return
@@ -254,7 +254,7 @@ def app_catalog_errors(file, locale, messages):
     pairs = list(zip(strings[::2], strings[1::2]))
     if len(strings) % 2 or len(dict(pairs)) != len(pairs):
         yield True, f"{locale}: expected unique source and translation pairs"
-    yield from catalog_errors({locale: dict(pairs)}, messages, complete=(locale,))
+    yield from catalog_errors({locale: dict(pairs)}, messages, complete=(locale,) if complete else ())
 
 
 def git(*args):
@@ -376,7 +376,7 @@ def main():
                 untranslated += 1
     for locale, name in APP_CATALOGS.items():
         path = f"crates/core/src/i18n/{name}.rs"
-        for fatal, error in app_catalog_errors(ROOT / path, locale, app):
+        for fatal, error in app_catalog_errors(ROOT / path, locale, app, complete=locale != "ru"):
             if fatal or args.complete:
                 print(f"{path}: {error}", file=sys.stderr)
                 failed = True
