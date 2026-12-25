@@ -58,7 +58,7 @@ For experimental builds, open **[GitHub Actions](https://github.com/M1ST0R/procr
 ProCraft Localized keeps the original English source text as the stable key. A translation changes only what is displayed in the interface.
 
 1. **Select a language.** Choose Russian, English, or another available language in the app's language settings.
-2. **Resolve the text.** The selected built-in translation or community pack is applied to the English source string.
+2. **Resolve the text.** The selected project translation or community pack is applied to the English source string.
 3. **Use fallback when needed.** If a translation does not contain a string, the original English text is shown.
 4. **Keep personal content intact.** Artwork names and user-created text are not translated just because they happen to be displayed in the app.
 
