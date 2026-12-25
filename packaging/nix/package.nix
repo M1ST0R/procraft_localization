@@ -37,7 +37,7 @@ stdenv.mkDerivation {
   inherit version;
 
   src = fetchurl {
-    url = "https://github.com/M1ST0R/procraft_localized/releases/download/v${version}/procraft-${version}-linux-${arch}.tar.gz";
+    url = "https://github.com/bearcraft-studios/procraft/releases/download/v${version}/procraft-${version}-linux-${arch}.tar.gz";
     sha256 = release.sha256.${arch} or (throw "ProCraft has no Linux release for ${arch}");
   };
 
@@ -102,8 +102,8 @@ stdenv.mkDerivation {
 
   meta = {
     description = "Painting app with brushes, layers, adjustments, text and animation";
-    homepage = "https://github.com/M1ST0R/procraft_localized";
-    changelog = "https://github.com/M1ST0R/procraft_localized/releases/tag/v${version}";
+    homepage = "https://github.com/bearcraft-studios/procraft";
+    changelog = "https://github.com/bearcraft-studios/procraft/releases/tag/v${version}";
     license = with lib.licenses; [
       mit
       asl20
