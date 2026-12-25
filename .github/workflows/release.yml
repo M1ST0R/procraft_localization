@@ -371,6 +371,7 @@ jobs:
           # the version the app shows (About, the log): a nightly's whole name
           PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
           MSI_VERSION: 0.0.${{ needs.prepare.outputs.version_code }}
+          EDITION: localized
         run: ./packaging/windows/package.ps1
 
       - name: Install verified nfpm (Linux x86_64)
@@ -395,6 +396,7 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           # the version the app shows (About, the log): a nightly's whole name
           PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
+          EDITION: localized
         run: bash packaging/linux/package.sh
 
       - name: Files
@@ -584,6 +586,8 @@ jobs:
           # the version the app shows (About, the log): a nightly's whole name
           PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
           ARCH: arm64
+          MSI_VERSION: 0.0.${{ needs.prepare.outputs.version_code }}
+          EDITION: localized
         run: ./packaging/windows/package.ps1
 
       - name: Files
@@ -643,6 +647,7 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           # the version the app shows (About, the log): a nightly's whole name
           PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
+          EDITION: localized
         run: bash packaging/linux/package.sh
 
       - name: Files
