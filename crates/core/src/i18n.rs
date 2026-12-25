@@ -15,6 +15,8 @@ mod korean;
 mod malay;
 mod marathi;
 mod polish;
+#[cfg(target_os = "ios")]
+mod russian;
 mod punjabi;
 mod simplified_chinese;
 mod spanish;
@@ -50,6 +52,8 @@ const CATALOGS: &[Catalog] = &[
     ("pa-Guru", punjabi::MESSAGES),
     ("pl", polish::MESSAGES),
     ("pt-BR", brazilian_portuguese::MESSAGES),
+    #[cfg(target_os = "ios")]
+    ("ru", russian::MESSAGES),
     ("sw", swahili::MESSAGES),
     ("ta", tamil::MESSAGES),
     ("te", telugu::MESSAGES),
@@ -578,12 +582,12 @@ mod tests {
         let picked: BTreeSet<_> = choices
             .iter()
             .skip(1)
-            .filter(|choice| choice.tag != "ru")
+            .filter(|choice| cfg!(target_os = "ios") || choice.tag != "ru")
             .map(|c| catalogs(&[language_tag(&c.tag)], CATALOGS).next().map(|(locale, _)| locale))
             .collect();
         let every: BTreeSet<_> = CATALOGS.iter().map(|(locale, _)| Some(*locale)).collect();
         assert_eq!(picked, every);
-        assert!(choices.iter().any(|choice| choice.tag == "ru"), "Russian is provided by the localized overlay");
+        assert!(choices.iter().any(|choice| choice.tag == "ru"), "Russian is available through the localized overlay or the iPadOS catalog");
         assert!(catalogs(&[language_tag("en")], CATALOGS).next().is_none());
     }
 
