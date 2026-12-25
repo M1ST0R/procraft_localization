@@ -31,7 +31,12 @@ VERSION="${VERSION:-$(sed -n 's/^procraft\.version=//p' "$PROPERTIES" | tr -d '\
 BUILD="${BUILD:-$(sed -n 's/^procraft\.versionCode=//p' "$PROPERTIES" | tr -d '\r')}"
 [ -n "$VERSION" ] && [ -n "$BUILD" ] || { echo "no version: set VERSION and BUILD or see $PROPERTIES" >&2; exit 2; }
 # the bundle's own version is numbers only
-SHORT="${VERSION%%-*}"
+# Apple bundle versions are numeric; use the workflow build number while the app itself shows VERSION.
+if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+_[0-9]+\.[0-9]+\.[0-9]+(-beta)?$ ]]; then
+  SHORT="0.0.$BUILD"
+else
+  SHORT="${VERSION%%-*}"
+fi
 DIST="$(mkdir -p "${DIST:-$ROOT/dist}" && cd "${DIST:-$ROOT/dist}" && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 TARGETS="aarch64-apple-darwin x86_64-apple-darwin"
