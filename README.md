@@ -4,6 +4,7 @@
 > - **Язык приложения можно выбирать отдельно**: русский слой форка включается при выборе русского; English и остальные языки upstream остаются доступны. На Android выбор находится в Settings → Language, на Desktop — в Advanced Settings → Language; также доступен режим System.
 > - **Community Language Packs**: создание, редактирование, импорт и экспорт `.procraft-lang` на Android и Desktop.
 > - **Language Manager и Community Hub**: управление встроенным и пользовательскими переводами внутри приложения.
+> - **Версии:** `<upstream>_<localized>`, например `0.0.9_0.0.1`. В Actions отдельно выбираются тестовая сборка или публикация, версия и канал Beta/Stable.
 >
 > **Сборки:** [релизы этого форка](https://github.com/M1ST0R/procraft_localized/releases) · [GitHub Actions и тестовые артефакты](https://github.com/M1ST0R/procraft_localized/actions)
 >
