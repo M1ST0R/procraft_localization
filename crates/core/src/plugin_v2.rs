@@ -30,7 +30,9 @@ pub(crate) const APP_VERSION: &str = env!("PROCRAFT_VERSION");
 
 /// This app, as the plugin host knows it.
 pub(crate) fn app() -> App {
-    let compatibility_version = APP_VERSION.split_once('_').map_or(APP_VERSION, |(upstream, _)| upstream);
+    let compatibility_version = APP_VERSION
+        .split_once('_')
+        .map_or(APP_VERSION, |(upstream, _)| upstream);
     App::new("procraft", "ProCraft Localized", compatibility_version)
 }
 
@@ -381,7 +383,12 @@ pub(crate) mod tests {
         assert_eq!(with("api", json!(API + 1)).unwrap_err(), Refusal::Newer);
         assert_eq!(with("minAppVersion", json!("999.0.0")).unwrap_err(), Refusal::Newer);
         // this app's own version runs it
-        let app = APP_VERSION.split_once('_').map_or(APP_VERSION, |(upstream, _)| upstream).split('-').next().unwrap();
+        let app = APP_VERSION
+            .split_once('_')
+            .map_or(APP_VERSION, |(upstream, _)| upstream)
+            .split('-')
+            .next()
+            .unwrap();
         assert!(with("minAppVersion", json!(app)).is_ok(), "{APP_VERSION}");
     }
 
