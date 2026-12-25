@@ -8,8 +8,8 @@ OUT="${1:?usage: release-name.sh <output-file> [version]}"
 REQUESTED_VERSION="${2:-}"
 fail() { echo "::error::$1"; exit 1; }
 
-VERSION_RE='^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)_(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-beta)?$'
-listed="$(sed -n 's/^procraft\\.version=//p' "$ROOT/android/gradle.properties" | tr -d '\\r' | head -n 1)"
+VERSION_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)_(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta)?$'
+listed="$(sed -n 's/^procraft\.version=//p' "$ROOT/android/gradle.properties" | tr -d '\r' | head -n 1)"
 [[ "$listed" =~ $VERSION_RE ]] || fail "gradle.properties procraft.version=$listed must use <upstream>_<localized>, e.g. 0.0.9_0.0.1"
 
 version=""
@@ -37,7 +37,7 @@ run_number="${GITHUB_RUN_NUMBER:-}"
 if [[ -n "$run_number" && "$run_number" =~ ^[1-9][0-9]*$ ]]; then
   version_code="$run_number"
 else
-  version_code="$(sed -n 's/^procraft\\.versionCode=//p' "$ROOT/android/gradle.properties" | tr -d '\\r' | head -n 1)"
+  version_code="$(sed -n 's/^procraft\.versionCode=//p' "$ROOT/android/gradle.properties" | tr -d '\r' | head -n 1)"
   [[ "$version_code" =~ ^[1-9][0-9]*$ ]] || fail "no valid Android version code: set GITHUB_RUN_NUMBER or procraft.versionCode"
 fi
 
