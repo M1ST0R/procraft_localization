@@ -1,14 +1,20 @@
-> 📝 **Release template:** update the highlights and notes for this version before publishing. The workflow fills in the version, changelog, download links, and checksums automatically.
+> 📝 **ProCraft Localized** — a localized edition of ProCraft with integrated tools for managing community translations.
 
-## 🎨 ProCraft RU — {{VERSION}}
+# ProCraft Localized — {{VERSION}}
 
-ProCraft RU is the Russian-localized edition of ProCraft, a cross-platform painting application. This release combines the latest upstream changes with the Russian interface and language-pack updates.
+ProCraft Localized builds on [ProCraft](https://github.com/bearcraft-studios/procraft) and adds the project's localization changes and language-pack management module. It keeps the upstream application and its language support while making it easier to create, edit, import, export, and share community translations.
+
+### 🌐 Languages and localization
+
+- **Built-in translations** — the application retains the languages provided by upstream ProCraft, together with localization updates maintained in this project.
+- **Community language packs** — Russian and Japanese packs are available in the repository; users can also create and manage their own translations.
+- **Language Pack Manager** — manage translations in-app and exchange them in the portable `.procraft-lang` format.
 
 ### ✨ Highlights
 
-- **🇷🇺 Russian localization** — updates to translated interface strings and language resources included in this release.
-- **🧩 Upstream integration** — based on the ProCraft codebase included in this build.
-- **🖥️ Cross-platform builds** — Windows, Linux, and Android packages are provided where the corresponding build jobs are enabled.
+- Localization updates and fixes included in this build.
+- Updates from the upstream ProCraft codebase included in this release.
+- Cross-platform packages for the platforms whose build jobs are enabled.
 
 ### 🧩 Changes
 
@@ -16,15 +22,17 @@ ProCraft RU is the Russian-localized edition of ProCraft, a cross-platform paint
 
 ### 📦 Downloads
 
-Choose the package for your platform. Available packages are listed below automatically from the files attached to this release.
+Choose the package for your platform. Only packages produced successfully by this workflow are listed.
 
 {{DOWNLOADS}}
 
-### ⚙️ Notes
+### ⚙️ Release notes
 
-- This is a beta/pre-release build intended for testing. Some interface strings may still be untranslated, and regressions may occur.
-- Report reproducible issues with the operating system, package name, and steps to reproduce.
-- ProCraft and its upstream project retain their respective licenses and attributions; see the notices included with the packages.
+**Release channel:** {{RELEASE_CHANNEL}}
+
+- This release contains the ProCraft Localized changes listed above and the upstream changes included in the build.
+- Community language packs are maintained separately from the application's built-in translations. Import the pack you want to use, or create your own through the Language Pack Manager.
+- Report reproducible issues with your operating system, package name, and steps to reproduce.
 
 ### 🔐 Package integrity
 
@@ -32,4 +40,4 @@ SHA-256 hashes for every attached package are included in [SHA256SUMS.txt]({{CHE
 
 ---
 
-<sub>ProCraft RU · {{VERSION}}</sub>
+<sub>ProCraft Localized · {{VERSION}}</sub>
