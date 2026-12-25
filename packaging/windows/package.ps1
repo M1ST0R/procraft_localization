@@ -81,7 +81,7 @@ $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Pa
 # WIX_EXE, not WIX: Windows runners set WIX to an old WiX 3's folder
 $Wix = if ($env:WIX_EXE) { $env:WIX_EXE } else { 'wix' }
 New-Item -ItemType Directory -Force -Path $Dist | Out-Null
-Write-Output "ProCraft $Version for Windows $Arch"
+Write-Output "ProCraft Localized $Version for Windows $Arch"
 
 if (-not $SkipBuild) {
   # the C runtime linked in; only for this target, so build scripts and proc-macros are as ever
@@ -219,14 +219,14 @@ switch ($Edition) {
     $UpgradeCode = '3C4D8F5E-6C12-4E2D-90B2-9A4A1B0E6D31'
     $RegistryKey = 'Software\ProCraftRU'; $ComponentGuid = 'B48C2A01-AD6C-44E1-95B0-4D3D6D04F2A8'
   }
-  default { throw "EDITION must be official, langpack, or ru; got '$Edition'" }
+  default { throw "EDITION must be official, langpack, ru, or localized; got '$Edition'" }
 }
 $Dist = if ($env:DIST) { $env:DIST } else { Join-Path $Root 'dist' }
 $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root 'target' }
 # WIX_EXE, not WIX: Windows runners set WIX to an old WiX 3's folder
 $Wix = if ($env:WIX_EXE) { $env:WIX_EXE } else { 'wix' }
 New-Item -ItemType Directory -Force -Path $Dist | Out-Null
-Write-Output "ProCraft $Version for Windows $Arch"
+Write-Output "ProCraft Localized $Version for Windows $Arch"
 
 if (-not $SkipBuild) {
   # the C runtime linked in; only for this target, so build scripts and proc-macros are as ever
