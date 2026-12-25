@@ -2,7 +2,7 @@
 
 # ProCraft Localized — {{VERSION}}
 
-ProCraft Localized builds on [ProCraft](https://github.com/bearcraft-studios/procraft) and adds the project's localization changes and language-pack management module. It keeps the upstream application and its language support while making it easier to create, edit, import, export, and share community translations.
+ProCraft Localized is a maintained edition of [upstream ProCraft](https://github.com/bearcraft-studios/procraft). Every release identifies both the upstream version and the ProCraft Localized version, so the two release histories remain distinct. It keeps the upstream application and its language support while making it easier to create, edit, import, export, and share community translations.
 
 ### 🌐 Languages and localization
 
