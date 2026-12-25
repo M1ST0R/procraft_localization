@@ -63,7 +63,7 @@ targets:
     info:
       path: Generated/Info.plist
       properties:
-        CFBundleDisplayName: ProCraft
+        CFBundleDisplayName: ProCraft Localized
         CFBundleLocalizations: [en, ar, bn, de, es, es-419, es-ES, fil, fr, hi, id, it, ja, ko, mr, ms, pa-Guru, pl, pt-BR, ru, sw, ta, te, th, tr, uk, ur, vi, zh-Hans, zh-Hant]
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
