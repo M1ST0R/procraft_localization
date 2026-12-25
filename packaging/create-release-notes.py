@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render ProCraft RU release notes from the checked-in template and built packages."""
+"""Render ProCraft Localized release notes from the checked-in template and built packages."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def render_downloads(dist: Path, release_url: str) -> str:
     return "\n".join(lines).strip()
 
 
-def render(template: str, version: str, changelog: str, downloads: str, checksums_url: str) -> str:
+def render(template: str, version: str, changelog: str, downloads: str, checksums_url: str, release_channel: str) -> str:
     if not re.fullmatch(r"v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", version):
         raise ValueError(f"Invalid release tag: {version}")
     if not changelog.strip():
@@ -60,6 +60,7 @@ def render(template: str, version: str, changelog: str, downloads: str, checksum
         "{{CHANGELOG}}": changelog.strip(),
         "{{DOWNLOADS}}": downloads,
         "{{CHECKSUMS_URL}}": checksums_url,
+        "{{RELEASE_CHANNEL}}": release_channel,
     }
     for key, value in replacements.items():
         template = template.replace(key, value)
@@ -75,6 +76,7 @@ def main() -> int:
     parser.add_argument("--dist", type=Path, default=Path("dist"))
     parser.add_argument("--template", type=Path, default=Path("docs/releases/TEMPLATE.md"))
     parser.add_argument("--changelog", type=Path, required=True)
+    parser.add_argument("--channel", choices=("beta", "stable"), required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
@@ -85,6 +87,7 @@ def main() -> int:
         args.changelog.read_text(encoding="utf-8"),
         render_downloads(args.dist, release_url),
         f"{release_url}/SHA256SUMS.txt",
+        "Beta / pre-release" if args.channel == "beta" else "Stable release",
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(notes, encoding="utf-8")
