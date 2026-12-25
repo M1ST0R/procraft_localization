@@ -30,9 +30,7 @@ pub(crate) const APP_VERSION: &str = env!("PROCRAFT_VERSION");
 
 /// This app, as the plugin host knows it.
 pub(crate) fn app() -> App {
-    let compatibility_version = APP_VERSION
-        .split_once('_')
-        .map_or(APP_VERSION, |(upstream, _)| upstream);
+    let compatibility_version = APP_VERSION.split_once('_').map_or(APP_VERSION, |(upstream, _)| upstream);
     App::new("procraft", "ProCraft Localized", compatibility_version)
 }
 
