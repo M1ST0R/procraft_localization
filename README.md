@@ -106,7 +106,7 @@ The manual **Release** workflow separates testing from publication.
 |---|---|---|
 | **Mode** | `test` / `publish` | Test artifacts only, or a GitHub Release |
 | **Version** | Combined version, e.g. `0.0.9_0.0.1` | Version of this exact source state |
-| **Release type** | `beta` / `stable` | Available only when publishing |
+| **Release type** | `beta` / `stable` | Used only when Mode is `publish` |
 
 - **Test** builds packages and uploads workflow artifacts. It does not create a tag or Release.
 - **Publish → Beta** creates a GitHub Pre-release.
