@@ -53,7 +53,11 @@ fn a_language_picked_in_the_settings_wins_over_the_system_s_until_system_is_pick
     for (i, choice) in choices.iter().enumerate() {
         assert_eq!(language_chosen(vec![choice.tag.clone()]), Some(i as u32), "{}", choice.tag);
         follow(Some(&choice.tag));
-        assert_eq!(tr("Layers") == "Layers", choice.tag == "en", "{}: {}", choice.tag, tr("Layers"));
+        // Russian is supplied by the localized Android/Desktop overlay, not the shared core catalog.
+        // iPadOS still uses the upstream core catalog.
+        if cfg!(target_os = "ios") || choice.tag != "ru" {
+            assert_eq!(tr("Layers") == "Layers", choice.tag == "en", "{}: {}", choice.tag, tr("Layers"));
+        }
     }
     assert_eq!(language_chosen(Vec::new()), None);
 }
