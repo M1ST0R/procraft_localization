@@ -214,15 +214,15 @@ jobs:
         run: |
           set -euo pipefail
           source_version="$(sed -n 's/^procraft\.version=//p' gradle.properties | tr -d '\r' | head -n 1)"
-          core="${source_version%%-*}"
+          version_base="${source_version%-beta}"
           out="$(mktemp)"
           trap 'rm -f "$out"' EXIT
 
-          for suffix in 2 stable; do
+          for suffix in beta stable; do
             if [ "$suffix" = stable ]; then
-              version="$core"
+              version="$version_base"
             else
-              version="$core-$suffix"
+              version="$version_base-beta"
             fi
             : >"$out"
             GITHUB_REF_TYPE=tag GITHUB_REF_NAME="v$version" bash ../packaging/release-name.sh "$out"
