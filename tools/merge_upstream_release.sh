@@ -91,8 +91,6 @@ On main, run the localization and community-pack checks:
   python3 tools/check_community_hub.py
 
 Then run Android unit tests/lint and build Android + Windows/Linux packages in GitHub Actions.
-On russian, verify the Russian-only UI, package ID and signing behavior; do not copy the Lang Pack
-manager, Community Hub or editor from main.
 
 After all checks pass, commit locally. The script does NOT push, force-update refs, create branches,
 resolve conflicts automatically, publish releases, or advance the monitoring baseline. Update
