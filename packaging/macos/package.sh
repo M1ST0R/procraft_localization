@@ -40,7 +40,7 @@ fi
 DIST="$(mkdir -p "${DIST:-$ROOT/dist}" && cd "${DIST:-$ROOT/dist}" && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 TARGETS="aarch64-apple-darwin x86_64-apple-darwin"
-DMG="$DIST/procraft-$VERSION-macos-universal.dmg"
+DMG="$DIST/procraft-localized-$VERSION-macos-universal.dmg"
 echo "==> ProCraft Localized $VERSION ($SHORT, build $BUILD) for macOS, universal"
 
 # the oldest macOS the app runs on, as Info.plist says
