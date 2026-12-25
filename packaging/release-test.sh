@@ -9,7 +9,8 @@ repo="$(mktemp -d)"
 notes_tmp="$(mktemp -d)"
 trap 'rm -rf "$out" "$repo" "$notes_tmp"' EXIT
 failed=0
-run_number=1000123
+run_number=123
+version_code=1000123
 
 names() {
   : >"$out"
@@ -44,11 +45,11 @@ bad() {
   exit 1
 }
 good "test build" branch main "$v" "$v" \
-  "version=$v" "title=ProCraft Localized — $v (test build)" "prerelease=false" "nightly=false" "version_code=$run_number"
+  "version=$v" "title=ProCraft Localized — $v (test build)" "prerelease=false" "nightly=false" "version_code=$version_code"
 good "beta publication" tag "v$v-beta" "" \
-  "version=$v-beta" "title=ProCraft Localized — v$v-beta" "prerelease=true" "nightly=false" "version_code=$run_number"
+  "version=$v-beta" "title=ProCraft Localized — v$v-beta" "prerelease=true" "nightly=false" "version_code=$version_code"
 good "stable publication" tag "v$v" "" \
-  "version=$v" "title=ProCraft Localized — v$v" "prerelease=false" "nightly=false" "version_code=$run_number"
+  "version=$v" "title=ProCraft Localized — v$v" "prerelease=false" "nightly=false" "version_code=$version_code"
 for tag in "v$v-rc.1" "v$v-1" "v$v-beta.1" "v0.0.9" "v0.0.9_0.0.1x" "v$v "; do bad "$tag"; done
 
 # nightly-notes.sh, in a repository of its own: a release, a merged branch, two nightlies
