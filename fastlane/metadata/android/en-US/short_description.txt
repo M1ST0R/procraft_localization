@@ -1,1 +1,1 @@
-Paint and draw on a tablet with pen pressure, layers, adjustments and animation
+ProCraft painting with Russian localization, community language packs and a built-in language manager
