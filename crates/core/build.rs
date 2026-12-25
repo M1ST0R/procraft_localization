@@ -13,10 +13,11 @@
 //!   A build in the debug profile (tests, lints, the desktop app run from its folder) is "debug"
 //!   alone: git's record is written by every `git status`, and watching it made each the whole
 //!   core's compiling again.
-//! - PROCRAFT_VERSION: the app's version, the one number a release is tagged with
-//!   (procraft.version in android/gradle.properties, as the desktop app reads it too), or a
-//!   nightly's whole name (PROCRAFT_APP_VERSION, <version>-nightly.<date>.<n>): version 2 plugins
-//!   say the oldest app they run on, and are held to it.
+//! - PROCRAFT_VERSION: the user-facing app version (procraft.version in
+//!   android/gradle.properties, also read by the desktop app). ProCraft Localized uses
+//!   <upstream>_<localized>; bundled plugin compatibility is checked against the upstream part,
+//!   while the full value is kept for About and logs. PROCRAFT_APP_VERSION may override it for a
+//!   nightly or another build. Version 2 plugins declare the oldest upstream app they run on.
 //!
 //! And `$OUT_DIR/app_api.rs`: the generated part of plugins' app API (see `build_app_api.rs`).
 
