@@ -25,7 +25,7 @@ pub(crate) use craft_plugin_host::abi::API;
 pub(crate) use craft_plugin_host::package::{DATA, FILES, KEPT_BESIDE, MANIFEST, STORAGE};
 /// The most bytes of a module.
 pub(crate) const MOST_MODULE: usize = plugin_file::MOST_ENTRY;
-/// The app's version, which a plugin's `minAppVersion` (or its `apps`' entry for this app) is held to.
+/// The full public app version. `app()` passes its upstream component to plugin compatibility checks.
 pub(crate) const APP_VERSION: &str = env!("PROCRAFT_VERSION");
 
 /// This app, as the plugin host knows it.
