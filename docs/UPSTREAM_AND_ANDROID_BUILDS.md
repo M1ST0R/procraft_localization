@@ -26,6 +26,8 @@ Example: `0.0.9_0.0.1`
 - When upstream moves to `0.1.0`, our next version becomes `0.1.0_0.0.1` (or a newer localized version), never plain `0.1.0`.
 - The localized component advances when this repository makes a release of its own. It does not reset merely because upstream releases a new version.
 
+`android/gradle.properties` stores the combined app version. Its upstream component must match the imported upstream code; its localized component must match `[workspace.package].version` in `Cargo.toml`. Before a new localized release, bump the workspace version (and refresh `Cargo.lock` if Cargo requires it), then set the combined value in `android/gradle.properties`. The workflow rejects mismatched components.
+
 The Git tag and package version use the same combined value:
 
 | Release type | Example tag | GitHub Release |
