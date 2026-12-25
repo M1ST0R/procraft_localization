@@ -726,8 +726,8 @@ jobs:
             echo "Published nightly pre-release **$TAG** with all available packages." >>"$GITHUB_STEP_SUMMARY"
           elif [ "$PRERELEASE" = true ]; then
             gh release create "$TAG" --prerelease --latest=false --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" -- dist/*
-            echo "Published beta pre-release **$TAG** using the ProCraft release template." >>"$GITHUB_STEP_SUMMARY"
+            echo "Published beta pre-release **$TAG** using the ProCraft Localized release template." >>"$GITHUB_STEP_SUMMARY"
           else
             gh release create "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" -- dist/*
-            echo "Published stable release **$TAG** using the ProCraft release template." >>"$GITHUB_STEP_SUMMARY"
+            echo "Published stable release **$TAG** using the ProCraft Localized release template." >>"$GITHUB_STEP_SUMMARY"
           fi
