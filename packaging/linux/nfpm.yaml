@@ -4,9 +4,7 @@
 name: @@PKG_NAME@@
 arch: "${NFPM_ARCH}"
 platform: linux
-version: "${VERSION}"
-# semver: 0.0.3-beta becomes 0.0.3~beta, so a beta sorts before its release
-version_schema: semver
+version: "${DEB_VERSION}"
 release: 1
 section: graphics
 priority: optional
