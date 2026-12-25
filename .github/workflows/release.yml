@@ -25,11 +25,11 @@ on:
         default: test
         required: true
       version:
-        description: "Combined upstream and ProCraft Localized version, e.g. 0.0.9_0.0.1"
+        description: "Combined upstream and ProCraft Localized version without v, e.g. 0.0.9_0.0.1"
         type: string
         required: true
       release_type:
-        description: "Used only for publish: choose beta pre-release or stable release"
+        description: "Only for publish: Beta pre-release or Stable normal release"
         type: choice
         options: [beta, stable]
         default: beta
