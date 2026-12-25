@@ -88,7 +88,14 @@ fi
 # ---- .deb ----------------------------------------------------------------------------------------
 if has deb; then
   command -v nfpm >/dev/null || { echo "error: nfpm not found (https://nfpm.goreleaser.com/install/)" >&2; exit 1; }
-  export VERSION NFPM_ARCH="$DEB_ARCH"
+  # Debian versions cannot contain underscores. Preserve both version components in a native
+  # Debian revision; '~beta' sorts before the matching stable package.
+  DEB_VERSION="$VERSION"
+  if [[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)_([0-9]+\.[0-9]+\.[0-9]+)(-beta)?$ ]]; then
+    DEB_VERSION="${BASH_REMATCH[1]}+localized.${BASH_REMATCH[2]}"
+    [[ -z "${BASH_REMATCH[3]}" ]] || DEB_VERSION+="~beta"
+  fi
+  export VERSION DEB_VERSION NFPM_ARCH="$DEB_ARCH"
   # nfpm expands arch/version from the environment; substitute identity and staged file paths first.
   sed \
     -e "s|\${STAGE}|$STAGE|g" \
