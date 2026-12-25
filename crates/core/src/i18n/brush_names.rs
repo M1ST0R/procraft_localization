@@ -26,6 +26,8 @@ const CATALOGS: &[(&str, &str)] = &[
     names!("pa-Guru"),
     names!("pl"),
     names!("pt-BR"),
+    #[cfg(target_os = "ios")]
+    names!("ru"),
     names!("sw"),
     names!("ta"),
     names!("te"),
@@ -82,7 +84,7 @@ mod tests {
         let expected: BTreeSet<_> = super::super::CATALOGS
             .iter()
             .map(|(locale, _)| *locale)
-            .filter(|locale| *locale != "es" && *locale != "ru")
+            .filter(|locale| *locale != "es" && (cfg!(target_os = "ios") || *locale != "ru"))
             .chain(["es-419", "es-ES"])
             .collect();
         assert_eq!(locales, expected);
@@ -115,7 +117,7 @@ mod tests {
     #[test]
     fn each_language_choice_names_the_brushes_in_itself() {
         let choices = super::super::language_choices();
-        let offered: BTreeSet<_> = choices.iter().map(|c| c.tag.as_str()).filter(|tag| *tag != "en" && *tag != "ru").collect();
+        let offered: BTreeSet<_> = choices.iter().map(|c| c.tag.as_str()).filter(|tag| *tag != "en" && (cfg!(target_os = "ios") || *tag != "ru")).collect();
         let catalogs: BTreeSet<_> = CATALOGS.iter().map(|(locale, _)| *locale).collect();
         assert_eq!(offered, catalogs);
         for choice in &choices {
