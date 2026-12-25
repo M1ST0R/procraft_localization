@@ -1,4 +1,4 @@
-ProCraft is an open-source painting app for Android tablets, made for drawing with a pen. Its painting engine and GPU renderer are written from scratch in Rust, under an interface in Kotlin and Jetpack Compose. It is in beta.
+ProCraft Localized is a localized edition of the open-source ProCraft painting app for Android tablets. It builds on the official ProCraft engine and adds maintained localization, a built-in Language Manager, and portable community language packs. Its painting engine and GPU renderer are written from scratch in Rust, under an interface in Kotlin and Jetpack Compose. It is in beta.
 
 <b>Brushes</b>
 <ul>
