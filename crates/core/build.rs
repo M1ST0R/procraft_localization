@@ -88,7 +88,10 @@ fn main() {
                 .filter(|v| !v.is_empty())
         })
         .unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap_or_default());
-    runs_bundled_plugins(&version);
+    // A localized release is <upstream>_<localized>. Bundled plugin minAppVersion values
+    // target upstream ProCraft, while PROCRAFT_VERSION remains the full user-facing version.
+    let compatibility_version = version.split_once('_').map_or(version.as_str(), |(upstream, _)| upstream);
+    runs_bundled_plugins(compatibility_version);
     println!("cargo:rustc-env=PROCRAFT_VERSION={version}");
     println!("cargo:rustc-env=PROCRAFT_COMMIT={}", commit());
     // (src is looked at above already: a change there runs this again)
