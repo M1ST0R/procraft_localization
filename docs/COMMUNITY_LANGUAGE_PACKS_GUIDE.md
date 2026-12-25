@@ -1,4 +1,4 @@
-# Community Language Packs — User, Translator and Developer Guide
+# ProCraft Localized — Community Language Packs Guide
 
 This guide explains the working Language Packs manager in the `main` branch for regular users, translators and contributors.
 
