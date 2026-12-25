@@ -3,7 +3,7 @@
 # Manual workflow order: mode (test/publish), version, then channel (beta/stable).
 # Test builds create Actions artifacts only. Publish builds create a tag and GitHub Release
 # after the required packages have built successfully. Beta tags append -beta; stable tags do not.
-# The workflow run number is used as the monotonically increasing Android versionCode base.
+# The workflow run number plus a reserved 1,000,000 offset is the monotonically increasing Android versionCode base.
 #
 # Package names carry the combined version so both release histories remain visible.
 # Optional macOS/iPadOS and ARM desktop builds do not block the required Android/desktop release.
