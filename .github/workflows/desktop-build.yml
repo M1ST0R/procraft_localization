@@ -75,6 +75,7 @@ jobs:
         shell: pwsh
         env:
           EDITION: localized
+          MSI_VERSION: 1.0.${{ github.run_number }}
         run: ./packaging/windows/package.ps1
 
       - name: Create package checksums
