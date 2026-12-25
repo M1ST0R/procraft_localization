@@ -19,8 +19,12 @@ names() {
 expect() {
   local what="$1"
   shift
-  diff <(printf '%s\n' "$@") "$out" >/dev/null || {
-    echo "FAIL $what: $(tr '\n' ' ' <"$out")"
+  diff -u <(printf '%s\n' "$@") "$out" || {
+    echo "FAIL $what: actual output is shown above"
+    printf 'Expected lines (escaped):\n'
+    printf '  %q\n' "$@"
+    printf 'Actual lines (escaped):\n'
+    while IFS= read -r line || [[ -n "$line" ]]; do printf '  %q\n' "$line"; done <"$out"
     failed=1
   }
 }
