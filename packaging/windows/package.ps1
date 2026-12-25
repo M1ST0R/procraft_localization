@@ -40,7 +40,7 @@ if (-not $Version) { throw 'no version: set VERSION or procraft.version in andro
 # the MSI's own version is numbers only: a beta's suffix is left out
 $FallbackVersionCode = (Get-Content (Join-Path $Root 'android\gradle.properties') | Where-Object { $_ -match '^procraft\.versionCode=' } | Select-Object -First 1) -replace '^procraft\.versionCode=', ''
 $MsiVersion = if ($env:MSI_VERSION) { $env:MSI_VERSION } else { "1.0.$FallbackVersionCode" }
-if ($MsiVersion -notmatch '^\d+\.\d+\.\d+
+if ($MsiVersion -notmatch '^\d+\.\d+\.\d+$') { throw "MSI_VERSION must be a numeric x.y.z value, not '$MsiVersion'" }
 $Arch = if ($env:ARCH) { $env:ARCH } else { 'x64' }
 if ($Arch -eq 'x64') {
   $Target = 'x86_64-pc-windows-msvc'
