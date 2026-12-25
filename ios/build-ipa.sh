@@ -30,7 +30,7 @@ case "$VERSION" in *-nightly.*) NIGHTLY="$VERSION" ;; *) NIGHTLY="" ;; esac
 DIST="$(mkdir -p "${DIST:-$ROOT/dist}" && cd "${DIST:-$ROOT/dist}" && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 WORK="$TARGET_DIR/ios-package"
-IPA="$DIST/procraft-$VERSION-ipados-unsigned.ipa"
+IPA="$DIST/procraft-localized-$VERSION-ipados-unsigned.ipa"
 echo "==> ProCraft Localized $VERSION ($SHORT, build $BUILD) for iPadOS, unsigned"
 
 # the core and its bindings first: the project lists the files they make
