@@ -8,7 +8,7 @@
 # Package names carry the combined version so both release histories remain visible.
 # Optional macOS/iPadOS and ARM desktop builds do not block the required Android/desktop release.
 #
-# Legacy nightly tag support remains in packaging/nightly-notes.sh for already-created tags.
+# Existing nightly notes remain in packaging/nightly-notes.sh for historical tags.
 name: Build and Release
 
 on:
@@ -370,6 +370,7 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           # the version the app shows (About, the log): a nightly's whole name
           PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
+          MSI_VERSION: 0.0.${{ needs.prepare.outputs.version_code }}
         run: ./packaging/windows/package.ps1
 
       - name: Install verified nfpm (Linux x86_64)
@@ -448,6 +449,7 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           # the version the app shows (About, the log): a nightly's whole name
           PROCRAFT_APP_VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD: ${{ needs.prepare.outputs.version_code }}
         run: bash packaging/macos/package.sh
 
       - name: Remove the signing keychain and key
