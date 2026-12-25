@@ -41,25 +41,36 @@ fun versionCodeOf(
     codeName: String,
     listedCode: String? = providers.gradleProperty(codeName).orNull,
 ): Int = run {
-    val released = appVersion.replace(Regex("""-nightly\.\d{8}\.[1-9]\d*$"""), "")
-    val m = requireNotNull(Regex("""(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z-]+?(\.(\d+))?)?""").matchEntire(released)) {
-        "$versionName $appVersion is not a version like 1.2.3, 1.2.3-beta or 1.2.3-beta.4 or 1.2.3-2"
-    }
-    val (major, minor, patch) = m.groupValues.subList(1, 4).map { it.toInt() }
-    val prerelease = m.groupValues[4].removePrefix("-")
-    val pre = when {
-        prerelease.isEmpty() -> null
-        prerelease.matches(Regex("""\d+""")) -> prerelease.toIntOrNull()?.plus(1)
-        else -> prerelease.substringAfterLast('.').toIntOrNull() ?: 1
-    }
-    require(minor < 100 && patch < 100 && (pre ?: 100) in 1..100) {
-        "$versionName $appVersion: minor and patch must be under 100, and a numbered local revision must be 1..98"
-    }
-    val base = ((major * 100 + minor) * 100 + patch) * 100 + (pre ?: 100)
-    listedCode?.let { listed ->
-        require(listed.trim().toIntOrNull() == base) {
-            "$codeName=$listed, but version $appVersion's is $base (set both before tagging)"
+    val released = appVersion.replace(Regex("""-nightly\\.\\d{8}\\.[1-9]\\d*$"""), "")
+    // ProCraft Localized versions carry both histories: <upstream>_<localized>, optionally -beta.
+    // CI supplies a monotonically increasing base code from the workflow run number; local builds
+    // use the explicit fallback in gradle.properties.
+    val composite = Regex("""\\d+\\.\\d+\\.\\d+_\\d+\\.\\d+\\.\\d+(-beta)?""").matches(released)
+    val base = if (composite) {
+        requireNotNull(listedCode?.trim()?.toIntOrNull()?.takeIf { it > 0 }) {
+            "$codeName must be a positive workflow build number for composite version $appVersion"
         }
+    } else {
+        val m = requireNotNull(Regex("""(\\d+)\\.(\\d+)\\.(\\d+)(-[0-9A-Za-z-]+?(\\.(\\d+))?)?""").matchEntire(released)) {
+            "$versionName $appVersion is not a version like 1.2.3 or 1.2.3_0.0.1"
+        }
+        val (major, minor, patch) = m.groupValues.subList(1, 4).map { it.toInt() }
+        val prerelease = m.groupValues[4].removePrefix("-")
+        val pre = when {
+            prerelease.isEmpty() -> null
+            prerelease.matches(Regex("""\\d+""")) -> prerelease.toIntOrNull()?.plus(1)
+            else -> prerelease.substringAfterLast('.').toIntOrNull() ?: 1
+        }
+        require(minor < 100 && patch < 100 && (pre ?: 100) in 1..100) {
+            "$versionName $appVersion: minor and patch must be under 100, and a numbered local revision must be 1..98"
+        }
+        val calculated = ((major * 100 + minor) * 100 + patch) * 100 + (pre ?: 100)
+        listedCode?.let { listed ->
+            require(listed.trim().toIntOrNull() == calculated) {
+                "$codeName=$listed, but version $appVersion's is $calculated (set both before tagging)"
+            }
+        }
+        calculated
     }
     val abi = when (rustAbis.singleOrNull()) {
         "armeabi-v7a" -> 1
