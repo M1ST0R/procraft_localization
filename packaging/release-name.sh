@@ -41,7 +41,7 @@ fi
 
 run_number="${GITHUB_RUN_NUMBER:-}"
 if [[ -n "$run_number" && "$run_number" =~ ^[1-9][0-9]*$ ]]; then
-  version_code="$run_number"
+  version_code=$((1000000 + run_number))
 else
   version_code="$(sed -n 's/^procraft\.versionCode=//p' "$ROOT/android/gradle.properties" | tr -d '\r' | head -n 1)"
   [[ "$version_code" =~ ^[1-9][0-9]*$ ]] || fail "no valid Android version code: set GITHUB_RUN_NUMBER or procraft.versionCode"
