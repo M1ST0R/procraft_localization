@@ -22,7 +22,7 @@ BUILD="${BUILD:-$(sed -n 's/^procraft\.versionCode=//p' "$PROPERTIES" | tr -d '\
 # goes in as ProCraftNightly too, for About and the log
 # Apple bundle marketing versions are numeric; keep the combined version in the app's About/log.
 if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+_[0-9]+\.[0-9]+\.[0-9]+(-beta)?$ ]]; then
-  SHORT="0.0.$BUILD"
+  SHORT="${VERSION%%_*}"
 else
   SHORT="${VERSION%%-*}"
 fi
