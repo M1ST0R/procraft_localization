@@ -6,12 +6,12 @@ RELEASE_TAG="${2:-}"
 UPSTREAM_URL="https://github.com/bearcraft-studios/procraft.git"
 
 usage() {
-  echo "Usage: $0 main|russian <upstream-release-tag>" >&2
+  echo "Usage: $0 main <upstream-release-tag>" >&2
   echo "Example: $0 main v0.0.9-beta" >&2
   echo "Run from a clean checkout of the selected branch." >&2
 }
 
-if [[ "$TARGET_BRANCH" != "main" && "$TARGET_BRANCH" != "russian" ]] || [[ -z "$RELEASE_TAG" ]]; then
+if [[ "$TARGET_BRANCH" != "main" ]] || [[ -z "$RELEASE_TAG" ]]; then
   usage
   exit 2
 fi
@@ -77,7 +77,7 @@ fi
 
 cat <<'EOF'
 
-The merge is staged and NOT committed. Review the complete diff and resolve conflicts manually.
+The merge is staged on main and NOT committed. Review the complete diff and resolve conflicts manually.
 
 Common checks:
   cargo fmt --all -- --check
@@ -86,7 +86,7 @@ Common checks:
   cargo test --locked -p procraft-desktop language_packs::tests
   cargo test --locked -p procraft-core --lib project::signature_tests
 
-On main, also run:
+On main, run the localization and community-pack checks:
   python3 tools/check_translation_coverage.py
   python3 tools/check_community_hub.py
 
