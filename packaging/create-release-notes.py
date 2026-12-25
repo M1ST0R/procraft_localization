@@ -71,7 +71,7 @@ def render(template: str, version: str, changelog: str, downloads: str, checksum
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="Release tag, e.g. v0.0.9-1")
+    parser.add_argument("--version", required=True, help="Release tag, e.g. v0.0.9_0.0.1-beta")
     parser.add_argument("--repo-url", required=True, help="Repository URL")
     parser.add_argument("--dist", type=Path, default=Path("dist"))
     parser.add_argument("--template", type=Path, default=Path("docs/releases/TEMPLATE.md"))
