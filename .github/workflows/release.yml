@@ -8,7 +8,6 @@
 # Package names carry the combined version so both release histories remain visible.
 # Optional macOS/iPadOS and ARM desktop builds do not block the required Android/desktop release.
 #
-# Existing nightly notes remain in packaging/nightly-notes.sh for historical tags.
 name: Build and Release
 
 on:
@@ -16,7 +15,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    tags: ['v*']
+    tags: ['v*_*']
   workflow_dispatch:
     inputs:
       mode:
