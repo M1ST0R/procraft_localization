@@ -33,7 +33,7 @@ BUILD="${BUILD:-$(sed -n 's/^procraft\.versionCode=//p' "$PROPERTIES" | tr -d '\
 # the bundle's own version is numbers only
 # Apple bundle versions are numeric; use the workflow build number while the app itself shows VERSION.
 if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+_[0-9]+\.[0-9]+\.[0-9]+(-beta)?$ ]]; then
-  SHORT="0.0.$BUILD"
+  SHORT="${VERSION%%_*}"
 else
   SHORT="${VERSION%%-*}"
 fi
