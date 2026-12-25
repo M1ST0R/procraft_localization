@@ -110,10 +110,10 @@ grep -qF "(https://example.com/owner/repo/compare/v1.0.0...v1.0.0-nightly.202612
 
 # Render the structured release template and verify every generated download/checksum link.
 mkdir -p "$notes_tmp/dist"
-: >"$notes_tmp/dist/procraft-0.0.9_0.0.1-beta-windows-x64.msi"
-: >"$notes_tmp/dist/procraft-0.0.9_0.0.1-beta-windows-x64-portable.zip"
-: >"$notes_tmp/dist/procraft-0.0.9_0.0.1-beta-linux-x86_64.AppImage"
-: >"$notes_tmp/dist/procraft-0.0.9_0.0.1-beta-android-arm64.apk"
+: >"$notes_tmp/dist/procraft-localized-0.0.9_0.0.1-beta-windows-x64.msi"
+: >"$notes_tmp/dist/procraft-localized-0.0.9_0.0.1-beta-windows-x64-portable.zip"
+: >"$notes_tmp/dist/procraft-localized-0.0.9_0.0.1-beta-linux-x86_64.AppImage"
+: >"$notes_tmp/dist/procraft-localized-0.0.9_0.0.1-beta-android-arm64.apk"
 : >"$notes_tmp/dist/SHA256SUMS.txt"
 printf '%s\n' "## What's Changed" "- Test change (#1)" >"$notes_tmp/changelog.md"
 python3 "$HERE/create-release-notes.py" \
@@ -129,9 +129,9 @@ for expected in \
   "Japanese packs" \
   "Beta / pre-release" \
   "Test change (#1)" \
-  "procraft-0.0.9_0.0.1-beta-windows-x64.msi" \
-  "procraft-0.0.9_0.0.1-beta-linux-x86_64.AppImage" \
-  "procraft-0.0.9_0.0.1-beta-android-arm64.apk" \
+  "procraft-localized-0.0.9_0.0.1-beta-windows-x64.msi" \
+  "procraft-localized-0.0.9_0.0.1-beta-linux-x86_64.AppImage" \
+  "procraft-localized-0.0.9_0.0.1-beta-android-arm64.apk" \
   "releases/download/v0.0.9_0.0.1-beta/SHA256SUMS.txt"; do
   grep -Fq "$expected" "$notes_tmp/notes.md" || {
     echo "FAIL release notes template: missing '$expected'"
