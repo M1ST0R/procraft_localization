@@ -68,7 +68,13 @@ switch ($Edition) {
     $UpgradeCode = '3C4D8F5E-6C12-4E2D-90B2-9A4A1B0E6D31'
     $RegistryKey = 'Software\ProCraftRU'; $ComponentGuid = 'B48C2A01-AD6C-44E1-95B0-4D3D6D04F2A8'
   }
-  default { throw "EDITION must be official, langpack, or ru; got '$Edition'" }
+  'localized' {
+    # Keep the existing package identity and upgrade code so existing localized installations update in place.
+    $PackageName = 'procraft-ru'; $ProductName = 'ProCraft Localized'
+    $UpgradeCode = '3C4D8F5E-6C12-4E2D-90B2-9A4A1B0E6D31'
+    $RegistryKey = 'Software\ProCraftRU'; $ComponentGuid = 'B48C2A01-AD6C-44E1-95B0-4D3D6D04F2A8'
+  }
+  default { throw "EDITION must be official, langpack, ru, or localized; got '$Edition'" }
 }
 $Dist = if ($env:DIST) { $env:DIST } else { Join-Path $Root 'dist' }
 $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root 'target' }
@@ -204,6 +210,12 @@ switch ($Edition) {
   }
   'ru' {
     $PackageName = 'procraft-ru'; $ProductName = 'ProCraft RU'
+    $UpgradeCode = '3C4D8F5E-6C12-4E2D-90B2-9A4A1B0E6D31'
+    $RegistryKey = 'Software\ProCraftRU'; $ComponentGuid = 'B48C2A01-AD6C-44E1-95B0-4D3D6D04F2A8'
+  }
+  'localized' {
+    # Keep the existing package identity and upgrade code so existing localized installations update in place.
+    $PackageName = 'procraft-ru'; $ProductName = 'ProCraft Localized'
     $UpgradeCode = '3C4D8F5E-6C12-4E2D-90B2-9A4A1B0E6D31'
     $RegistryKey = 'Software\ProCraftRU'; $ComponentGuid = 'B48C2A01-AD6C-44E1-95B0-4D3D6D04F2A8'
   }
