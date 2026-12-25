@@ -172,7 +172,7 @@ ProCraft is in beta, on Android tablets, on the desktop (Windows and Linux) and 
 
 ## Installing on an iPad
 
-Apps don't install on an iPad straight from the web, so the iPad app (`procraft-<version>-ipados-unsigned.ipa` from [ProCraft Localized Releases](https://github.com/M1ST0R/procraft_localized/releases)) goes on with a sideloading tool, which signs it with your own Apple ID:
+Apps don't install on an iPad straight from the web, so the iPad app (`procraft-localized-<version>-ipados-unsigned.ipa` from [ProCraft Localized Releases](https://github.com/M1ST0R/procraft_localized/releases)) goes on with a sideloading tool, which signs it with your own Apple ID:
 
 * **AltStore** (with a Windows PC or a Mac): install AltServer on the computer and, through it, AltStore on the iPad, then in AltStore's My Apps tap **+** and pick the .ipa.
 * **SideStore** (no computer once it is set up): install it as its own guide says, then in its My Apps tap **+** and pick the .ipa.
