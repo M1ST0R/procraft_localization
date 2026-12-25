@@ -4,6 +4,7 @@ members = ["crates/engine", "crates/gpu", "crates/core", "crates/craft-plugin-ho
 # all but the web view library, which needs WebKitGTK's headers on Linux (libwebkit2gtk-4.1-dev)
 default-members = ["crates/engine", "crates/gpu", "crates/core", "crates/craft-plugin-host", "android/bindgen", "desktop"]
 
+# ProCraft Localized release component; the combined app version is <upstream>_<this version>.
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
