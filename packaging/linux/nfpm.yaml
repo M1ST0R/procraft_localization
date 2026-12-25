@@ -5,6 +5,7 @@ name: @@PKG_NAME@@
 arch: "${NFPM_ARCH}"
 platform: linux
 version: "${DEB_VERSION}"
+version_schema: deb
 release: 1
 section: graphics
 priority: optional
